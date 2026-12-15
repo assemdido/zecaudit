@@ -1,0 +1,28 @@
+[package]
+name = "zecaudit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Local-first verifiable donation accounting and selective disclosure CLI for Zcash"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+orchard = "0.15"
+pdf-writer = "0.14"
+rand = "0.8"
+rusqlite = { version = "0.38", features = ["bundled"] }
+sapling-crypto = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tonic = "0.14"
+zcash_address = "0.13"
+zcash_client_backend = { version = "0.24", features = ["lightwalletd-tonic", "orchard", "transparent-inputs"] }
+zcash_keys = { version = "0.16", features = ["sapling", "orchard", "transparent-inputs"] }
+zcash_note_encryption = "0.4"
+zcash_primitives = "0.30"
+zcash_protocol = "0.10"
+zcash_transparent = { version = "0.10", features = ["transparent-inputs"] }

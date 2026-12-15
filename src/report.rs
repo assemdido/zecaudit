@@ -1,0 +1,995 @@
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::scanner::{DetectedPool, PoolSummary, format_zat_as_zec};
+use crate::store::{AuditStore, StoreError, StoredDonation};
+
+pub const REPORT_SCHEMA_VERSION: &str = "1.0.0";
+pub const SIGNATURE_ALGORITHM: &str = "Ed25519";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReportMetadata {
+    pub tool_name: String,
+    pub tool_version: String,
+    pub report_schema_version: String,
+    pub network: String,
+    pub start_height: u64,
+    pub end_height: u64,
+    pub transparent_gap_limit: u32,
+    pub latest_scan_run_id: i64,
+    pub latest_scan_at_utc: String,
+    pub total_scan_runs: usize,
+    pub generated_at_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClassificationDefinition {
+    pub label: String,
+    pub meaning: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MethodologyAndLimitations {
+    pub verification_scope: String,
+    pub shielded_pool_limitations: String,
+    pub classification_definitions: Vec<ClassificationDefinition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReportSummary {
+    pub transparent: PoolSummary,
+    pub sapling: PoolSummary,
+    pub orchard: PoolSummary,
+    pub ironwood: PoolSummary,
+    pub total: PoolSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReportPayment {
+    pub network: String,
+    pub txid: String,
+    pub pool: DetectedPool,
+    pub output_index: u32,
+    pub amount_zat: u64,
+    pub amount_zec: String,
+    pub block_height: u64,
+    pub detected: bool,
+    pub sender_identified: bool,
+    pub classification: String,
+    pub limitations: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReportSignature {
+    pub algorithm: String,
+    pub public_key_hex: String,
+    pub payload_sha256: String,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAuditReport {
+    pub metadata: ReportMetadata,
+    pub methodology_and_limitations: MethodologyAndLimitations,
+    pub summary: ReportSummary,
+    pub payments: Vec<ReportPayment>,
+    pub signature: ReportSignature,
+}
+
+#[derive(Serialize)]
+struct CanonicalPayloadRef<'a> {
+    metadata: &'a ReportMetadata,
+    methodology_and_limitations: &'a MethodologyAndLimitations,
+    summary: &'a ReportSummary,
+    payments: &'a [ReportPayment],
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ExportResult {
+    pub json_report_path: String,
+    pub pdf_report_path: String,
+    pub signing_key_generated: bool,
+    pub algorithm: &'static str,
+    pub public_key_hex: String,
+    pub payload_sha256: String,
+    pub payments_count: usize,
+}
+
+#[derive(Debug)]
+pub enum ReportError {
+    Store(StoreError),
+    NoScanRunsFound,
+    KeyIoFailed,
+    InvalidSigningKey,
+    OutDirCreateFailed(String),
+    WriteReportFailed(String),
+    ReadReportFailed(String),
+    InvalidReportJson(String),
+    UnsupportedAlgorithm(String),
+    HashMismatch,
+    InvalidPublicKey,
+    InvalidSignatureEncoding,
+    SignatureVerificationFailed,
+    SerializeFailed,
+    TimeError,
+}
+
+impl From<StoreError> for ReportError {
+    fn from(value: StoreError) -> Self {
+        ReportError::Store(value)
+    }
+}
+
+impl fmt::Display for ReportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReportError::Store(err) => write!(f, "{err}"),
+            ReportError::NoScanRunsFound => {
+                write!(
+                    f,
+                    "no scan runs found in database; run 'zecaudit scan' before exporting a report"
+                )
+            }
+            ReportError::KeyIoFailed => {
+                write!(f, "failed to read or write Ed25519 signing key file")
+            }
+            ReportError::InvalidSigningKey => {
+                write!(f, "signing key file does not contain a valid 32-byte Ed25519 key")
+            }
+            ReportError::OutDirCreateFailed(msg) => {
+                write!(f, "failed to create report output directory: {msg}")
+            }
+            ReportError::WriteReportFailed(msg) => {
+                write!(f, "failed to write report file: {msg}")
+            }
+            ReportError::ReadReportFailed(msg) => {
+                write!(f, "failed to read report file: {msg}")
+            }
+            ReportError::InvalidReportJson(msg) => {
+                write!(f, "invalid audit report JSON: {msg}")
+            }
+            ReportError::UnsupportedAlgorithm(alg) => {
+                write!(f, "unsupported signature algorithm: '{alg}'")
+            }
+            ReportError::HashMismatch => {
+                write!(f, "SHA-256 payload digest mismatch (report content was modified)")
+            }
+            ReportError::InvalidPublicKey => {
+                write!(f, "invalid Ed25519 public key encoding in report")
+            }
+            ReportError::InvalidSignatureEncoding => {
+                write!(f, "invalid Ed25519 signature encoding in report")
+            }
+            ReportError::SignatureVerificationFailed => {
+                write!(f, "Ed25519 signature verification failed")
+            }
+            ReportError::SerializeFailed => write!(f, "failed to serialize audit report"),
+            ReportError::TimeError => write!(f, "system clock error while formatting report timestamp"),
+        }
+    }
+}
+
+/// Loads an existing Ed25519 signing key or generates a new one with 0600 permissions on Unix.
+/// Never prints or includes raw private key bytes in errors or logs.
+pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool), ReportError> {
+    if key_file.exists() {
+        let raw = fs::read_to_string(key_file).map_err(|_| ReportError::KeyIoFailed)?;
+        let decoded = hex::decode(raw.trim()).map_err(|_| ReportError::InvalidSigningKey)?;
+        let key_bytes: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| ReportError::InvalidSigningKey)?;
+        return Ok((SigningKey::from_bytes(&key_bytes), false));
+    }
+
+    if let Some(parent) = key_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|_| ReportError::KeyIoFailed)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let key_hex = format!("{}\n", hex::encode(signing_key.to_bytes()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(key_file).map_err(|_| ReportError::KeyIoFailed)?;
+    file.write_all(key_hex.as_bytes())
+        .map_err(|_| ReportError::KeyIoFailed)?;
+    file.sync_all().map_err(|_| ReportError::KeyIoFailed)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(key_file, fs::Permissions::from_mode(0o600))
+            .map_err(|_| ReportError::KeyIoFailed)?;
+    }
+
+    Ok((signing_key, true))
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as an RFC 3339 UTC string.
+pub fn format_unix_utc(secs: u64) -> String {
+    let days_since_epoch = (secs / 86_400) as i64;
+    let secs_of_day = secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC proleptic Gregorian calendar).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn default_methodology() -> MethodologyAndLimitations {
+    MethodologyAndLimitations {
+        verification_scope: "All shielded notes across Sapling, Orchard, and Ironwood (NU6.3) were detected locally via trial decryption using a read-only Unified Incoming Viewing Key (UIVK). Transparent p2pkh receiving addresses were derived locally from the UIVK transparent component up to the configured gap limit and queried against the local Zaino gRPC indexer. No seed phrase or spending key was ever requested, and no viewing key material was logged, persisted in SQLite, or transmitted over any network.".to_string(),
+        shielded_pool_limitations: "Zcash shielded pools (Sapling, Orchard, and Ironwood) cryptographically conceal sender addresses and funding provenance on-chain. An Incoming Viewing Key proves receipt of confirmed funds and exact amounts, but cannot cryptographically identify the sender or source pool for shielded transactions or shielded-to-transparent deshielding outputs. Such transactions are explicitly labeled as 'Insufficient information / Unverifiable' with sender_identified set to false.".to_string(),
+        classification_definitions: vec![
+            ClassificationDefinition {
+                label: "No known risk indicators detected".to_string(),
+                meaning: "Observable transparent inputs or coinbase origins were inspected with no risk indicators detected in local verification scope; real-world identity still cannot be established from chain data alone.".to_string(),
+            },
+            ClassificationDefinition {
+                label: "Potential risk indicators detected".to_string(),
+                meaning: "Observable on-chain data triggered a locally configured review indicator requiring manual compliance follow-up.".to_string(),
+            },
+            ClassificationDefinition {
+                label: "High-risk association detected".to_string(),
+                meaning: "Observable transparent input data matched a verified high-risk indicator under local screening rules.".to_string(),
+            },
+            ClassificationDefinition {
+                label: "Insufficient information / Unverifiable".to_string(),
+                meaning: "Sender address or funding provenance is cryptographically hidden (e.g., Sapling, Orchard, Ironwood, or shielded-funded transparent output) and cannot be verified from viewing keys alone.".to_string(),
+            },
+        ],
+    }
+}
+
+fn summarize_report_payments(payments: &[ReportPayment]) -> ReportSummary {
+    let mut transparent = (0usize, 0u64);
+    let mut sapling = (0usize, 0u64);
+    let mut orchard = (0usize, 0u64);
+    let mut ironwood = (0usize, 0u64);
+
+    for payment in payments {
+        match payment.pool {
+            DetectedPool::Transparent => {
+                transparent.0 += 1;
+                transparent.1 = transparent.1.saturating_add(payment.amount_zat);
+            }
+            DetectedPool::Sapling => {
+                sapling.0 += 1;
+                sapling.1 = sapling.1.saturating_add(payment.amount_zat);
+            }
+            DetectedPool::Orchard => {
+                orchard.0 += 1;
+                orchard.1 = orchard.1.saturating_add(payment.amount_zat);
+            }
+            DetectedPool::Ironwood => {
+                ironwood.0 += 1;
+                ironwood.1 = ironwood.1.saturating_add(payment.amount_zat);
+            }
+        }
+    }
+
+    let total_count = transparent.0 + sapling.0 + orchard.0 + ironwood.0;
+    let total_zat = transparent
+        .1
+        .saturating_add(sapling.1)
+        .saturating_add(orchard.1)
+        .saturating_add(ironwood.1);
+
+    let make = |(count, zat)| PoolSummary {
+        count,
+        total_zat: zat,
+        total_zec: format_zat_as_zec(zat),
+    };
+
+    ReportSummary {
+        transparent: make(transparent),
+        sapling: make(sapling),
+        orchard: make(orchard),
+        ironwood: make(ironwood),
+        total: make((total_count, total_zat)),
+    }
+}
+
+fn to_report_payment(donation: StoredDonation) -> ReportPayment {
+    let amount_zec = format_zat_as_zec(donation.amount_zat);
+    ReportPayment {
+        network: donation.network,
+        txid: donation.txid,
+        pool: donation.pool,
+        output_index: donation.output_index,
+        amount_zat: donation.amount_zat,
+        amount_zec,
+        block_height: donation.block_height,
+        detected: donation.detected,
+        sender_identified: donation.sender_identified,
+        classification: donation.classification,
+        limitations: donation.limitations,
+    }
+}
+
+fn canonical_payload_bytes(
+    metadata: &ReportMetadata,
+    methodology_and_limitations: &MethodologyAndLimitations,
+    summary: &ReportSummary,
+    payments: &[ReportPayment],
+) -> Result<Vec<u8>, ReportError> {
+    let payload = CanonicalPayloadRef {
+        metadata,
+        methodology_and_limitations,
+        summary,
+        payments,
+    };
+    serde_json::to_vec(&payload).map_err(|_| ReportError::SerializeFailed)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+/// Builds and signs an audit report directly from an open `AuditStore`.
+pub fn build_signed_report(
+    store: &AuditStore,
+    signing_key: &SigningKey,
+) -> Result<SignedAuditReport, ReportError> {
+    let latest_run = store
+        .latest_scan_run()?
+        .ok_or(ReportError::NoScanRunsFound)?;
+    let total_scan_runs = store.scan_run_count_for_network(&latest_run.network)?;
+    let stored_donations = store.list_donations(&latest_run.network)?;
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ReportError::TimeError)?
+        .as_secs();
+
+    let metadata = ReportMetadata {
+        tool_name: env!("CARGO_PKG_NAME").to_string(),
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        network: latest_run.network,
+        start_height: latest_run.start_height,
+        end_height: latest_run.end_height,
+        transparent_gap_limit: latest_run.transparent_gap_limit,
+        latest_scan_run_id: latest_run.id,
+        latest_scan_at_utc: format_unix_utc(latest_run.scanned_at_unix),
+        total_scan_runs,
+        generated_at_utc: format_unix_utc(now_unix),
+    };
+
+    let methodology_and_limitations = default_methodology();
+    let payments: Vec<ReportPayment> = stored_donations.into_iter().map(to_report_payment).collect();
+    let summary = summarize_report_payments(&payments);
+
+    let canonical_bytes = canonical_payload_bytes(
+        &metadata,
+        &methodology_and_limitations,
+        &summary,
+        &payments,
+    )?;
+    let payload_sha256 = sha256_hex(&canonical_bytes);
+    let signature = signing_key.sign(&canonical_bytes);
+    let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let signature_hex = hex::encode(signature.to_bytes());
+
+    Ok(SignedAuditReport {
+        metadata,
+        methodology_and_limitations,
+        summary,
+        payments,
+        signature: ReportSignature {
+            algorithm: SIGNATURE_ALGORITHM.to_string(),
+            public_key_hex,
+            payload_sha256,
+            signature_hex,
+        },
+    })
+}
+
+/// Exports signed `audit_report.json` and formatted `audit_report.pdf` into `out_dir`.
+pub fn export_reports(
+    db_path: &Path,
+    key_file: &Path,
+    out_dir: &Path,
+) -> Result<ExportResult, ReportError> {
+    let store = AuditStore::open_existing(db_path)?;
+    let (signing_key, signing_key_generated) = load_or_generate_signing_key(key_file)?;
+    let report = build_signed_report(&store, &signing_key)?;
+
+    fs::create_dir_all(out_dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+
+    let json_path: PathBuf = out_dir.join("audit_report.json");
+    let pdf_path: PathBuf = out_dir.join("audit_report.pdf");
+
+    let json_text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&report).map_err(|_| ReportError::SerializeFailed)?
+    );
+    fs::write(&json_path, json_text.as_bytes())
+        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+
+    let pdf_bytes = render_audit_report_pdf(&report);
+    fs::write(&pdf_path, &pdf_bytes)
+        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+
+    Ok(ExportResult {
+        json_report_path: json_path.display().to_string(),
+        pdf_report_path: pdf_path.display().to_string(),
+        signing_key_generated,
+        algorithm: SIGNATURE_ALGORITHM,
+        public_key_hex: report.signature.public_key_hex,
+        payload_sha256: report.signature.payload_sha256,
+        payments_count: report.payments.len(),
+    })
+}
+
+/// Verifies a signed JSON audit report string by recomputing SHA-256 and checking Ed25519.
+pub fn verify_report_json(json_text: &str) -> Result<(), ReportError> {
+    let report: SignedAuditReport =
+        serde_json::from_str(json_text).map_err(|e| ReportError::InvalidReportJson(e.to_string()))?;
+
+    if report.signature.algorithm != SIGNATURE_ALGORITHM {
+        return Err(ReportError::UnsupportedAlgorithm(report.signature.algorithm));
+    }
+
+    let canonical_bytes = canonical_payload_bytes(
+        &report.metadata,
+        &report.methodology_and_limitations,
+        &report.summary,
+        &report.payments,
+    )?;
+
+    let computed_hash = sha256_hex(&canonical_bytes);
+    if computed_hash != report.signature.payload_sha256 {
+        return Err(ReportError::HashMismatch);
+    }
+
+    let pk_vec =
+        hex::decode(&report.signature.public_key_hex).map_err(|_| ReportError::InvalidPublicKey)?;
+    let pk_bytes: [u8; 32] = pk_vec
+        .try_into()
+        .map_err(|_| ReportError::InvalidPublicKey)?;
+    let verifying_key =
+        VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ReportError::InvalidPublicKey)?;
+
+    let sig_vec = hex::decode(&report.signature.signature_hex)
+        .map_err(|_| ReportError::InvalidSignatureEncoding)?;
+    let sig_bytes: [u8; 64] = sig_vec
+        .try_into()
+        .map_err(|_| ReportError::InvalidSignatureEncoding)?;
+    let signature = Signature::from_bytes(&sig_bytes);
+
+    verifying_key
+        .verify_strict(&canonical_bytes, &signature)
+        .map_err(|_| ReportError::SignatureVerificationFailed)?;
+
+    Ok(())
+}
+
+/// Reads and verifies a signed JSON audit report from disk.
+pub fn verify_report_file(report_path: &Path) -> Result<(), ReportError> {
+    let json_text = fs::read_to_string(report_path)
+        .map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
+    verify_report_json(&json_text)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust PDF rendering using standard built-in PDF Type1 fonts
+// (Helvetica, Helvetica-Bold, Courier) with zero external font dependencies.
+// ---------------------------------------------------------------------------
+
+const PAGE_WIDTH: f32 = 595.0; // A4 width in points
+const PAGE_HEIGHT: f32 = 842.0; // A4 height in points
+const MARGIN_X: f32 = 46.0;
+const MARGIN_TOP: f32 = 48.0;
+const MARGIN_BOTTOM: f32 = 52.0;
+
+const FONT_REGULAR: Name<'static> = Name(b"F1");
+const FONT_BOLD: Name<'static> = Name(b"F2");
+const FONT_MONO: Name<'static> = Name(b"F3");
+
+#[derive(Clone, Copy)]
+enum PdfFont {
+    Regular,
+    Bold,
+    Mono,
+}
+
+impl PdfFont {
+    fn name(self) -> Name<'static> {
+        match self {
+            PdfFont::Regular => FONT_REGULAR,
+            PdfFont::Bold => FONT_BOLD,
+            PdfFont::Mono => FONT_MONO,
+        }
+    }
+}
+
+struct PdfLayout {
+    pages: Vec<Content>,
+    current: Content,
+    y: f32,
+}
+
+impl PdfLayout {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            current: Content::new(),
+            y: PAGE_HEIGHT - MARGIN_TOP,
+        }
+    }
+
+    fn ensure_space(&mut self, needed: f32) {
+        if self.y - needed < MARGIN_BOTTOM {
+            let finished = std::mem::replace(&mut self.current, Content::new());
+            self.pages.push(finished);
+            self.y = PAGE_HEIGHT - MARGIN_TOP;
+        }
+    }
+
+    fn draw_text_at(&mut self, x: f32, y: f32, font: PdfFont, size: f32, text: &str, rgb: (f32, f32, f32)) {
+        let ascii = sanitize_pdf_ascii(text);
+        self.current.save_state();
+        self.current.set_fill_rgb(rgb.0, rgb.1, rgb.2);
+        self.current.begin_text();
+        self.current.set_font(font.name(), size);
+        self.current.next_line(x, y);
+        self.current.show(Str(ascii.as_bytes()));
+        self.current.end_text();
+        self.current.restore_state();
+    }
+
+    fn draw_line(&mut self, y: f32, width: f32, rgb: (f32, f32, f32)) {
+        self.current.save_state();
+        self.current.set_stroke_rgb(rgb.0, rgb.1, rgb.2);
+        self.current.set_line_width(width);
+        self.current.move_to(MARGIN_X, y);
+        self.current.line_to(PAGE_WIDTH - MARGIN_X, y);
+        self.current.stroke();
+        self.current.restore_state();
+    }
+
+    fn draw_filled_rect(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: (f32, f32, f32)) {
+        self.current.save_state();
+        self.current.set_fill_rgb(rgb.0, rgb.1, rgb.2);
+        self.current.rect(x, y, w, h);
+        self.current.fill_nonzero();
+        self.current.restore_state();
+    }
+
+    fn add_section_heading(&mut self, title: &str) {
+        self.ensure_space(34.0);
+        self.y -= 8.0;
+        self.draw_text_at(MARGIN_X, self.y, PdfFont::Bold, 12.0, title, (0.10, 0.22, 0.38));
+        self.y -= 5.0;
+        self.draw_line(self.y, 0.8, (0.75, 0.80, 0.88));
+        self.y -= 14.0;
+    }
+
+    fn add_wrapped_paragraph(
+        &mut self,
+        text: &str,
+        font: PdfFont,
+        size: f32,
+        max_chars: usize,
+        leading: f32,
+        rgb: (f32, f32, f32),
+    ) {
+        for line in wrap_words(text, max_chars) {
+            self.ensure_space(leading + 2.0);
+            self.draw_text_at(MARGIN_X, self.y, font, size, &line, rgb);
+            self.y -= leading;
+        }
+        self.y -= 4.0;
+    }
+
+    fn add_labeled_value(&mut self, label: &str, value: &str, mono_value: bool) {
+        self.ensure_space(15.0);
+        self.draw_text_at(MARGIN_X, self.y, PdfFont::Bold, 9.5, label, (0.20, 0.20, 0.20));
+        let font = if mono_value {
+            PdfFont::Mono
+        } else {
+            PdfFont::Regular
+        };
+        self.draw_text_at(MARGIN_X + 145.0, self.y, font, 9.0, value, (0.12, 0.12, 0.12));
+        self.y -= 14.0;
+    }
+
+    fn finish_pages(mut self) -> Vec<Content> {
+        self.pages.push(self.current);
+        let total = self.pages.len();
+        for (idx, content) in self.pages.iter_mut().enumerate() {
+            let footer = format!(
+                "ZecAudit Local-First Verifiable Donation Audit Report  |  Page {} of {}",
+                idx + 1,
+                total
+            );
+            content.save_state();
+            content.set_stroke_rgb(0.82, 0.84, 0.88);
+            content.set_line_width(0.5);
+            content.move_to(MARGIN_X, MARGIN_BOTTOM - 12.0);
+            content.line_to(PAGE_WIDTH - MARGIN_X, MARGIN_BOTTOM - 12.0);
+            content.stroke();
+            content.set_fill_rgb(0.42, 0.45, 0.50);
+            content.begin_text();
+            content.set_font(FONT_REGULAR, 8.0);
+            content.next_line(MARGIN_X, MARGIN_BOTTOM - 24.0);
+            content.show(Str(footer.as_bytes()));
+            content.end_text();
+            content.restore_state();
+        }
+        self.pages
+    }
+}
+
+fn sanitize_pdf_ascii(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7E {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+fn wrap_words(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.len() + 1 + word.len() <= max_chars {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn wrap_fixed_chunks(text: &str, chunk_len: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let end = (i + chunk_len).min(bytes.len());
+        out.push(String::from_utf8_lossy(&bytes[i..end]).into_owned());
+        i = end;
+    }
+    out
+}
+
+fn pool_display_name(pool: DetectedPool) -> &'static str {
+    match pool {
+        DetectedPool::Transparent => "Transparent",
+        DetectedPool::Sapling => "Sapling",
+        DetectedPool::Orchard => "Orchard",
+        DetectedPool::Ironwood => "Ironwood (NU6.3)",
+    }
+}
+
+/// Renders a formatted, multi-page A4 English audit report PDF using built-in standard PDF fonts.
+pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
+    let mut layout = PdfLayout::new();
+
+    // Header banner
+    let banner_h = 52.0;
+    let banner_y = layout.y - banner_h + 14.0;
+    layout.draw_filled_rect(
+        MARGIN_X,
+        banner_y,
+        PAGE_WIDTH - 2.0 * MARGIN_X,
+        banner_h,
+        (0.10, 0.22, 0.38),
+    );
+    layout.draw_text_at(
+        MARGIN_X + 14.0,
+        banner_y + 30.0,
+        PdfFont::Bold,
+        16.0,
+        "ZecAudit - Verifiable Zcash Donation Audit Report",
+        (1.0, 1.0, 1.0),
+    );
+    let subtitle = format!(
+        "Local-First Selective Disclosure Report  |  Network: {}  |  Tool v{}",
+        report.metadata.network.to_uppercase(),
+        report.metadata.tool_version
+    );
+    layout.draw_text_at(
+        MARGIN_X + 14.0,
+        banner_y + 12.0,
+        PdfFont::Regular,
+        9.5,
+        &subtitle,
+        (0.84, 0.90, 0.96),
+    );
+    layout.y = banner_y - 18.0;
+
+    // Section 1: Metadata
+    layout.add_section_heading("1. Audit Metadata");
+    layout.add_labeled_value("Tool & Schema:", &format!("{} v{} (schema {})", report.metadata.tool_name, report.metadata.tool_version, report.metadata.report_schema_version), false);
+    layout.add_labeled_value("Network:", &report.metadata.network, false);
+    layout.add_labeled_value(
+        "Scanned Block Range:",
+        &format!("{} to {} (inclusive)", report.metadata.start_height, report.metadata.end_height),
+        false,
+    );
+    layout.add_labeled_value(
+        "Transparent Gap Limit:",
+        &format!("{} p2pkh indices (0..{})", report.metadata.transparent_gap_limit, report.metadata.transparent_gap_limit),
+        false,
+    );
+    layout.add_labeled_value(
+        "Latest Scan Run:",
+        &format!("Run #{} at {} ({} total runs)", report.metadata.latest_scan_run_id, report.metadata.latest_scan_at_utc, report.metadata.total_scan_runs),
+        false,
+    );
+    layout.add_labeled_value("Report Generated (UTC):", &report.metadata.generated_at_utc, false);
+
+    // Section 2: Summary Table
+    layout.add_section_heading("2. Donation Summary by Pool");
+    layout.ensure_space(120.0);
+
+    // Table header bar
+    let row_h = 18.0;
+    layout.draw_filled_rect(
+        MARGIN_X,
+        layout.y - 4.0,
+        PAGE_WIDTH - 2.0 * MARGIN_X,
+        row_h,
+        (0.92, 0.94, 0.97),
+    );
+    layout.draw_text_at(MARGIN_X + 8.0, layout.y + 1.0, PdfFont::Bold, 9.5, "Value Pool", (0.10, 0.22, 0.38));
+    layout.draw_text_at(MARGIN_X + 190.0, layout.y + 1.0, PdfFont::Bold, 9.5, "Payments", (0.10, 0.22, 0.38));
+    layout.draw_text_at(MARGIN_X + 280.0, layout.y + 1.0, PdfFont::Bold, 9.5, "Total (ZEC)", (0.10, 0.22, 0.38));
+    layout.draw_text_at(MARGIN_X + 390.0, layout.y + 1.0, PdfFont::Bold, 9.5, "Total (zatoshi)", (0.10, 0.22, 0.38));
+    layout.y -= row_h;
+
+    let summary_rows = [
+        ("Transparent (p2pkh)", &report.summary.transparent, false),
+        ("Sapling", &report.summary.sapling, false),
+        ("Orchard", &report.summary.orchard, false),
+        ("Ironwood (NU6.3)", &report.summary.ironwood, false),
+        ("TOTAL", &report.summary.total, true),
+    ];
+
+    for (label, stats, is_total) in summary_rows {
+        if is_total {
+            layout.draw_line(layout.y + 12.0, 0.8, (0.45, 0.50, 0.58));
+            layout.draw_filled_rect(
+                MARGIN_X,
+                layout.y - 4.0,
+                PAGE_WIDTH - 2.0 * MARGIN_X,
+                row_h,
+                (0.95, 0.96, 0.98),
+            );
+        }
+        let font = if is_total { PdfFont::Bold } else { PdfFont::Regular };
+        layout.draw_text_at(MARGIN_X + 8.0, layout.y + 1.0, font, 9.5, label, (0.12, 0.12, 0.12));
+        layout.draw_text_at(MARGIN_X + 190.0, layout.y + 1.0, PdfFont::Mono, 9.0, &stats.count.to_string(), (0.12, 0.12, 0.12));
+        layout.draw_text_at(MARGIN_X + 280.0, layout.y + 1.0, PdfFont::Mono, 9.0, &stats.total_zec, (0.12, 0.12, 0.12));
+        layout.draw_text_at(MARGIN_X + 390.0, layout.y + 1.0, PdfFont::Mono, 9.0, &stats.total_zat.to_string(), (0.12, 0.12, 0.12));
+        layout.y -= row_h;
+    }
+    layout.y -= 6.0;
+
+    // Section 3: Confirmed Donations Table / Detailed Entries
+    layout.add_section_heading("3. Confirmed Donations");
+    if report.payments.is_empty() {
+        layout.add_wrapped_paragraph(
+            "No confirmed donations were recorded for the scanned block range.",
+            PdfFont::Regular,
+            9.5,
+            92,
+            13.0,
+            (0.25, 0.25, 0.25),
+        );
+    } else {
+        for (idx, payment) in report.payments.iter().enumerate() {
+            layout.ensure_space(86.0);
+            let header = format!(
+                "#{}  |  Height {}  |  Pool: {}  |  Output #{}  |  Amount: {} ZEC ({} zat)",
+                idx + 1,
+                payment.block_height,
+                pool_display_name(payment.pool),
+                payment.output_index,
+                payment.amount_zec,
+                payment.amount_zat
+            );
+            layout.draw_filled_rect(
+                MARGIN_X,
+                layout.y - 3.0,
+                PAGE_WIDTH - 2.0 * MARGIN_X,
+                16.0,
+                (0.95, 0.96, 0.98),
+            );
+            layout.draw_text_at(MARGIN_X + 6.0, layout.y + 1.0, PdfFont::Bold, 9.0, &header, (0.10, 0.22, 0.38));
+            layout.y -= 17.0;
+
+            layout.draw_text_at(MARGIN_X + 6.0, layout.y, PdfFont::Bold, 8.5, "TXID:", (0.25, 0.25, 0.25));
+            layout.draw_text_at(MARGIN_X + 42.0, layout.y, PdfFont::Mono, 8.2, &payment.txid, (0.12, 0.12, 0.12));
+            layout.y -= 12.5;
+
+            let meta_line = format!(
+                "Detected: {}   |   Sender Identified: {}   |   Classification: {}",
+                payment.detected, payment.sender_identified, payment.classification
+            );
+            layout.draw_text_at(MARGIN_X + 6.0, layout.y, PdfFont::Regular, 8.5, &meta_line, (0.15, 0.15, 0.15));
+            layout.y -= 12.5;
+
+            for line in wrap_words(&format!("Limitations: {}", payment.limitations), 96) {
+                layout.ensure_space(12.0);
+                layout.draw_text_at(MARGIN_X + 6.0, layout.y, PdfFont::Regular, 8.2, &line, (0.32, 0.34, 0.38));
+                layout.y -= 11.5;
+            }
+            layout.y -= 6.0;
+        }
+    }
+
+    // Section 4: Methodology & Cryptographic Limitations
+    layout.add_section_heading("4. Methodology & Cryptographic Limitations");
+    layout.ensure_space(20.0);
+    layout.draw_text_at(MARGIN_X, layout.y, PdfFont::Bold, 9.5, "Verification Scope", (0.15, 0.15, 0.15));
+    layout.y -= 13.0;
+    layout.add_wrapped_paragraph(
+        &report.methodology_and_limitations.verification_scope,
+        PdfFont::Regular,
+        9.0,
+        94,
+        12.5,
+        (0.18, 0.18, 0.18),
+    );
+
+    layout.ensure_space(20.0);
+    layout.draw_text_at(MARGIN_X, layout.y, PdfFont::Bold, 9.5, "Shielded Pool Privacy Limitations", (0.15, 0.15, 0.15));
+    layout.y -= 13.0;
+    layout.add_wrapped_paragraph(
+        &report.methodology_and_limitations.shielded_pool_limitations,
+        PdfFont::Regular,
+        9.0,
+        94,
+        12.5,
+        (0.18, 0.18, 0.18),
+    );
+
+    layout.ensure_space(20.0);
+    layout.draw_text_at(MARGIN_X, layout.y, PdfFont::Bold, 9.5, "Classification Definitions", (0.15, 0.15, 0.15));
+    layout.y -= 13.0;
+    for def in &report.methodology_and_limitations.classification_definitions {
+        let entry = format!("- {}: {}", def.label, def.meaning);
+        layout.add_wrapped_paragraph(&entry, PdfFont::Regular, 8.5, 96, 11.5, (0.22, 0.22, 0.22));
+    }
+
+    // Section 5: Cryptographic Integrity & Signature
+    layout.add_section_heading("5. Cryptographic Integrity & Ed25519 Signature");
+    layout.add_labeled_value("Signature Algorithm:", &report.signature.algorithm, false);
+    layout.add_labeled_value("Public Key (Ed25519):", &report.signature.public_key_hex, true);
+    layout.add_labeled_value("Payload SHA-256:", &report.signature.payload_sha256, true);
+
+    layout.ensure_space(36.0);
+    layout.draw_text_at(MARGIN_X, layout.y, PdfFont::Bold, 9.5, "Signature (hex):", (0.20, 0.20, 0.20));
+    let sig_chunks = wrap_fixed_chunks(&report.signature.signature_hex, 64);
+    for (idx, chunk) in sig_chunks.iter().enumerate() {
+        if idx > 0 {
+            layout.y -= 12.0;
+            layout.ensure_space(14.0);
+        }
+        layout.draw_text_at(MARGIN_X + 145.0, layout.y, PdfFont::Mono, 8.5, chunk, (0.12, 0.12, 0.12));
+    }
+    layout.y -= 18.0;
+
+    layout.add_wrapped_paragraph(
+        "To verify this report offline, run: zecaudit verify-report --report ./reports_out/audit_report.json",
+        PdfFont::Mono,
+        8.5,
+        88,
+        12.0,
+        (0.10, 0.22, 0.38),
+    );
+
+    let page_contents = layout.finish_pages();
+
+    // Assemble final PDF document using pdf-writer
+    let mut pdf = Pdf::new();
+    let catalog_id = Ref::new(1);
+    let page_tree_id = Ref::new(2);
+    let font_regular_id = Ref::new(3);
+    let font_bold_id = Ref::new(4);
+    let font_mono_id = Ref::new(5);
+
+    let mut next_id = 6;
+    let mut page_ids = Vec::with_capacity(page_contents.len());
+    let mut content_ids = Vec::with_capacity(page_contents.len());
+    for _ in 0..page_contents.len() {
+        page_ids.push(Ref::new(next_id));
+        next_id += 1;
+        content_ids.push(Ref::new(next_id));
+        next_id += 1;
+    }
+
+    pdf.catalog(catalog_id).pages(page_tree_id);
+    pdf.pages(page_tree_id)
+        .kids(page_ids.iter().copied())
+        .count(page_ids.len() as i32);
+
+    pdf.type1_font(font_regular_id).base_font(Name(b"Helvetica"));
+    pdf.type1_font(font_bold_id)
+        .base_font(Name(b"Helvetica-Bold"));
+    pdf.type1_font(font_mono_id).base_font(Name(b"Courier"));
+
+    for ((&page_id, &content_id), content) in page_ids
+        .iter()
+        .zip(content_ids.iter())
+        .zip(page_contents.into_iter())
+    {
+        let mut page = pdf.page(page_id);
+        page.media_box(Rect::new(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT));
+        page.parent(page_tree_id);
+        page.contents(content_id);
+        let mut resources = page.resources();
+        let mut fonts = resources.fonts();
+        fonts.pair(FONT_REGULAR, font_regular_id);
+        fonts.pair(FONT_BOLD, font_bold_id);
+        fonts.pair(FONT_MONO, font_mono_id);
+        fonts.finish();
+        resources.finish();
+        page.finish();
+
+        pdf.stream(content_id, &content.finish());
+    }
+
+    pdf.finish()
+}
