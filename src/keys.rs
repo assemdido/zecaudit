@@ -58,7 +58,10 @@ impl fmt::Display for KeyError {
                 write!(f, "UIVK contains invalid pool key material")
             }
             KeyError::TransparentDerivationFailed => {
-                write!(f, "failed to derive transparent receiving address from UIVK")
+                write!(
+                    f,
+                    "failed to derive transparent receiving address from UIVK"
+                )
             }
             KeyError::SerializeFailed => write!(f, "failed to serialize inspection output"),
         }
@@ -142,8 +145,8 @@ pub fn derive_transparent_addresses(
 
     let mut derived = Vec::with_capacity(gap_limit as usize);
     for index in 0..gap_limit {
-        let child_index =
-            NonHardenedChildIndex::from_index(index).ok_or(KeyError::TransparentDerivationFailed)?;
+        let child_index = NonHardenedChildIndex::from_index(index)
+            .ok_or(KeyError::TransparentDerivationFailed)?;
         let address = ext_ivk
             .derive_address(child_index)
             .map_err(|_| KeyError::TransparentDerivationFailed)?;

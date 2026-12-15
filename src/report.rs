@@ -150,7 +150,10 @@ impl fmt::Display for ReportError {
                 write!(f, "failed to read or write Ed25519 signing key file")
             }
             ReportError::InvalidSigningKey => {
-                write!(f, "signing key file does not contain a valid 32-byte Ed25519 key")
+                write!(
+                    f,
+                    "signing key file does not contain a valid 32-byte Ed25519 key"
+                )
             }
             ReportError::OutDirCreateFailed(msg) => {
                 write!(f, "failed to create report output directory: {msg}")
@@ -168,7 +171,10 @@ impl fmt::Display for ReportError {
                 write!(f, "unsupported signature algorithm: '{alg}'")
             }
             ReportError::HashMismatch => {
-                write!(f, "SHA-256 payload digest mismatch (report content was modified)")
+                write!(
+                    f,
+                    "SHA-256 payload digest mismatch (report content was modified)"
+                )
             }
             ReportError::InvalidPublicKey => {
                 write!(f, "invalid Ed25519 public key encoding in report")
@@ -180,7 +186,9 @@ impl fmt::Display for ReportError {
                 write!(f, "Ed25519 signature verification failed")
             }
             ReportError::SerializeFailed => write!(f, "failed to serialize audit report"),
-            ReportError::TimeError => write!(f, "system clock error while formatting report timestamp"),
+            ReportError::TimeError => {
+                write!(f, "system clock error while formatting report timestamp")
+            }
         }
     }
 }
@@ -399,15 +407,14 @@ pub fn build_signed_report(
     };
 
     let methodology_and_limitations = default_methodology();
-    let payments: Vec<ReportPayment> = stored_donations.into_iter().map(to_report_payment).collect();
+    let payments: Vec<ReportPayment> = stored_donations
+        .into_iter()
+        .map(to_report_payment)
+        .collect();
     let summary = summarize_report_payments(&payments);
 
-    let canonical_bytes = canonical_payload_bytes(
-        &metadata,
-        &methodology_and_limitations,
-        &summary,
-        &payments,
-    )?;
+    let canonical_bytes =
+        canonical_payload_bytes(&metadata, &methodology_and_limitations, &summary, &payments)?;
     let payload_sha256 = sha256_hex(&canonical_bytes);
     let signature = signing_key.sign(&canonical_bytes);
     let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
@@ -450,8 +457,7 @@ pub fn export_reports(
         .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
 
     let pdf_bytes = render_audit_report_pdf(&report);
-    fs::write(&pdf_path, &pdf_bytes)
-        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    fs::write(&pdf_path, &pdf_bytes).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
 
     Ok(ExportResult {
         json_report_path: json_path.display().to_string(),
@@ -466,11 +472,13 @@ pub fn export_reports(
 
 /// Verifies a signed JSON audit report string by recomputing SHA-256 and checking Ed25519.
 pub fn verify_report_json(json_text: &str) -> Result<(), ReportError> {
-    let report: SignedAuditReport =
-        serde_json::from_str(json_text).map_err(|e| ReportError::InvalidReportJson(e.to_string()))?;
+    let report: SignedAuditReport = serde_json::from_str(json_text)
+        .map_err(|e| ReportError::InvalidReportJson(e.to_string()))?;
 
     if report.signature.algorithm != SIGNATURE_ALGORITHM {
-        return Err(ReportError::UnsupportedAlgorithm(report.signature.algorithm));
+        return Err(ReportError::UnsupportedAlgorithm(
+            report.signature.algorithm,
+        ));
     }
 
     let canonical_bytes = canonical_payload_bytes(
@@ -569,7 +577,15 @@ impl PdfLayout {
         }
     }
 
-    fn draw_text_at(&mut self, x: f32, y: f32, font: PdfFont, size: f32, text: &str, rgb: (f32, f32, f32)) {
+    fn draw_text_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        font: PdfFont,
+        size: f32,
+        text: &str,
+        rgb: (f32, f32, f32),
+    ) {
         let ascii = sanitize_pdf_ascii(text);
         self.current.save_state();
         self.current.set_fill_rgb(rgb.0, rgb.1, rgb.2);
@@ -602,7 +618,14 @@ impl PdfLayout {
     fn add_section_heading(&mut self, title: &str) {
         self.ensure_space(34.0);
         self.y -= 8.0;
-        self.draw_text_at(MARGIN_X, self.y, PdfFont::Bold, 12.0, title, (0.10, 0.22, 0.38));
+        self.draw_text_at(
+            MARGIN_X,
+            self.y,
+            PdfFont::Bold,
+            12.0,
+            title,
+            (0.10, 0.22, 0.38),
+        );
         self.y -= 5.0;
         self.draw_line(self.y, 0.8, (0.75, 0.80, 0.88));
         self.y -= 14.0;
@@ -627,13 +650,27 @@ impl PdfLayout {
 
     fn add_labeled_value(&mut self, label: &str, value: &str, mono_value: bool) {
         self.ensure_space(15.0);
-        self.draw_text_at(MARGIN_X, self.y, PdfFont::Bold, 9.5, label, (0.20, 0.20, 0.20));
+        self.draw_text_at(
+            MARGIN_X,
+            self.y,
+            PdfFont::Bold,
+            9.5,
+            label,
+            (0.20, 0.20, 0.20),
+        );
         let font = if mono_value {
             PdfFont::Mono
         } else {
             PdfFont::Regular
         };
-        self.draw_text_at(MARGIN_X + 145.0, self.y, font, 9.0, value, (0.12, 0.12, 0.12));
+        self.draw_text_at(
+            MARGIN_X + 145.0,
+            self.y,
+            font,
+            9.0,
+            value,
+            (0.12, 0.12, 0.12),
+        );
         self.y -= 14.0;
     }
 
@@ -760,24 +797,48 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
 
     // Section 1: Metadata
     layout.add_section_heading("1. Audit Metadata");
-    layout.add_labeled_value("Tool & Schema:", &format!("{} v{} (schema {})", report.metadata.tool_name, report.metadata.tool_version, report.metadata.report_schema_version), false);
+    layout.add_labeled_value(
+        "Tool & Schema:",
+        &format!(
+            "{} v{} (schema {})",
+            report.metadata.tool_name,
+            report.metadata.tool_version,
+            report.metadata.report_schema_version
+        ),
+        false,
+    );
     layout.add_labeled_value("Network:", &report.metadata.network, false);
     layout.add_labeled_value(
         "Scanned Block Range:",
-        &format!("{} to {} (inclusive)", report.metadata.start_height, report.metadata.end_height),
+        &format!(
+            "{} to {} (inclusive)",
+            report.metadata.start_height, report.metadata.end_height
+        ),
         false,
     );
     layout.add_labeled_value(
         "Transparent Gap Limit:",
-        &format!("{} p2pkh indices (0..{})", report.metadata.transparent_gap_limit, report.metadata.transparent_gap_limit),
+        &format!(
+            "{} p2pkh indices (0..{})",
+            report.metadata.transparent_gap_limit, report.metadata.transparent_gap_limit
+        ),
         false,
     );
     layout.add_labeled_value(
         "Latest Scan Run:",
-        &format!("Run #{} at {} ({} total runs)", report.metadata.latest_scan_run_id, report.metadata.latest_scan_at_utc, report.metadata.total_scan_runs),
+        &format!(
+            "Run #{} at {} ({} total runs)",
+            report.metadata.latest_scan_run_id,
+            report.metadata.latest_scan_at_utc,
+            report.metadata.total_scan_runs
+        ),
         false,
     );
-    layout.add_labeled_value("Report Generated (UTC):", &report.metadata.generated_at_utc, false);
+    layout.add_labeled_value(
+        "Report Generated (UTC):",
+        &report.metadata.generated_at_utc,
+        false,
+    );
 
     // Section 2: Summary Table
     layout.add_section_heading("2. Donation Summary by Pool");
@@ -792,10 +853,38 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         row_h,
         (0.92, 0.94, 0.97),
     );
-    layout.draw_text_at(MARGIN_X + 8.0, layout.y + 1.0, PdfFont::Bold, 9.5, "Value Pool", (0.10, 0.22, 0.38));
-    layout.draw_text_at(MARGIN_X + 190.0, layout.y + 1.0, PdfFont::Bold, 9.5, "Payments", (0.10, 0.22, 0.38));
-    layout.draw_text_at(MARGIN_X + 280.0, layout.y + 1.0, PdfFont::Bold, 9.5, "Total (ZEC)", (0.10, 0.22, 0.38));
-    layout.draw_text_at(MARGIN_X + 390.0, layout.y + 1.0, PdfFont::Bold, 9.5, "Total (zatoshi)", (0.10, 0.22, 0.38));
+    layout.draw_text_at(
+        MARGIN_X + 8.0,
+        layout.y + 1.0,
+        PdfFont::Bold,
+        9.5,
+        "Value Pool",
+        (0.10, 0.22, 0.38),
+    );
+    layout.draw_text_at(
+        MARGIN_X + 190.0,
+        layout.y + 1.0,
+        PdfFont::Bold,
+        9.5,
+        "Payments",
+        (0.10, 0.22, 0.38),
+    );
+    layout.draw_text_at(
+        MARGIN_X + 280.0,
+        layout.y + 1.0,
+        PdfFont::Bold,
+        9.5,
+        "Total (ZEC)",
+        (0.10, 0.22, 0.38),
+    );
+    layout.draw_text_at(
+        MARGIN_X + 390.0,
+        layout.y + 1.0,
+        PdfFont::Bold,
+        9.5,
+        "Total (zatoshi)",
+        (0.10, 0.22, 0.38),
+    );
     layout.y -= row_h;
 
     let summary_rows = [
@@ -817,11 +906,43 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
                 (0.95, 0.96, 0.98),
             );
         }
-        let font = if is_total { PdfFont::Bold } else { PdfFont::Regular };
-        layout.draw_text_at(MARGIN_X + 8.0, layout.y + 1.0, font, 9.5, label, (0.12, 0.12, 0.12));
-        layout.draw_text_at(MARGIN_X + 190.0, layout.y + 1.0, PdfFont::Mono, 9.0, &stats.count.to_string(), (0.12, 0.12, 0.12));
-        layout.draw_text_at(MARGIN_X + 280.0, layout.y + 1.0, PdfFont::Mono, 9.0, &stats.total_zec, (0.12, 0.12, 0.12));
-        layout.draw_text_at(MARGIN_X + 390.0, layout.y + 1.0, PdfFont::Mono, 9.0, &stats.total_zat.to_string(), (0.12, 0.12, 0.12));
+        let font = if is_total {
+            PdfFont::Bold
+        } else {
+            PdfFont::Regular
+        };
+        layout.draw_text_at(
+            MARGIN_X + 8.0,
+            layout.y + 1.0,
+            font,
+            9.5,
+            label,
+            (0.12, 0.12, 0.12),
+        );
+        layout.draw_text_at(
+            MARGIN_X + 190.0,
+            layout.y + 1.0,
+            PdfFont::Mono,
+            9.0,
+            &stats.count.to_string(),
+            (0.12, 0.12, 0.12),
+        );
+        layout.draw_text_at(
+            MARGIN_X + 280.0,
+            layout.y + 1.0,
+            PdfFont::Mono,
+            9.0,
+            &stats.total_zec,
+            (0.12, 0.12, 0.12),
+        );
+        layout.draw_text_at(
+            MARGIN_X + 390.0,
+            layout.y + 1.0,
+            PdfFont::Mono,
+            9.0,
+            &stats.total_zat.to_string(),
+            (0.12, 0.12, 0.12),
+        );
         layout.y -= row_h;
     }
     layout.y -= 6.0;
@@ -856,23 +977,58 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
                 16.0,
                 (0.95, 0.96, 0.98),
             );
-            layout.draw_text_at(MARGIN_X + 6.0, layout.y + 1.0, PdfFont::Bold, 9.0, &header, (0.10, 0.22, 0.38));
+            layout.draw_text_at(
+                MARGIN_X + 6.0,
+                layout.y + 1.0,
+                PdfFont::Bold,
+                9.0,
+                &header,
+                (0.10, 0.22, 0.38),
+            );
             layout.y -= 17.0;
 
-            layout.draw_text_at(MARGIN_X + 6.0, layout.y, PdfFont::Bold, 8.5, "TXID:", (0.25, 0.25, 0.25));
-            layout.draw_text_at(MARGIN_X + 42.0, layout.y, PdfFont::Mono, 8.2, &payment.txid, (0.12, 0.12, 0.12));
+            layout.draw_text_at(
+                MARGIN_X + 6.0,
+                layout.y,
+                PdfFont::Bold,
+                8.5,
+                "TXID:",
+                (0.25, 0.25, 0.25),
+            );
+            layout.draw_text_at(
+                MARGIN_X + 42.0,
+                layout.y,
+                PdfFont::Mono,
+                8.2,
+                &payment.txid,
+                (0.12, 0.12, 0.12),
+            );
             layout.y -= 12.5;
 
             let meta_line = format!(
                 "Detected: {}   |   Sender Identified: {}   |   Classification: {}",
                 payment.detected, payment.sender_identified, payment.classification
             );
-            layout.draw_text_at(MARGIN_X + 6.0, layout.y, PdfFont::Regular, 8.5, &meta_line, (0.15, 0.15, 0.15));
+            layout.draw_text_at(
+                MARGIN_X + 6.0,
+                layout.y,
+                PdfFont::Regular,
+                8.5,
+                &meta_line,
+                (0.15, 0.15, 0.15),
+            );
             layout.y -= 12.5;
 
             for line in wrap_words(&format!("Limitations: {}", payment.limitations), 96) {
                 layout.ensure_space(12.0);
-                layout.draw_text_at(MARGIN_X + 6.0, layout.y, PdfFont::Regular, 8.2, &line, (0.32, 0.34, 0.38));
+                layout.draw_text_at(
+                    MARGIN_X + 6.0,
+                    layout.y,
+                    PdfFont::Regular,
+                    8.2,
+                    &line,
+                    (0.32, 0.34, 0.38),
+                );
                 layout.y -= 11.5;
             }
             layout.y -= 6.0;
@@ -882,7 +1038,14 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     // Section 4: Methodology & Cryptographic Limitations
     layout.add_section_heading("4. Methodology & Cryptographic Limitations");
     layout.ensure_space(20.0);
-    layout.draw_text_at(MARGIN_X, layout.y, PdfFont::Bold, 9.5, "Verification Scope", (0.15, 0.15, 0.15));
+    layout.draw_text_at(
+        MARGIN_X,
+        layout.y,
+        PdfFont::Bold,
+        9.5,
+        "Verification Scope",
+        (0.15, 0.15, 0.15),
+    );
     layout.y -= 13.0;
     layout.add_wrapped_paragraph(
         &report.methodology_and_limitations.verification_scope,
@@ -894,7 +1057,14 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     );
 
     layout.ensure_space(20.0);
-    layout.draw_text_at(MARGIN_X, layout.y, PdfFont::Bold, 9.5, "Shielded Pool Privacy Limitations", (0.15, 0.15, 0.15));
+    layout.draw_text_at(
+        MARGIN_X,
+        layout.y,
+        PdfFont::Bold,
+        9.5,
+        "Shielded Pool Privacy Limitations",
+        (0.15, 0.15, 0.15),
+    );
     layout.y -= 13.0;
     layout.add_wrapped_paragraph(
         &report.methodology_and_limitations.shielded_pool_limitations,
@@ -906,9 +1076,19 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     );
 
     layout.ensure_space(20.0);
-    layout.draw_text_at(MARGIN_X, layout.y, PdfFont::Bold, 9.5, "Classification Definitions", (0.15, 0.15, 0.15));
+    layout.draw_text_at(
+        MARGIN_X,
+        layout.y,
+        PdfFont::Bold,
+        9.5,
+        "Classification Definitions",
+        (0.15, 0.15, 0.15),
+    );
     layout.y -= 13.0;
-    for def in &report.methodology_and_limitations.classification_definitions {
+    for def in &report
+        .methodology_and_limitations
+        .classification_definitions
+    {
         let entry = format!("- {}: {}", def.label, def.meaning);
         layout.add_wrapped_paragraph(&entry, PdfFont::Regular, 8.5, 96, 11.5, (0.22, 0.22, 0.22));
     }
@@ -916,18 +1096,36 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     // Section 5: Cryptographic Integrity & Signature
     layout.add_section_heading("5. Cryptographic Integrity & Ed25519 Signature");
     layout.add_labeled_value("Signature Algorithm:", &report.signature.algorithm, false);
-    layout.add_labeled_value("Public Key (Ed25519):", &report.signature.public_key_hex, true);
+    layout.add_labeled_value(
+        "Public Key (Ed25519):",
+        &report.signature.public_key_hex,
+        true,
+    );
     layout.add_labeled_value("Payload SHA-256:", &report.signature.payload_sha256, true);
 
     layout.ensure_space(36.0);
-    layout.draw_text_at(MARGIN_X, layout.y, PdfFont::Bold, 9.5, "Signature (hex):", (0.20, 0.20, 0.20));
+    layout.draw_text_at(
+        MARGIN_X,
+        layout.y,
+        PdfFont::Bold,
+        9.5,
+        "Signature (hex):",
+        (0.20, 0.20, 0.20),
+    );
     let sig_chunks = wrap_fixed_chunks(&report.signature.signature_hex, 64);
     for (idx, chunk) in sig_chunks.iter().enumerate() {
         if idx > 0 {
             layout.y -= 12.0;
             layout.ensure_space(14.0);
         }
-        layout.draw_text_at(MARGIN_X + 145.0, layout.y, PdfFont::Mono, 8.5, chunk, (0.12, 0.12, 0.12));
+        layout.draw_text_at(
+            MARGIN_X + 145.0,
+            layout.y,
+            PdfFont::Mono,
+            8.5,
+            chunk,
+            (0.12, 0.12, 0.12),
+        );
     }
     layout.y -= 18.0;
 
@@ -965,15 +1163,14 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         .kids(page_ids.iter().copied())
         .count(page_ids.len() as i32);
 
-    pdf.type1_font(font_regular_id).base_font(Name(b"Helvetica"));
+    pdf.type1_font(font_regular_id)
+        .base_font(Name(b"Helvetica"));
     pdf.type1_font(font_bold_id)
         .base_font(Name(b"Helvetica-Bold"));
     pdf.type1_font(font_mono_id).base_font(Name(b"Courier"));
 
-    for ((&page_id, &content_id), content) in page_ids
-        .iter()
-        .zip(content_ids.iter())
-        .zip(page_contents.into_iter())
+    for ((&page_id, &content_id), content) in
+        page_ids.iter().zip(content_ids.iter()).zip(page_contents)
     {
         let mut page = pdf.page(page_id);
         page.media_box(Rect::new(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT));

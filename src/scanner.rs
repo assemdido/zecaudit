@@ -271,8 +271,8 @@ pub async fn scan_zaino(
             .map_err(|e| ScanError::GrpcFailed(format!("GetBlockRange stream: {}", e.message())))?
         {
             let block_height = block.height;
-            let height_u32 =
-                u32::try_from(block_height).map_err(|_| ScanError::InvalidBlockHeight(block_height))?;
+            let height_u32 = u32::try_from(block_height)
+                .map_err(|_| ScanError::InvalidBlockHeight(block_height))?;
             let consensus_height = BlockHeight::from_u32(height_u32);
             let zip212 = zip212_enforcement(&network, consensus_height);
 

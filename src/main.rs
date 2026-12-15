@@ -91,7 +91,8 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::InspectKey { uivk_file, network } => match inspect_uivk_file(&uivk_file, network) {
+        Commands::InspectKey { uivk_file, network } => match inspect_uivk_file(&uivk_file, network)
+        {
             Ok(json) => {
                 println!("{json}");
                 ExitCode::SUCCESS
@@ -117,14 +118,14 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let mut output = match scan_zaino(&uivk, network, &endpoint, start_height, gap_limit).await
-            {
-                Ok(out) => out,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let mut output =
+                match scan_zaino(&uivk, network, &endpoint, start_height, gap_limit).await {
+                    Ok(out) => out,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
 
             let mut audit_store = match AuditStore::open(&db) {
                 Ok(s) => s,
@@ -450,7 +451,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&key_path).expect("key metadata").permissions().mode() & 0o777;
+            let mode = fs::metadata(&key_path)
+                .expect("key metadata")
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600, "signing key file must have 0600 permissions");
         }
 
@@ -466,7 +471,10 @@ mod tests {
         verify_report_file(&json_path).expect("unmodified report must verify as VALID");
 
         // Check PDF header/trailer and verify private signing key never appears in JSON or PDF.
-        let priv_key_hex = fs::read_to_string(&key_path).expect("read key").trim().to_string();
+        let priv_key_hex = fs::read_to_string(&key_path)
+            .expect("read key")
+            .trim()
+            .to_string();
         let json_text = fs::read_to_string(&json_path).expect("read json");
         let pdf_bytes = fs::read(&pdf_path).expect("read pdf");
         assert!(pdf_bytes.starts_with(b"%PDF-1."));
@@ -486,7 +494,8 @@ mod tests {
         ));
 
         // Tamper 2: alter a single character in methodology text -> must fail with HashMismatch.
-        let tampered_text = json_text.replacen("Insufficient information", "Sufficient information", 1);
+        let tampered_text =
+            json_text.replacen("Insufficient information", "Sufficient information", 1);
         assert!(matches!(
             verify_report_json(&tampered_text),
             Err(ReportError::HashMismatch)

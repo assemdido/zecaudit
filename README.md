@@ -271,21 +271,19 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
 ---
 
-## Roadmap (Zcash Community Grants / CDRGP)
+## Roadmap
 
-- **Milestone 1 (PoC Complete):**
+- **Current Release (v0.1.0):**
   - Local ZIP-316 UIVK inspection and transparent `p2pkh` gap-limit derivation.
   - Zaino gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3).
   - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence.
   - Ed25519-signed English JSON and pure-Rust PDF audit reports with offline CLI verification.
-- **Milestone 2 (Full Accounting & Selective Disclosure):**
-  - Optional UFVK support for outgoing spend/change reconciliation and net treasury balance verification.
-  - Encrypted memo extraction with opt-in redaction rules for selective disclosure (donor receipts, grant milestones, tax categories).
-  - Chain reorganization handling and incremental block checkpointing.
-- **Milestone 3 (Compliance Tooling & Ecosystem Release):**
-  - Pluggable local-only screening lists for observable transparent inputs (zero external API telemetry).
-  - Multi-account campaign management, CSV/accounting ledger exports, and reproducible release binaries for Linux, macOS, and Windows.
-  - Comprehensive Mainnet and Testnet integration suite against Z3 (`zebra` + `zaino` + `zallet`).
+- **Next Technical Milestones:**
+  - **Mainnet and Testnet Support:** End-to-end validation and sync checkpointing against live Z3 (`zebra` + `zaino`) nodes on Mainnet and Testnet.
+  - **Encrypted Memo Extraction:** Optional fetching and local decryption of shielded transaction memos (`GetTransaction`) with selective disclosure and redaction filters.
+  - **CSV and Accounting Exports:** Deterministic CSV export format alongside signed JSON and PDF reports for bookkeeping and spreadsheet reconciliation.
+  - **UFVK & Reorg Resilience:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation, plus automated chain-reorganization rollback handling.
+  - **Pluggable Local Screening:** Local-only screening list hooks for observable transparent inputs with zero external API telemetry, plus reproducible release binaries for Linux, macOS, and Windows.
 
 ---
 
