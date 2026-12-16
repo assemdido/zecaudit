@@ -63,7 +63,7 @@ enum Commands {
         db: PathBuf,
     },
 
-    /// Export Ed25519-signed English JSON and PDF audit reports from local SQLite storage.
+    /// Export Ed25519-signed English JSON, CSV, and PDF audit reports from local SQLite storage.
     ExportReport {
         /// Path to the local SQLite database produced by 'zecaudit scan'.
         #[arg(long, default_value = "zecaudit.db")]
@@ -73,16 +73,20 @@ enum Commands {
         #[arg(long, default_value = ".secrets/signing.key")]
         key_file: PathBuf,
 
-        /// Output directory where audit_report.json and audit_report.pdf will be written.
+        /// Output directory where audit_report.json, audit_report.csv, and audit_report.pdf will be written.
         #[arg(long, default_value = "./reports_out")]
         out_dir: PathBuf,
     },
 
-    /// Verify the SHA-256 digest and Ed25519 signature of an exported JSON audit report.
+    /// Verify the SHA-256 digest, Ed25519 signature, and optional CSV digest of an audit report.
     VerifyReport {
         /// Path to the signed audit_report.json file.
         #[arg(long)]
         report: PathBuf,
+
+        /// Optional explicit path to audit_report.csv (defaults to sibling audit_report.csv if present).
+        #[arg(long)]
+        csv: Option<PathBuf>,
     },
 }
 
@@ -185,7 +189,8 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::VerifyReport { report } => match verify_report_file(&report) {
+        Commands::VerifyReport { report, csv } => match verify_report_file(&report, csv.as_deref())
+        {
             Ok(()) => {
                 println!("VALID");
                 ExitCode::SUCCESS
@@ -209,7 +214,8 @@ mod tests {
     use crate::keys::{derive_transparent_addresses, inspect_uivk_to_json};
     use crate::network::CliNetwork;
     use crate::report::{
-        ReportError, export_reports, format_unix_utc, verify_report_file, verify_report_json,
+        ReportError, export_reports, format_unix_utc, sanitize_csv_cell, verify_report_file,
+        verify_report_json,
     };
     use crate::scanner::{
         DetectedPayment, DetectedPool, ScanOutput, format_zat_as_zec, scan_output_to_json,
@@ -465,26 +471,86 @@ mod tests {
         assert_eq!(export2.public_key_hex, export1.public_key_hex);
 
         let json_path = out_dir.join("audit_report.json");
+        let csv_path = out_dir.join("audit_report.csv");
         let pdf_path = out_dir.join("audit_report.pdf");
 
-        // Verify unmodified signed JSON report succeeds.
-        verify_report_file(&json_path).expect("unmodified report must verify as VALID");
+        // Verify unmodified signed JSON report and sibling CSV succeed.
+        verify_report_file(&json_path, None)
+            .expect("unmodified report and sibling CSV must verify as VALID");
+        verify_report_file(&json_path, Some(&csv_path))
+            .expect("explicit --csv verification must succeed");
 
-        // Check PDF header/trailer and verify private signing key never appears in JSON or PDF.
+        // Check PDF header/trailer and verify private signing key never appears in JSON, CSV, or PDF.
         let priv_key_hex = fs::read_to_string(&key_path)
             .expect("read key")
             .trim()
             .to_string();
         let json_text = fs::read_to_string(&json_path).expect("read json");
+        let csv_text = fs::read_to_string(&csv_path).expect("read csv");
         let pdf_bytes = fs::read(&pdf_path).expect("read pdf");
         assert!(pdf_bytes.starts_with(b"%PDF-1."));
         assert!(pdf_bytes.ends_with(b"%%EOF\n") || pdf_bytes.ends_with(b"%%EOF"));
         assert!(!json_text.contains(&priv_key_hex));
+        assert!(!csv_text.contains(&priv_key_hex));
         assert!(!String::from_utf8_lossy(&pdf_bytes).contains(&priv_key_hex));
         assert!(
             json_text.is_ascii(),
             "generated JSON audit report must contain strictly English ASCII text"
         );
+        assert!(
+            csv_text.is_ascii(),
+            "generated CSV audit report must contain strictly English ASCII text"
+        );
+
+        // Verify deterministic CSV columns, ordering (block_height ASC, txid ASC, pool ASC, output_index ASC), and decimal amounts.
+        let mut rdr = csv::Reader::from_reader(csv_text.as_bytes());
+        let headers: Vec<String> = rdr
+            .headers()
+            .expect("csv headers")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            headers,
+            vec![
+                "network",
+                "block_height",
+                "txid",
+                "pool",
+                "output_index",
+                "amount_zat",
+                "amount_zec",
+                "detected",
+                "sender_identified",
+                "classification",
+                "limitations",
+            ]
+        );
+        let rows: Vec<csv::StringRecord> = rdr
+            .records()
+            .map(|r| r.expect("valid csv record"))
+            .collect();
+        assert_eq!(rows.len(), 3);
+        // Row 0: block 108, txid bb.. (sapling, 0.75000000 ZEC)
+        assert_eq!(&rows[0][0], "regtest");
+        assert_eq!(&rows[0][1], "108");
+        assert_eq!(&rows[0][2], &"bb".repeat(32));
+        assert_eq!(&rows[0][3], "sapling");
+        assert_eq!(&rows[0][4], "1");
+        assert_eq!(&rows[0][5], "75000000");
+        assert_eq!(&rows[0][6], "0.75000000");
+        assert_eq!(&rows[0][7], "true");
+        assert_eq!(&rows[0][8], "false");
+        // Row 1: block 108, txid cc.. (ironwood, 1.50000000 ZEC)
+        assert_eq!(&rows[1][1], "108");
+        assert_eq!(&rows[1][3], "ironwood");
+        assert_eq!(&rows[1][5], "150000000");
+        assert_eq!(&rows[1][6], "1.50000000");
+        // Row 2: block 110, txid aa.. (transparent, 0.25000000 ZEC)
+        assert_eq!(&rows[2][1], "110");
+        assert_eq!(&rows[2][3], "transparent");
+        assert_eq!(&rows[2][5], "25000000");
+        assert_eq!(&rows[2][6], "0.25000000");
 
         // Tamper 1: alter a single digit of amount_zat -> must fail with HashMismatch.
         let tampered_amount = json_text.replacen("25000000", "25000001", 1);
@@ -525,6 +591,38 @@ mod tests {
             Err(ReportError::InvalidReportJson(_))
         ));
 
+        // Tamper 5: modify any single cell in audit_report.csv -> must fail CsvHashMismatch.
+        let tampered_csv_path = out_dir.join("tampered.csv");
+        let tampered_csv = csv_text.replacen("0.25000000", "0.25000001", 1);
+        fs::write(&tampered_csv_path, &tampered_csv).expect("write tampered csv");
+        assert!(matches!(
+            verify_report_file(&json_path, Some(&tampered_csv_path)),
+            Err(ReportError::CsvHashMismatch)
+        ));
+        // Overwriting sibling audit_report.csv must also be caught automatically without --csv.
+        fs::write(&csv_path, &tampered_csv).expect("overwrite sibling csv");
+        assert!(matches!(
+            verify_report_file(&json_path, None),
+            Err(ReportError::CsvHashMismatch)
+        ));
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_formula_injection_cells_are_neutralized() {
+        assert_eq!(sanitize_csv_cell("=SUM(A1:A5)"), "'=SUM(A1:A5)");
+        assert_eq!(
+            sanitize_csv_cell("+cmd|' /C calc'!A0"),
+            "'+cmd|' /C calc'!A0"
+        );
+        assert_eq!(sanitize_csv_cell("-2+3"), "'-2+3");
+        assert_eq!(sanitize_csv_cell("@SUM(1+1)"), "'@SUM(1+1)");
+        assert_eq!(sanitize_csv_cell("  =1+1"), "'  =1+1");
+        assert_eq!(sanitize_csv_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(
+            sanitize_csv_cell("Insufficient information / Unverifiable"),
+            "Insufficient information / Unverifiable"
+        );
     }
 }

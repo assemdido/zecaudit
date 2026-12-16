@@ -14,7 +14,7 @@ Organizations accepting Zcash donations across Transparent, Sapling, Orchard, an
 2. **Custodial and Cloud Risk:** Existing analytics tools often expect cloud uploads of viewing keys or third-party API custody, creating unnecessary privacy exposure for donors and recipients alike.
 3. **Dishonest Compliance Claims:** Many blockchain reporting tools overclaim attribution for shielded transactions. A viewing key can cryptographically verify *received amounts and block inclusion*, but it cannot reveal shielded sender identities or funding origins.
 
-**ZecAudit** solves this by running 100% locally against a user-controlled Zaino lightwalletd gRPC indexer (part of the Z3 stack: Zebra + Zaino + Zallet), performing trial decryption strictly in local memory, storing deduplicated donation ledgers in local SQLite, and exporting tamper-evident, Ed25519-signed English JSON and PDF audit reports with explicit cryptographic limitations.
+**ZecAudit** solves this by running 100% locally against a user-controlled Zaino lightwalletd gRPC indexer (part of the Z3 stack: Zebra + Zaino + Zallet), performing trial decryption strictly in local memory, storing deduplicated donation ledgers in local SQLite, and exporting tamper-evident, Ed25519-signed English JSON, deterministic RFC 4180 CSV, and pure-Rust PDF audit reports with explicit cryptographic limitations.
 
 ---
 
@@ -56,11 +56,13 @@ ZecAudit is built on the stable `librustzcash` NU6.3 / Ironwood crate stack (`zc
                                                 +----------+-----------+
                                                            |
                                                            | Ed25519 sign +
+                                                           | RFC 4180 CSV +
                                                            | pure-Rust PDF
                                                            v
                                                 +----------+-----------+
                                                 | reports_out/         |
                                                 | - audit_report.json  |
+                                                | - audit_report.csv   |
                                                 | - audit_report.pdf   |
                                                 +----------------------+
 ```
@@ -80,9 +82,10 @@ ZecAudit is built on the stable `librustzcash` NU6.3 / Ironwood crate stack (`zc
 - Persists `scan_runs` and `donations` inside atomic SQLite transactions with a `UNIQUE(network, txid, pool, output_index)` constraint.
 - Re-scanning overlapping block ranges is strictly idempotent: existing payments are counted under `already_recorded` and never duplicated.
 
-### Cryptographic Report Integrity and Pure-Rust PDF
+### Cryptographic Report Integrity, CSV Ledger, and Pure-Rust PDF
 
-- **JSON Report (`audit_report.json`):** Contains `metadata`, `methodology_and_limitations`, `summary`, `payments`, and `signature` (`Ed25519`, `public_key_hex`, `payload_sha256`, `signature_hex`). Verification enforces `#[serde(deny_unknown_fields)]`, recomputes `SHA-256` over the canonical unsigned payload, and verifies the Ed25519 signature strictly (`verify_strict`).
+- **JSON Report (`audit_report.json`):** Contains `metadata`, `methodology_and_limitations`, `summary`, `payments`, `csv_sha256`, and `signature` (`Ed25519`, `public_key_hex`, `payload_sha256`, `signature_hex`). Verification enforces `#[serde(deny_unknown_fields)]`, recomputes `SHA-256` over the canonical unsigned payload (including `csv_sha256`), and verifies the Ed25519 signature strictly (`verify_strict`).
+- **CSV Accounting Ledger (`audit_report.csv`):** Generated with the `csv` crate (RFC 4180 compliant) in deterministic order (`block_height ASC, txid ASC, pool ASC, output_index ASC`) with fixed-point `amount_zec` formatting and CSV formula injection protection (`=`, `+`, `-`, `@`). Its `SHA-256` digest is embedded in `audit_report.json` prior to Ed25519 signing and verified automatically by `verify-report`.
 - **PDF Report (`audit_report.pdf`):** Rendered in pure Rust via `pdf-writer` using standard built-in PDF Type1 fonts (`Helvetica`, `Helvetica-Bold`, `Courier`) with zero external `.ttf` files or native system libraries.
 
 ---
@@ -101,12 +104,13 @@ cargo test
 cargo build
 ```
 
-All 5 unit and integration tests verify:
+All 6 unit and integration tests verify:
 - Zero key leakage in `inspect-key` outputs and error messages.
 - Transparent gap-limit derivation (`0..20`) and fixed-point ZEC formatting.
 - Scan JSON summary contract.
 - SQLite rescan idempotency (zero duplicate rows across repeated scans).
-- Ed25519 key generation (`chmod 600`), JSON/PDF export, valid signature verification, and tamper detection across amounts, text fields, signatures, and injected JSON fields.
+- Ed25519 key generation (`chmod 600`), deterministic JSON/CSV/PDF export, valid signature verification, and tamper detection across JSON amounts, text fields, signatures, injected fields, and CSV cells.
+- CSV formula injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
 ---
 
@@ -212,9 +216,9 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`):
 
 Re-running the exact same `scan` command produces `"newly_inserted": 0, "already_recorded": 3` with zero duplicate records in SQLite.
 
-### 3. Export Signed JSON and PDF Reports (`export-report`)
+### 3. Export Signed JSON, CSV, and PDF Reports (`export-report`)
 
-Generates `.secrets/signing.key` (mode `0600`) if absent, reads confirmed donations from SQLite, and writes both `audit_report.json` and `audit_report.pdf`:
+Generates `.secrets/signing.key` (mode `0600`) if absent, reads confirmed donations from SQLite, and writes `audit_report.json`, deterministic `audit_report.csv` (with its SHA-256 digest signed inside the JSON report), and `audit_report.pdf`:
 
 ```bash
 zecaudit export-report \
@@ -228,33 +232,41 @@ Example output:
 ```json
 {
   "json_report_path": "./reports_out/audit_report.json",
+  "csv_report_path": "./reports_out/audit_report.csv",
   "pdf_report_path": "./reports_out/audit_report.pdf",
-  "signing_key_generated": true,
+  "signing_key_generated": false,
   "algorithm": "Ed25519",
   "public_key_hex": "b519b97dc6a3c0301f7a5162a19eb52fd06a4707aa98579610ea32c234fab0e6",
-  "payload_sha256": "d98f2c60be20350f495704ece3365e0a93ecdba2a706de84f2d071559b7350fc",
+  "payload_sha256": "7270b7871235f87af4c82c7800044809dd7f49cd3eb263dd823d21c197e8954d",
+  "csv_sha256": "476a8606608589f3aed3dc7b9e34027f6b114d09125f490efbad1f344cfc54a6",
   "payments_count": 3
 }
 ```
 
-### 4. Verify a Signed JSON Report Offline (`verify-report`)
+### 4. Verify a Signed Report and CSV Ledger Offline (`verify-report`)
 
-Recomputes the canonical payload SHA-256 digest and verifies the Ed25519 signature offline:
+Recomputes the canonical payload SHA-256 digest, verifies the Ed25519 signature offline, and validates `csv_sha256` against the sibling `audit_report.csv` (or an explicit `--csv <PATH>`):
 
 ```bash
 zecaudit verify-report --report ./reports_out/audit_report.json
+# Or verify against an explicit CSV file path:
+zecaudit verify-report \
+  --report ./reports_out/audit_report.json \
+  --csv ./reports_out/audit_report.csv
 ```
 
-Output on an unmodified report (exit code `0`):
+Output on an unmodified report and CSV (exit code `0`):
 
 ```text
 VALID
 ```
 
-Output if any single byte of the report payload or signature is modified (non-zero exit code `1`):
+Output if any byte of the JSON payload or any cell of `audit_report.csv` is modified (non-zero exit code `1`):
 
 ```text
 INVALID: SHA-256 payload digest mismatch (report content was modified)
+# or:
+INVALID: SHA-256 CSV digest mismatch (audit_report.csv was modified)
 ```
 
 ---
@@ -277,11 +289,10 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
   - Local ZIP-316 UIVK inspection and transparent `p2pkh` gap-limit derivation.
   - Zaino gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3).
   - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence.
-  - Ed25519-signed English JSON and pure-Rust PDF audit reports with offline CLI verification.
+  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with offline CLI verification.
 - **Next Technical Milestones:**
   - **Mainnet and Testnet Support:** End-to-end validation and sync checkpointing against live Z3 (`zebra` + `zaino`) nodes on Mainnet and Testnet.
   - **Encrypted Memo Extraction:** Optional fetching and local decryption of shielded transaction memos (`GetTransaction`) with selective disclosure and redaction filters.
-  - **CSV and Accounting Exports:** Deterministic CSV export format alongside signed JSON and PDF reports for bookkeeping and spreadsheet reconciliation.
   - **UFVK & Reorg Resilience:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation, plus automated chain-reorganization rollback handling.
   - **Pluggable Local Screening:** Local-only screening list hooks for observable transparent inputs with zero external API telemetry, plus reproducible release binaries for Linux, macOS, and Windows.
 

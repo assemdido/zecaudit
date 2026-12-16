@@ -89,6 +89,7 @@ pub struct SignedAuditReport {
     pub methodology_and_limitations: MethodologyAndLimitations,
     pub summary: ReportSummary,
     pub payments: Vec<ReportPayment>,
+    pub csv_sha256: String,
     pub signature: ReportSignature,
 }
 
@@ -98,16 +99,19 @@ struct CanonicalPayloadRef<'a> {
     methodology_and_limitations: &'a MethodologyAndLimitations,
     summary: &'a ReportSummary,
     payments: &'a [ReportPayment],
+    csv_sha256: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ExportResult {
     pub json_report_path: String,
+    pub csv_report_path: String,
     pub pdf_report_path: String,
     pub signing_key_generated: bool,
     pub algorithm: &'static str,
     pub public_key_hex: String,
     pub payload_sha256: String,
+    pub csv_sha256: String,
     pub payments_count: usize,
 }
 
@@ -120,12 +124,15 @@ pub enum ReportError {
     OutDirCreateFailed(String),
     WriteReportFailed(String),
     ReadReportFailed(String),
+    ReadCsvFailed(String),
     InvalidReportJson(String),
     UnsupportedAlgorithm(String),
     HashMismatch,
+    CsvHashMismatch,
     InvalidPublicKey,
     InvalidSignatureEncoding,
     SignatureVerificationFailed,
+    CsvEncodeFailed(String),
     SerializeFailed,
     TimeError,
 }
@@ -164,6 +171,9 @@ impl fmt::Display for ReportError {
             ReportError::ReadReportFailed(msg) => {
                 write!(f, "failed to read report file: {msg}")
             }
+            ReportError::ReadCsvFailed(msg) => {
+                write!(f, "failed to read CSV report file: {msg}")
+            }
             ReportError::InvalidReportJson(msg) => {
                 write!(f, "invalid audit report JSON: {msg}")
             }
@@ -176,6 +186,12 @@ impl fmt::Display for ReportError {
                     "SHA-256 payload digest mismatch (report content was modified)"
                 )
             }
+            ReportError::CsvHashMismatch => {
+                write!(
+                    f,
+                    "SHA-256 CSV digest mismatch (audit_report.csv was modified)"
+                )
+            }
             ReportError::InvalidPublicKey => {
                 write!(f, "invalid Ed25519 public key encoding in report")
             }
@@ -184,6 +200,9 @@ impl fmt::Display for ReportError {
             }
             ReportError::SignatureVerificationFailed => {
                 write!(f, "Ed25519 signature verification failed")
+            }
+            ReportError::CsvEncodeFailed(msg) => {
+                write!(f, "failed to encode CSV audit report: {msg}")
             }
             ReportError::SerializeFailed => write!(f, "failed to serialize audit report"),
             ReportError::TimeError => {
@@ -361,12 +380,14 @@ fn canonical_payload_bytes(
     methodology_and_limitations: &MethodologyAndLimitations,
     summary: &ReportSummary,
     payments: &[ReportPayment],
+    csv_sha256: &str,
 ) -> Result<Vec<u8>, ReportError> {
     let payload = CanonicalPayloadRef {
         metadata,
         methodology_and_limitations,
         summary,
         payments,
+        csv_sha256,
     };
     serde_json::to_vec(&payload).map_err(|_| ReportError::SerializeFailed)
 }
@@ -376,11 +397,86 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(digest)
 }
 
-/// Builds and signs an audit report directly from an open `AuditStore`.
+fn pool_csv_name(pool: DetectedPool) -> &'static str {
+    match pool {
+        DetectedPool::Transparent => "transparent",
+        DetectedPool::Sapling => "sapling",
+        DetectedPool::Orchard => "orchard",
+        DetectedPool::Ironwood => "ironwood",
+    }
+}
+
+/// Neutralizes CSV formula injection (Excel/Calc/Sheets) for any cell whose first
+/// non-whitespace character is `=`, `+`, `-`, or `@`, or that starts with `\t` or `\r`.
+pub fn sanitize_csv_cell(value: &str) -> String {
+    let first = value.chars().next();
+    let trimmed_first = value.trim_start().chars().next();
+    let dangerous = matches!(first, Some('=' | '+' | '-' | '@' | '\t' | '\r'))
+        || matches!(trimmed_first, Some('=' | '+' | '-' | '@'));
+    if dangerous {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    }
+}
+
+/// Renders an RFC 4180 compliant, deterministically ordered CSV accounting ledger.
+pub fn render_audit_report_csv(payments: &[ReportPayment]) -> Result<Vec<u8>, ReportError> {
+    let mut ordered: Vec<&ReportPayment> = payments.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.block_height
+            .cmp(&b.block_height)
+            .then_with(|| a.txid.cmp(&b.txid))
+            .then_with(|| pool_csv_name(a.pool).cmp(pool_csv_name(b.pool)))
+            .then_with(|| a.output_index.cmp(&b.output_index))
+    });
+
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    writer
+        .write_record([
+            "network",
+            "block_height",
+            "txid",
+            "pool",
+            "output_index",
+            "amount_zat",
+            "amount_zec",
+            "detected",
+            "sender_identified",
+            "classification",
+            "limitations",
+        ])
+        .map_err(|e| ReportError::CsvEncodeFailed(e.to_string()))?;
+
+    for payment in ordered {
+        writer
+            .write_record([
+                sanitize_csv_cell(&payment.network),
+                payment.block_height.to_string(),
+                sanitize_csv_cell(&payment.txid),
+                sanitize_csv_cell(pool_csv_name(payment.pool)),
+                payment.output_index.to_string(),
+                payment.amount_zat.to_string(),
+                payment.amount_zec.clone(),
+                payment.detected.to_string(),
+                payment.sender_identified.to_string(),
+                sanitize_csv_cell(&payment.classification),
+                sanitize_csv_cell(&payment.limitations),
+            ])
+            .map_err(|e| ReportError::CsvEncodeFailed(e.to_string()))?;
+    }
+
+    writer
+        .into_inner()
+        .map_err(|e| ReportError::CsvEncodeFailed(e.to_string()))
+}
+
+/// Builds and signs an audit report directly from an open `AuditStore`, returning
+/// both the signed report structure and the exact deterministic CSV bytes.
 pub fn build_signed_report(
     store: &AuditStore,
     signing_key: &SigningKey,
-) -> Result<SignedAuditReport, ReportError> {
+) -> Result<(SignedAuditReport, Vec<u8>), ReportError> {
     let latest_run = store
         .latest_scan_run()?
         .ok_or(ReportError::NoScanRunsFound)?;
@@ -407,34 +503,53 @@ pub fn build_signed_report(
     };
 
     let methodology_and_limitations = default_methodology();
-    let payments: Vec<ReportPayment> = stored_donations
+    let mut payments: Vec<ReportPayment> = stored_donations
         .into_iter()
         .map(to_report_payment)
         .collect();
+    payments.sort_by(|a, b| {
+        a.block_height
+            .cmp(&b.block_height)
+            .then_with(|| a.txid.cmp(&b.txid))
+            .then_with(|| pool_csv_name(a.pool).cmp(pool_csv_name(b.pool)))
+            .then_with(|| a.output_index.cmp(&b.output_index))
+    });
     let summary = summarize_report_payments(&payments);
 
-    let canonical_bytes =
-        canonical_payload_bytes(&metadata, &methodology_and_limitations, &summary, &payments)?;
+    let csv_bytes = render_audit_report_csv(&payments)?;
+    let csv_sha256 = sha256_hex(&csv_bytes);
+
+    let canonical_bytes = canonical_payload_bytes(
+        &metadata,
+        &methodology_and_limitations,
+        &summary,
+        &payments,
+        &csv_sha256,
+    )?;
     let payload_sha256 = sha256_hex(&canonical_bytes);
     let signature = signing_key.sign(&canonical_bytes);
     let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
     let signature_hex = hex::encode(signature.to_bytes());
 
-    Ok(SignedAuditReport {
+    let report = SignedAuditReport {
         metadata,
         methodology_and_limitations,
         summary,
         payments,
+        csv_sha256,
         signature: ReportSignature {
             algorithm: SIGNATURE_ALGORITHM.to_string(),
             public_key_hex,
             payload_sha256,
             signature_hex,
         },
-    })
+    };
+
+    Ok((report, csv_bytes))
 }
 
-/// Exports signed `audit_report.json` and formatted `audit_report.pdf` into `out_dir`.
+/// Exports signed `audit_report.json`, deterministic `audit_report.csv`, and formatted
+/// `audit_report.pdf` into `out_dir`.
 pub fn export_reports(
     db_path: &Path,
     key_file: &Path,
@@ -442,12 +557,15 @@ pub fn export_reports(
 ) -> Result<ExportResult, ReportError> {
     let store = AuditStore::open_existing(db_path)?;
     let (signing_key, signing_key_generated) = load_or_generate_signing_key(key_file)?;
-    let report = build_signed_report(&store, &signing_key)?;
+    let (report, csv_bytes) = build_signed_report(&store, &signing_key)?;
 
     fs::create_dir_all(out_dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
 
     let json_path: PathBuf = out_dir.join("audit_report.json");
+    let csv_path: PathBuf = out_dir.join("audit_report.csv");
     let pdf_path: PathBuf = out_dir.join("audit_report.pdf");
+
+    fs::write(&csv_path, &csv_bytes).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
 
     let json_text = format!(
         "{}\n",
@@ -461,17 +579,19 @@ pub fn export_reports(
 
     Ok(ExportResult {
         json_report_path: json_path.display().to_string(),
+        csv_report_path: csv_path.display().to_string(),
         pdf_report_path: pdf_path.display().to_string(),
         signing_key_generated,
         algorithm: SIGNATURE_ALGORITHM,
         public_key_hex: report.signature.public_key_hex,
         payload_sha256: report.signature.payload_sha256,
+        csv_sha256: report.csv_sha256,
         payments_count: report.payments.len(),
     })
 }
 
 /// Verifies a signed JSON audit report string by recomputing SHA-256 and checking Ed25519.
-pub fn verify_report_json(json_text: &str) -> Result<(), ReportError> {
+pub fn verify_report_json(json_text: &str) -> Result<SignedAuditReport, ReportError> {
     let report: SignedAuditReport = serde_json::from_str(json_text)
         .map_err(|e| ReportError::InvalidReportJson(e.to_string()))?;
 
@@ -486,6 +606,7 @@ pub fn verify_report_json(json_text: &str) -> Result<(), ReportError> {
         &report.methodology_and_limitations,
         &report.summary,
         &report.payments,
+        &report.csv_sha256,
     )?;
 
     let computed_hash = sha256_hex(&canonical_bytes);
@@ -512,14 +633,41 @@ pub fn verify_report_json(json_text: &str) -> Result<(), ReportError> {
         .verify_strict(&canonical_bytes, &signature)
         .map_err(|_| ReportError::SignatureVerificationFailed)?;
 
-    Ok(())
+    Ok(report)
 }
 
-/// Reads and verifies a signed JSON audit report from disk.
-pub fn verify_report_file(report_path: &Path) -> Result<(), ReportError> {
+/// Reads and verifies a signed JSON audit report from disk, and verifies `csv_sha256`
+/// against `csv_override` (if supplied) or a sibling `audit_report.csv` (if present).
+pub fn verify_report_file(
+    report_path: &Path,
+    csv_override: Option<&Path>,
+) -> Result<(), ReportError> {
     let json_text = fs::read_to_string(report_path)
         .map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
-    verify_report_json(&json_text)
+    let report = verify_report_json(&json_text)?;
+
+    let csv_to_verify: Option<PathBuf> = match csv_override {
+        Some(path) => Some(path.to_path_buf()),
+        None => {
+            let sibling = report_path.with_file_name("audit_report.csv");
+            if sibling.exists() {
+                Some(sibling)
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(csv_path) = csv_to_verify {
+        let csv_bytes =
+            fs::read(&csv_path).map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+        let computed_csv_hash = sha256_hex(&csv_bytes);
+        if computed_csv_hash != report.csv_sha256 {
+            return Err(ReportError::CsvHashMismatch);
+        }
+    }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1250,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         true,
     );
     layout.add_labeled_value("Payload SHA-256:", &report.signature.payload_sha256, true);
+    layout.add_labeled_value("CSV SHA-256:", &report.csv_sha256, true);
 
     layout.ensure_space(36.0);
     layout.draw_text_at(
