@@ -6,19 +6,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
+use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::keys::warn_if_permissive_key_file;
 use crate::scanner::{
     CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPool, MemoStatus,
-    PoolSummary, format_zat_as_zec,
+    PoolSummary, derive_verification_and_risk, format_zat_as_zec,
 };
 use crate::store::{AuditStore, StoreError, StoredDonation};
 
 pub const REPORT_SCHEMA_VERSION: &str = "1.0.0";
 pub const SIGNATURE_ALGORITHM: &str = "Ed25519";
+pub const DEFAULT_MIN_CONFIRMATIONS: u64 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +29,10 @@ pub struct ReportMetadata {
     pub tool_name: String,
     pub tool_version: String,
     pub report_schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
     pub network: String,
@@ -38,6 +45,10 @@ pub struct ReportMetadata {
     pub unscanned_gaps: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confirmations_applied: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_unconfirmed_count: Option<usize>,
     pub end_block_hash: String,
     pub transparent_gap_limit: u32,
     pub latest_scan_run_id: i64,
@@ -84,8 +95,14 @@ pub struct ReportPayment {
     pub amount_zat: u64,
     pub amount_zec: String,
     pub block_height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<u64>,
     pub detected: bool,
     pub sender_identified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_assessment: Option<String>,
     pub classification: String,
     pub limitations: String,
     pub memo_status: MemoStatus,
@@ -126,8 +143,12 @@ pub struct ExportResult {
     pub json_report_path: String,
     pub csv_report_path: String,
     pub pdf_report_path: String,
+    pub report_id: String,
+    pub signing_key_fingerprint: String,
     pub signing_key_generated: bool,
     pub memos_included: bool,
+    pub min_confirmations_applied: u64,
+    pub excluded_unconfirmed_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
     pub algorithm: &'static str,
@@ -281,6 +302,7 @@ pub fn load_existing_signing_key(key_file: &Path) -> Result<SigningKey, ReportEr
             key_file.display().to_string(),
         ));
     }
+    warn_if_permissive_key_file(key_file, "Ed25519 signing key");
     let raw = Zeroizing::new(fs::read_to_string(key_file).map_err(|_| ReportError::KeyIoFailed)?);
     let decoded =
         Zeroizing::new(hex::decode(raw.trim()).map_err(|_| ReportError::InvalidSigningKey)?);
@@ -470,13 +492,45 @@ fn summarize_report_payments(payments: &[ReportPayment]) -> ReportSummary {
     }
 }
 
-fn to_report_payment(donation: StoredDonation, include_memos: bool) -> ReportPayment {
+fn generate_report_id() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    // Format as canonical UUIDv4-style identifier prefixed with `zecaudit-`.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "zecaudit-{}-{}-{}-{}-{}",
+        hex::encode(&bytes[0..4]),
+        hex::encode(&bytes[4..6]),
+        hex::encode(&bytes[6..8]),
+        hex::encode(&bytes[8..10]),
+        hex::encode(&bytes[10..16]),
+    )
+}
+
+/// Computes the first 16 hex characters of SHA-256 over the 32-byte Ed25519 public key.
+pub fn signing_key_fingerprint(verifying_key: &VerifyingKey) -> String {
+    let full = sha256_hex(&verifying_key.to_bytes());
+    full[..16].to_string()
+}
+
+fn to_report_payment(
+    donation: StoredDonation,
+    include_memos: bool,
+    confirmations: u64,
+) -> ReportPayment {
     let amount_zec = format_zat_as_zec(donation.amount_zat);
     let memo = if include_memos {
         donation.memo_text
     } else {
         None
     };
+    let (verification_status, risk_assessment) = derive_verification_and_risk(
+        donation.pool,
+        donation.sender_identified,
+        &donation.classification,
+        &donation.limitations,
+    );
     ReportPayment {
         network: donation.network,
         txid: donation.txid,
@@ -485,8 +539,11 @@ fn to_report_payment(donation: StoredDonation, include_memos: bool) -> ReportPay
         amount_zat: donation.amount_zat,
         amount_zec,
         block_height: donation.block_height,
+        confirmations: Some(confirmations),
         detected: donation.detected,
         sender_identified: donation.sender_identified,
+        verification_status: Some(verification_status.to_string()),
+        risk_assessment: Some(risk_assessment.to_string()),
         classification: donation.classification,
         limitations: donation.limitations,
         memo_status: donation.memo_status,
@@ -559,6 +616,7 @@ pub fn render_audit_report_csv(
     let mut header = vec![
         "network",
         "block_height",
+        "confirmations",
         "txid",
         "pool",
         "output_index",
@@ -566,6 +624,8 @@ pub fn render_audit_report_csv(
         "amount_zec",
         "detected",
         "sender_identified",
+        "verification_status",
+        "risk_assessment",
         "classification",
         "limitations",
         "memo_status",
@@ -581,6 +641,9 @@ pub fn render_audit_report_csv(
         let mut row = vec![
             sanitize_csv_cell(&payment.network),
             payment.block_height.to_string(),
+            payment
+                .confirmations
+                .map_or_else(String::new, |c| c.to_string()),
             sanitize_csv_cell(&payment.txid),
             sanitize_csv_cell(pool_csv_name(payment.pool)),
             payment.output_index.to_string(),
@@ -588,6 +651,8 @@ pub fn render_audit_report_csv(
             payment.amount_zec.clone(),
             payment.detected.to_string(),
             payment.sender_identified.to_string(),
+            sanitize_csv_cell(payment.verification_status.as_deref().unwrap_or("")),
+            sanitize_csv_cell(payment.risk_assessment.as_deref().unwrap_or("")),
             sanitize_csv_cell(&payment.classification),
             sanitize_csv_cell(&payment.limitations),
             sanitize_csv_cell(payment.memo_status.as_str()),
@@ -612,6 +677,43 @@ fn normalize_issuer(issuer: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
+/// and atomically renames it into place at `target`.
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("report");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ReportError::WriteReportFailed(err.to_string()));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ReportError::WriteReportFailed(err.to_string()));
+    }
+
+    Ok(())
+}
+
 /// Builds and signs an audit report directly from an open `AuditStore`, returning
 /// both the signed report structure and the exact deterministic CSV bytes.
 pub fn build_signed_report(
@@ -619,6 +721,7 @@ pub fn build_signed_report(
     signing_key: &SigningKey,
     include_memos: bool,
     issuer: Option<&str>,
+    min_confirmations: u64,
 ) -> Result<(SignedAuditReport, Vec<u8>), ReportError> {
     let latest_run = store
         .latest_scan_run()?
@@ -672,32 +775,19 @@ pub fn build_signed_report(
             unscanned_gaps.join(", ")
         )
     };
-    let methodology_and_limitations = default_methodology(&unscanned_gaps);
-    let metadata = ReportMetadata {
-        tool_name: env!("CARGO_PKG_NAME").to_string(),
-        tool_version: env!("CARGO_PKG_VERSION").to_string(),
-        report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
-        issuer: normalize_issuer(issuer),
-        network: latest_run.network,
-        start_height: cum_start,
-        end_height: cum_end,
-        scanned_height_range,
-        scanned_ranges,
-        unscanned_gaps: Some(unscanned_gaps),
-        coverage_complete: Some(coverage_complete),
-        end_block_hash: latest_run.end_block_hash,
-        transparent_gap_limit: latest_run.transparent_gap_limit,
-        latest_scan_run_id: latest_run.id,
-        latest_scan_at_utc: format_unix_utc(latest_run.scanned_at_unix),
-        total_scan_runs,
-        memos_included: include_memos,
-        generated_at_utc: format_unix_utc(now_unix),
-    };
-
-    let mut payments: Vec<ReportPayment> = stored_donations
-        .into_iter()
-        .map(|d| to_report_payment(d, include_memos))
-        .collect();
+    let effective_min_conf = min_confirmations.max(1);
+    let mut payments: Vec<ReportPayment> = Vec::with_capacity(stored_donations.len());
+    let mut excluded_unconfirmed_count = 0usize;
+    for donation in stored_donations {
+        let confirmations = cum_end
+            .saturating_sub(donation.block_height)
+            .saturating_add(1);
+        if confirmations < effective_min_conf {
+            excluded_unconfirmed_count += 1;
+            continue;
+        }
+        payments.push(to_report_payment(donation, include_memos, confirmations));
+    }
     payments.sort_by(|a, b| {
         a.block_height
             .cmp(&b.block_height)
@@ -706,6 +796,34 @@ pub fn build_signed_report(
             .then_with(|| a.output_index.cmp(&b.output_index))
     });
     let summary = summarize_report_payments(&payments);
+
+    let report_id = generate_report_id();
+    let fingerprint = signing_key_fingerprint(&signing_key.verifying_key());
+    let methodology_and_limitations = default_methodology(&unscanned_gaps);
+    let metadata = ReportMetadata {
+        tool_name: env!("CARGO_PKG_NAME").to_string(),
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        report_id: Some(report_id),
+        signing_key_fingerprint: Some(fingerprint),
+        issuer: normalize_issuer(issuer),
+        network: latest_run.network,
+        start_height: cum_start,
+        end_height: cum_end,
+        scanned_height_range,
+        scanned_ranges,
+        unscanned_gaps: Some(unscanned_gaps),
+        coverage_complete: Some(coverage_complete),
+        min_confirmations_applied: Some(effective_min_conf),
+        excluded_unconfirmed_count: Some(excluded_unconfirmed_count),
+        end_block_hash: latest_run.end_block_hash,
+        transparent_gap_limit: latest_run.transparent_gap_limit,
+        latest_scan_run_id: latest_run.id,
+        latest_scan_at_utc: format_unix_utc(latest_run.scanned_at_unix),
+        total_scan_runs,
+        memos_included: include_memos,
+        generated_at_utc: format_unix_utc(now_unix),
+    };
 
     let csv_bytes = render_audit_report_csv(&payments, include_memos)?;
     let csv_sha256 = sha256_hex(&csv_bytes);
@@ -740,17 +858,24 @@ pub fn build_signed_report(
 }
 
 /// Exports signed `audit_report.json`, deterministic `audit_report.csv`, and formatted
-/// `audit_report.pdf` into `out_dir`.
+/// `audit_report.pdf` atomically into `out_dir`, reading SQLite strictly in read-only mode.
 pub fn export_reports(
     db_path: &Path,
     key_file: &Path,
     out_dir: &Path,
     include_memos: bool,
     issuer: Option<&str>,
+    min_confirmations: u64,
 ) -> Result<ExportResult, ReportError> {
-    let store = AuditStore::open_existing(db_path)?;
+    let store = AuditStore::open_read_only(db_path)?;
     let (signing_key, signing_key_generated) = load_or_generate_signing_key(key_file)?;
-    let (report, csv_bytes) = build_signed_report(&store, &signing_key, include_memos, issuer)?;
+    let (report, csv_bytes) = build_signed_report(
+        &store,
+        &signing_key,
+        include_memos,
+        issuer,
+        min_confirmations,
+    )?;
 
     fs::create_dir_all(out_dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
 
@@ -758,24 +883,30 @@ pub fn export_reports(
     let csv_path: PathBuf = out_dir.join("audit_report.csv");
     let pdf_path: PathBuf = out_dir.join("audit_report.pdf");
 
-    fs::write(&csv_path, &csv_bytes).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    write_file_atomic(&csv_path, &csv_bytes)?;
 
     let json_text = format!(
         "{}\n",
         serde_json::to_string_pretty(&report).map_err(|_| ReportError::SerializeFailed)?
     );
-    fs::write(&json_path, json_text.as_bytes())
-        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    write_file_atomic(&json_path, json_text.as_bytes())?;
 
     let pdf_bytes = render_audit_report_pdf(&report);
-    fs::write(&pdf_path, &pdf_bytes).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    write_file_atomic(&pdf_path, &pdf_bytes)?;
 
     Ok(ExportResult {
         json_report_path: json_path.display().to_string(),
         csv_report_path: csv_path.display().to_string(),
         pdf_report_path: pdf_path.display().to_string(),
+        report_id: report.metadata.report_id.unwrap_or_default(),
+        signing_key_fingerprint: report.metadata.signing_key_fingerprint.unwrap_or_default(),
         signing_key_generated,
         memos_included: include_memos,
+        min_confirmations_applied: report
+            .metadata
+            .min_confirmations_applied
+            .unwrap_or(min_confirmations.max(1)),
+        excluded_unconfirmed_count: report.metadata.excluded_unconfirmed_count.unwrap_or(0),
         issuer: report.metadata.issuer,
         algorithm: SIGNATURE_ALGORITHM,
         public_key_hex: report.signature.public_key_hex,
@@ -1097,18 +1228,44 @@ fn sanitize_pdf_ascii(input: &str) -> String {
         .collect()
 }
 
-fn wrap_words(text: &str, max_chars: usize) -> Vec<String> {
+/// Wraps text to lines of at most `max_chars` characters, breaking long unbroken tokens
+/// (such as URLs or long hashes without whitespace) cleanly so nothing overflows PDF margins.
+pub fn wrap_words(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
     let mut lines = Vec::new();
     let mut current = String::new();
+    let mut current_len = 0usize;
+
     for word in text.split_whitespace() {
+        let word_chars: Vec<char> = word.chars().collect();
+        if word_chars.len() > limit {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                current_len = 0;
+            }
+            for chunk in word_chars.chunks(limit) {
+                let piece: String = chunk.iter().collect();
+                if chunk.len() == limit {
+                    lines.push(piece);
+                } else {
+                    current = piece;
+                    current_len = chunk.len();
+                }
+            }
+            continue;
+        }
+
         if current.is_empty() {
             current.push_str(word);
-        } else if current.len() + 1 + word.len() <= max_chars {
+            current_len = word_chars.len();
+        } else if current_len + 1 + word_chars.len() <= limit {
             current.push(' ');
             current.push_str(word);
+            current_len += 1 + word_chars.len();
         } else {
             lines.push(std::mem::take(&mut current));
             current.push_str(word);
+            current_len = word_chars.len();
         }
     }
     if !current.is_empty() {
@@ -1180,6 +1337,12 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
 
     // Section 1: Metadata
     layout.add_section_heading("1. Audit Metadata");
+    if let Some(report_id) = &report.metadata.report_id {
+        layout.add_labeled_value("Report ID:", report_id, true);
+    }
+    if let Some(fp) = &report.metadata.signing_key_fingerprint {
+        layout.add_labeled_value("Signing Key Fingerprint:", fp, true);
+    }
     if let Some(issuer) = &report.metadata.issuer {
         let safe_issuer = sanitize_pdf_ascii(issuer);
         let wrapped = wrap_words(&safe_issuer, 68);
@@ -1266,6 +1429,15 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         ),
         false,
     );
+    if let Some(min_conf) = report.metadata.min_confirmations_applied {
+        let excluded = report.metadata.excluded_unconfirmed_count.unwrap_or(0);
+        let conf_text = if excluded > 0 {
+            format!("{min_conf} block(s) ({excluded} payment(s) excluded below threshold)")
+        } else {
+            format!("{min_conf} block(s) (0 excluded)")
+        };
+        layout.add_labeled_value("Min Confirmations:", &conf_text, false);
+    }
     layout.add_labeled_value(
         "Memo Disclosure:",
         if report.metadata.memos_included {
@@ -1401,11 +1573,16 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         );
     } else {
         for (idx, payment) in report.payments.iter().enumerate() {
-            layout.ensure_space(86.0);
+            layout.ensure_space(98.0);
+            let conf_suffix = payment
+                .confirmations
+                .map(|c| format!("  |  Conf: {c}"))
+                .unwrap_or_default();
             let header = format!(
-                "#{}  |  Height {}  |  Pool: {}  |  Output #{}  |  Amount: {} ZEC ({} zat)",
+                "#{}  |  Height {}{}  |  Pool: {}  |  Out #{}  |  {} ZEC ({} zat)",
                 idx + 1,
                 payment.block_height,
+                conf_suffix,
                 pool_display_name(payment.pool),
                 payment.output_index,
                 payment.amount_zec,
@@ -1422,7 +1599,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
                 MARGIN_X + 6.0,
                 layout.y + 1.0,
                 PdfFont::Bold,
-                9.0,
+                8.8,
                 &header,
                 (0.10, 0.22, 0.38),
             );
@@ -1447,18 +1624,38 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
             layout.y -= 12.5;
 
             let meta_line = format!(
-                "Detected: {}   |   Sender Identified: {}   |   Classification: {}",
+                "Detected: {}  |  Sender Identified: {}  |  Classification: {}",
                 payment.detected, payment.sender_identified, payment.classification
             );
-            layout.draw_text_at(
-                MARGIN_X + 6.0,
-                layout.y,
-                PdfFont::Regular,
-                8.5,
-                &meta_line,
-                (0.15, 0.15, 0.15),
-            );
-            layout.y -= 12.5;
+            for line in wrap_words(&meta_line, 94) {
+                layout.ensure_space(12.0);
+                layout.draw_text_at(
+                    MARGIN_X + 6.0,
+                    layout.y,
+                    PdfFont::Regular,
+                    8.4,
+                    &line,
+                    (0.15, 0.15, 0.15),
+                );
+                layout.y -= 11.5;
+            }
+
+            if let Some(vs) = &payment.verification_status {
+                let risk = payment.risk_assessment.as_deref().unwrap_or("");
+                let axes_line = format!("Verification: {vs}  |  Risk: {risk}");
+                for line in wrap_words(&axes_line, 94) {
+                    layout.ensure_space(12.0);
+                    layout.draw_text_at(
+                        MARGIN_X + 6.0,
+                        layout.y,
+                        PdfFont::Regular,
+                        8.2,
+                        &line,
+                        (0.18, 0.24, 0.32),
+                    );
+                    layout.y -= 11.5;
+                }
+            }
 
             for line in wrap_words(&format!("Limitations: {}", payment.limitations), 96) {
                 layout.ensure_space(12.0);

@@ -1,6 +1,6 @@
 [package]
 name = "zecaudit"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Local-first verifiable donation accounting and selective disclosure CLI for Zcash"
@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-ring", "tls-webpki-roots"] }
 zcash_address = "0.13"
 zcash_client_backend = { version = "0.24", features = ["lightwalletd-tonic", "orchard", "transparent-inputs"] }
 zcash_keys = { version = "0.16", features = ["sapling", "orchard", "transparent-inputs"] }
@@ -30,4 +30,5 @@ zcash_transparent = { version = "0.10", features = ["transparent-inputs"] }
 zeroize = "1"
 
 [dev-dependencies]
+tonic = { version = "0.14", default-features = false, features = ["server", "router"] }
 tonic-prost = "0.14"

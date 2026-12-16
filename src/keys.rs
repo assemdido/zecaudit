@@ -30,6 +30,7 @@ pub struct KeyInspectionOutput {
 pub enum KeyError {
     ReadFileFailed,
     EmptyKeyFile,
+    UfvkNotSupported,
     InvalidEncoding,
     NetworkMismatch {
         expected: &'static str,
@@ -45,6 +46,10 @@ impl fmt::Display for KeyError {
         match self {
             KeyError::ReadFileFailed => write!(f, "failed to read UIVK file"),
             KeyError::EmptyKeyFile => write!(f, "UIVK file is empty"),
+            KeyError::UfvkNotSupported => write!(
+                f,
+                "Unified Full Viewing Keys (UFVK: uview.../uviewtest...) are not supported; ZecAudit enforces Least Privilege and accepts only read-only Unified Incoming Viewing Keys (UIVK: uivk.../uivktest...)"
+            ),
             KeyError::InvalidEncoding => {
                 write!(
                     f,
@@ -69,6 +74,36 @@ impl fmt::Display for KeyError {
     }
 }
 
+/// Returns `true` on Unix if `path` has group or world permission bits set (`mode & 0o077 != 0`).
+pub fn has_permissive_unix_permissions(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| (m.permissions().mode() & 0o077) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Checks Unix permissions on a sensitive key file and emits a warning to `stderr` if
+/// group or world access bits are enabled. Returns `true` if a warning was emitted.
+pub fn warn_if_permissive_key_file(path: &Path, label: &str) -> bool {
+    if has_permissive_unix_permissions(path) {
+        eprintln!(
+            "warning: {label} file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect key material",
+            path.display()
+        );
+        true
+    } else {
+        false
+    }
+}
+
 /// Decodes and validates a UIVK string locally without ever including key bytes in errors.
 pub fn decode_uivk_str(
     raw_key: &str,
@@ -77,6 +112,18 @@ pub fn decode_uivk_str(
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
         return Err(KeyError::EmptyKeyFile);
+    }
+
+    let lower_prefix: String = trimmed
+        .chars()
+        .take(13)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower_prefix.starts_with("uview1")
+        || lower_prefix.starts_with("uviewtest1")
+        || lower_prefix.starts_with("uviewregtest1")
+    {
+        return Err(KeyError::UfvkNotSupported);
     }
 
     let (actual_net, _) = Uivk::decode(trimmed).map_err(|_| KeyError::InvalidEncoding)?;
@@ -97,6 +144,7 @@ pub fn decode_uivk_file(
     path: &Path,
     expected_network: CliNetwork,
 ) -> Result<UnifiedIncomingViewingKey, KeyError> {
+    warn_if_permissive_key_file(path, "UIVK");
     let raw_key = Zeroizing::new(fs::read_to_string(path).map_err(|_| KeyError::ReadFileFailed)?);
     decode_uivk_str(&raw_key, expected_network)
 }
@@ -125,6 +173,7 @@ pub fn inspect_uivk_to_json(
 }
 
 pub fn inspect_uivk_file(path: &Path, expected_network: CliNetwork) -> Result<String, KeyError> {
+    warn_if_permissive_key_file(path, "UIVK");
     let raw_key = Zeroizing::new(fs::read_to_string(path).map_err(|_| KeyError::ReadFileFailed)?);
     inspect_uivk_to_json(&raw_key, expected_network)
 }

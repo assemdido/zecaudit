@@ -11,10 +11,12 @@ use clap::{Parser, Subcommand};
 
 use crate::keys::{decode_uivk_file, inspect_uivk_file};
 use crate::network::CliNetwork;
-use crate::report::{VerifyOptions, export_public_key, export_reports, verify_report_file};
+use crate::report::{
+    DEFAULT_MIN_CONFIRMATIONS, VerifyOptions, export_public_key, export_reports, verify_report_file,
+};
 use crate::scanner::{
-    DEFAULT_REORG_WINDOW, DEFAULT_TRANSPARENT_GAP_LIMIT, connect_and_validate_zaino,
-    scan_output_to_json, scan_zaino,
+    DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
+    connect_and_validate_zaino, scan_output_to_json, scan_zaino,
 };
 use crate::store::AuditStore;
 
@@ -65,6 +67,10 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_REORG_WINDOW)]
         reorg_window: u64,
 
+        /// Number of blocks per chunked scan batch committed atomically to SQLite.
+        #[arg(long, default_value_t = DEFAULT_SCAN_CHUNK_SIZE)]
+        chunk_size: u64,
+
         /// Fetch full detected shielded transactions via Zaino GetTransaction and decrypt memos locally.
         #[arg(long, default_value_t = false)]
         fetch_memos: bool,
@@ -99,6 +105,10 @@ enum Commands {
         /// Optional issuing organization or campaign name embedded in signed report metadata and PDF header.
         #[arg(long, value_name = "NAME")]
         issuer: Option<String>,
+
+        /// Minimum block confirmations required to include a donation in the exported report (default: 1).
+        #[arg(long, default_value_t = DEFAULT_MIN_CONFIRMATIONS)]
+        min_confirmations: u64,
     },
 
     /// Export the Ed25519 public key (hex) from a local signing key file for independent out-of-band distribution.
@@ -155,6 +165,7 @@ async fn main() -> ExitCode {
             start_height,
             gap_limit,
             reorg_window,
+            chunk_size,
             fetch_memos,
             allow_gap,
             db,
@@ -194,6 +205,7 @@ async fn main() -> ExitCode {
                 tip_height,
                 gap_limit,
                 reorg_window,
+                chunk_size,
                 fetch_memos,
                 allow_gap,
                 initial_grpc_requests,
@@ -207,27 +219,7 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let persist_counts = match audit_store.record_scan_run_with_state(
-                output.network,
-                &output.endpoint,
-                output.start_height,
-                output.end_height,
-                &output.end_block_hash,
-                output.transparent_gap_limit,
-                &output.payments,
-                &output.block_checkpoints,
-                output.max_used_transparent_index,
-            ) {
-                Ok(counts) => counts,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-
             output.db_path = db.display().to_string();
-            output.summary.newly_inserted = persist_counts.newly_inserted;
-            output.summary.already_recorded = persist_counts.already_recorded;
 
             match scan_output_to_json(&output) {
                 Ok(json) => {
@@ -246,7 +238,15 @@ async fn main() -> ExitCode {
             out_dir,
             include_memos,
             issuer,
-        } => match export_reports(&db, &key_file, &out_dir, include_memos, issuer.as_deref()) {
+            min_confirmations,
+        } => match export_reports(
+            &db,
+            &key_file,
+            &out_dir,
+            include_memos,
+            issuer.as_deref(),
+            min_confirmations,
+        ) {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
                     println!("{json}");
@@ -313,17 +313,21 @@ mod tests {
     use zcash_protocol::memo::{Memo, MemoBytes};
 
     use crate::keys::{
-        derive_transparent_address_batch, derive_transparent_addresses, inspect_uivk_to_json,
+        KeyError, decode_uivk_str, derive_transparent_address_batch, derive_transparent_addresses,
+        has_permissive_unix_permissions, inspect_uivk_to_json, warn_if_permissive_key_file,
     };
     use crate::network::CliNetwork;
     use crate::report::{
-        ReportError, VerifyOptions, build_signed_report, export_public_key, export_reports,
-        format_unix_utc, load_or_generate_signing_key, sanitize_csv_cell, verify_report_file,
-        verify_report_json,
+        DEFAULT_MIN_CONFIRMATIONS, ReportError, SignedAuditReport, VerifyOptions,
+        build_signed_report, export_public_key, export_reports, format_unix_utc,
+        load_or_generate_signing_key, sanitize_csv_cell, verify_report_file, verify_report_json,
+        wrap_words,
     };
     use crate::scanner::{
-        CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus, ScanError,
-        ScanOutput, TESTNET_SAPLING_ACTIVATION_HEIGHT, build_grpc_endpoint, format_zat_as_zec,
+        CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus,
+        RISK_ASSESSMENT_NO_FLAGS, ScanError, ScanOutput, TESTNET_SAPLING_ACTIVATION_HEIGHT,
+        VERIFICATION_SHIELDED_FUNDED_TRANSPARENT, VERIFICATION_SHIELDED_UNVERIFIABLE,
+        VERIFICATION_TRANSPARENT_INSPECTED, build_grpc_endpoint, format_zat_as_zec,
         is_insecure_remote_endpoint, is_local_host, parse_decrypted_memo,
         resolve_reorg_and_recovery, run_dynamic_gap_batches, run_dynamic_gap_batches_with_floor,
         scan_output_to_json, summarize_payments, validate_lightd_chain_name, validate_lightd_info,
@@ -602,8 +606,15 @@ mod tests {
         drop(store);
 
         // Export generates Ed25519 key with 0600 permissions, signed JSON, and pure-Rust PDF.
-        let export1 =
-            export_reports(&db_path, &key_path, &out_dir, false, None).expect("export reports");
+        let export1 = export_reports(
+            &db_path,
+            &key_path,
+            &out_dir,
+            false,
+            None,
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("export reports");
         assert!(export1.signing_key_generated);
         assert!(!export1.memos_included);
         assert!(export1.issuer.is_none());
@@ -622,8 +633,15 @@ mod tests {
         }
 
         // Second export reuses the existing key and yields the exact same public key.
-        let export2 =
-            export_reports(&db_path, &key_path, &out_dir, false, None).expect("re-export reports");
+        let export2 = export_reports(
+            &db_path,
+            &key_path,
+            &out_dir,
+            false,
+            None,
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("re-export reports");
         assert!(!export2.signing_key_generated);
         assert_eq!(export2.public_key_hex, export1.public_key_hex);
 
@@ -708,6 +726,7 @@ mod tests {
             vec![
                 "network",
                 "block_height",
+                "confirmations",
                 "txid",
                 "pool",
                 "output_index",
@@ -715,6 +734,8 @@ mod tests {
                 "amount_zec",
                 "detected",
                 "sender_identified",
+                "verification_status",
+                "risk_assessment",
                 "classification",
                 "limitations",
                 "memo_status",
@@ -725,26 +746,32 @@ mod tests {
             .map(|r| r.expect("valid csv record"))
             .collect();
         assert_eq!(rows.len(), 3);
-        // Row 0: block 108, txid bb.. (sapling, 0.75000000 ZEC)
+        // Row 0: block 108, confirmations 3, txid bb.. (sapling, 0.75000000 ZEC)
         assert_eq!(&rows[0][0], "regtest");
         assert_eq!(&rows[0][1], "108");
-        assert_eq!(&rows[0][2], &"bb".repeat(32));
-        assert_eq!(&rows[0][3], "sapling");
-        assert_eq!(&rows[0][4], "1");
-        assert_eq!(&rows[0][5], "75000000");
-        assert_eq!(&rows[0][6], "0.75000000");
-        assert_eq!(&rows[0][7], "true");
-        assert_eq!(&rows[0][8], "false");
-        // Row 1: block 108, txid cc.. (ironwood, 1.50000000 ZEC)
+        assert_eq!(&rows[0][2], "3");
+        assert_eq!(&rows[0][3], &"bb".repeat(32));
+        assert_eq!(&rows[0][4], "sapling");
+        assert_eq!(&rows[0][5], "1");
+        assert_eq!(&rows[0][6], "75000000");
+        assert_eq!(&rows[0][7], "0.75000000");
+        assert_eq!(&rows[0][8], "true");
+        assert_eq!(&rows[0][9], "false");
+        assert_eq!(&rows[0][10], VERIFICATION_SHIELDED_UNVERIFIABLE);
+        assert_eq!(&rows[0][11], RISK_ASSESSMENT_NO_FLAGS);
+        // Row 1: block 108, confirmations 3, txid cc.. (ironwood, 1.50000000 ZEC)
         assert_eq!(&rows[1][1], "108");
-        assert_eq!(&rows[1][3], "ironwood");
-        assert_eq!(&rows[1][5], "150000000");
-        assert_eq!(&rows[1][6], "1.50000000");
-        // Row 2: block 110, txid aa.. (transparent, 0.25000000 ZEC)
+        assert_eq!(&rows[1][2], "3");
+        assert_eq!(&rows[1][4], "ironwood");
+        assert_eq!(&rows[1][6], "150000000");
+        assert_eq!(&rows[1][7], "1.50000000");
+        // Row 2: block 110, confirmations 1, txid aa.. (transparent, 0.25000000 ZEC)
         assert_eq!(&rows[2][1], "110");
-        assert_eq!(&rows[2][3], "transparent");
-        assert_eq!(&rows[2][5], "25000000");
-        assert_eq!(&rows[2][6], "0.25000000");
+        assert_eq!(&rows[2][2], "1");
+        assert_eq!(&rows[2][4], "transparent");
+        assert_eq!(&rows[2][6], "25000000");
+        assert_eq!(&rows[2][7], "0.25000000");
+        assert_eq!(&rows[2][10], VERIFICATION_SHIELDED_FUNDED_TRANSPARENT);
 
         // Tamper 1: alter a single digit of amount_zat -> must fail with HashMismatch.
         let tampered_amount = json_text.replacen("25000000", "25000001", 1);
@@ -1122,8 +1149,15 @@ mod tests {
         drop(store);
 
         // Mode A: default (--include-memos = false) -> memo text strictly redacted everywhere.
-        let exp_redacted = export_reports(&db_path, &key_path, &out_redacted, false, None)
-            .expect("export redacted");
+        let exp_redacted = export_reports(
+            &db_path,
+            &key_path,
+            &out_redacted,
+            false,
+            None,
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("export redacted");
         assert!(!exp_redacted.memos_included);
 
         let redacted_json_path = out_redacted.join("audit_report.json");
@@ -1160,8 +1194,15 @@ mod tests {
         assert!(parsed_redacted["payments"][1]["memo"].is_null());
 
         // Mode B: opt-in (--include-memos = true) -> memo disclosed, CSV neutralized, PDF WinAnsi-safe.
-        let exp_disclosed = export_reports(&db_path, &key_path, &out_disclosed, true, None)
-            .expect("export disclosed");
+        let exp_disclosed = export_reports(
+            &db_path,
+            &key_path,
+            &out_disclosed,
+            true,
+            None,
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("export disclosed");
         assert!(exp_disclosed.memos_included);
         assert_ne!(exp_disclosed.csv_sha256, exp_redacted.csv_sha256);
 
@@ -1204,20 +1245,20 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
-        assert_eq!(headers.len(), 13);
-        assert_eq!(headers[11], "memo_status");
-        assert_eq!(headers[12], "memo");
+        assert_eq!(headers.len(), 16);
+        assert_eq!(headers[14], "memo_status");
+        assert_eq!(headers[15], "memo");
         let rows: Vec<csv::StringRecord> = rdr
             .records()
             .map(|r| r.expect("disclosed csv record"))
             .collect();
-        assert_eq!(&rows[0][11], "text");
+        assert_eq!(&rows[0][14], "text");
         assert!(
-            rows[0][12].starts_with("'=SUM(A1:A5)"),
+            rows[0][15].starts_with("'=SUM(A1:A5)"),
             "formula-like memo cell must be neutralized with leading apostrophe in CSV"
         );
-        assert_eq!(&rows[1][11], "not_applicable");
-        assert_eq!(&rows[1][12], "");
+        assert_eq!(&rows[1][14], "not_applicable");
+        assert_eq!(&rows[1][15], "");
 
         // Tampering with the disclosed memo cell in CSV must fail verification.
         let tampered_csv = disclosed_csv.replacen("Receipt", "Tampered", 1);
@@ -1267,6 +1308,7 @@ mod tests {
             &out_with_issuer,
             false,
             Some(issuer_name),
+            DEFAULT_MIN_CONFIRMATIONS,
         )
         .expect("export with issuer");
         assert_eq!(export_with.issuer.as_deref(), Some(issuer_name));
@@ -1316,8 +1358,15 @@ mod tests {
         ));
 
         // Backward compatibility: omitting --issuer omits the JSON key and still verifies VALID.
-        let export_without = export_reports(&db_path, &key_path, &out_without_issuer, false, None)
-            .expect("export without issuer");
+        let export_without = export_reports(
+            &db_path,
+            &key_path,
+            &out_without_issuer,
+            false,
+            None,
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("export without issuer");
         assert!(export_without.issuer.is_none());
         let no_issuer_json_path = out_without_issuer.join("audit_report.json");
         let no_issuer_json = fs::read_to_string(&no_issuer_json_path).expect("read json");
@@ -1537,6 +1586,7 @@ mod tests {
             &out_dir,
             false,
             Some("Official Issuer"),
+            DEFAULT_MIN_CONFIRMATIONS,
         )
         .expect("export official report");
 
@@ -1599,6 +1649,7 @@ mod tests {
             &forged_dir,
             false,
             Some("Forged Issuer"),
+            DEFAULT_MIN_CONFIRMATIONS,
         )
         .expect("export forged report");
         assert_ne!(forged.public_key_hex, exported.public_key_hex);
@@ -1873,7 +1924,8 @@ mod tests {
 
         let (signing_key, _) = load_or_generate_signing_key(&key_path).expect("signing key");
         let (report, _) =
-            build_signed_report(&store, &signing_key, false, None).expect("build report");
+            build_signed_report(&store, &signing_key, false, None, DEFAULT_MIN_CONFIRMATIONS)
+                .expect("build report");
         assert_eq!(report.metadata.start_height, 1);
         assert_eq!(report.metadata.end_height, 120);
         assert_eq!(report.metadata.scanned_height_range, "1..=120");
@@ -1941,8 +1993,15 @@ mod tests {
             .expect("record run 2");
         drop(store);
 
-        let exported = export_reports(&db_path, &key_path, &out_dir, false, Some("Gap Test Org"))
-            .expect("export gap report");
+        let exported = export_reports(
+            &db_path,
+            &key_path,
+            &out_dir,
+            false,
+            Some("Gap Test Org"),
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("export gap report");
 
         let json_path = out_dir.join("audit_report.json");
         let pdf_path = out_dir.join("audit_report.pdf");
@@ -2008,11 +2067,485 @@ mod tests {
             )
             .unwrap();
         let (sk, _) = load_or_generate_signing_key(&key_path).unwrap();
-        let (contiguous_report, _) = build_signed_report(&store2, &sk, false, None).unwrap();
+        let (contiguous_report, _) =
+            build_signed_report(&store2, &sk, false, None, DEFAULT_MIN_CONFIRMATIONS).unwrap();
         assert_eq!(contiguous_report.metadata.coverage_complete, Some(true));
         assert_eq!(contiguous_report.metadata.scanned_ranges, vec!["1..=200"]);
         assert_eq!(contiguous_report.metadata.unscanned_gaps, Some(Vec::new()));
         assert_eq!(contiguous_report.metadata.scanned_height_range, "1..=200");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verification_and_risk_axes_and_v01x_report_backward_compatibility() {
+        let dir = temp_test_dir("v020_axes_compat");
+        let db_path = dir.join("axes.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+        let out_dir = dir.join("reports_out");
+
+        let mut payments = sample_payments();
+        // Add a transparent-input donation to cover all 3 verification_status categories.
+        payments.push(DetectedPayment {
+            network: "regtest",
+            txid: "dd".repeat(32),
+            pool: DetectedPool::Transparent,
+            output_index: 0,
+            amount_zat: 10_000_000,
+            block_height: 109,
+            detected: true,
+            sender_identified: true,
+            classification: CLASSIFICATION_NO_RISK_INDICATORS,
+            limitations: "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone.",
+            memo_status: MemoStatus::NotApplicable,
+            memo_text: None,
+        });
+
+        let mut store = AuditStore::open(&db_path).expect("open db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &"ab".repeat(32),
+                20,
+                &payments,
+            )
+            .expect("record scan");
+        drop(store);
+
+        let exported = export_reports(
+            &db_path,
+            &key_path,
+            &out_dir,
+            false,
+            Some("Axes Verification Org"),
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("export v0.2.0 report");
+
+        assert!(exported.report_id.starts_with("zecaudit-"));
+        assert_eq!(exported.signing_key_fingerprint.len(), 16);
+
+        let json_path = out_dir.join("audit_report.json");
+        let pdf_path = out_dir.join("audit_report.pdf");
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&exported.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("v0.2.0 report must verify VALID");
+
+        let json_text = fs::read_to_string(&json_path).expect("read json");
+        let pdf_bytes = fs::read(&pdf_path).expect("read pdf");
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("parse json");
+
+        assert_eq!(parsed["metadata"]["report_id"], exported.report_id);
+        assert_eq!(
+            parsed["metadata"]["signing_key_fingerprint"],
+            exported.signing_key_fingerprint
+        );
+        let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_lossy.contains(&exported.report_id));
+        assert!(pdf_lossy.contains(&exported.signing_key_fingerprint));
+
+        let p_list = parsed["payments"].as_array().expect("payments array");
+        assert_eq!(p_list.len(), 4);
+        // Block 108 sapling & ironwood -> shielded unverifiable
+        assert_eq!(
+            p_list[0]["verification_status"],
+            VERIFICATION_SHIELDED_UNVERIFIABLE
+        );
+        assert_eq!(p_list[0]["risk_assessment"], RISK_ASSESSMENT_NO_FLAGS);
+        assert_eq!(
+            p_list[0]["classification"],
+            "Insufficient information / Unverifiable"
+        );
+        // Block 109 transparent with transparent inputs -> transparent inputs inspected
+        assert_eq!(
+            p_list[2]["verification_status"],
+            VERIFICATION_TRANSPARENT_INSPECTED
+        );
+        assert_eq!(p_list[2]["risk_assessment"], RISK_ASSESSMENT_NO_FLAGS);
+        // Block 110 transparent funded from shielded pool -> shielded-funded transparent output
+        assert_eq!(
+            p_list[3]["verification_status"],
+            VERIFICATION_SHIELDED_FUNDED_TRANSPARENT
+        );
+        assert_eq!(p_list[3]["risk_assessment"], RISK_ASSESSMENT_NO_FLAGS);
+
+        // Backward compatibility: verify a legacy v0.1.0-shaped signed report (missing all v0.1.2 & v0.2.0 optional fields).
+        let (sk, _) = load_or_generate_signing_key(&key_path).expect("load signing key");
+        let mut legacy_report: SignedAuditReport =
+            serde_json::from_str(&json_text).expect("parse struct");
+        legacy_report.metadata.report_id = None;
+        legacy_report.metadata.signing_key_fingerprint = None;
+        legacy_report.metadata.scanned_ranges.clear();
+        legacy_report.metadata.unscanned_gaps = None;
+        legacy_report.metadata.coverage_complete = None;
+        legacy_report.metadata.min_confirmations_applied = None;
+        legacy_report.metadata.excluded_unconfirmed_count = None;
+        for p in &mut legacy_report.payments {
+            p.confirmations = None;
+            p.verification_status = None;
+            p.risk_assessment = None;
+        }
+        // Re-sign using canonical struct serialization (identical to v0.1.0's CanonicalPayloadRef).
+        use ed25519_dalek::Signer;
+        use sha2::{Digest, Sha256};
+        #[derive(serde::Serialize)]
+        struct LegacyPayload<'a, M, L, S, P> {
+            metadata: &'a M,
+            methodology_and_limitations: &'a L,
+            summary: &'a S,
+            payments: &'a [P],
+            csv_sha256: &'a str,
+        }
+        let legacy_canon = serde_json::to_vec(&LegacyPayload {
+            metadata: &legacy_report.metadata,
+            methodology_and_limitations: &legacy_report.methodology_and_limitations,
+            summary: &legacy_report.summary,
+            payments: &legacy_report.payments,
+            csv_sha256: &legacy_report.csv_sha256,
+        })
+        .unwrap();
+        legacy_report.signature.payload_sha256 = hex::encode(Sha256::digest(&legacy_canon));
+        legacy_report.signature.signature_hex = hex::encode(sk.sign(&legacy_canon).to_bytes());
+        let legacy_json = serde_json::to_string_pretty(&legacy_report).unwrap();
+        // Confirm the legacy JSON truly omits all v0.2.0 fields.
+        assert!(!legacy_json.contains("\"report_id\""));
+        assert!(!legacy_json.contains("\"verification_status\""));
+        assert!(!legacy_json.contains("\"confirmations\""));
+        verify_report_json(&legacy_json)
+            .expect("legacy v0.1.0/v0.1.1/v0.1.2 report must still verify VALID");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn min_confirmations_filters_unconfirmed_donations_and_records_metadata() {
+        let dir = temp_test_dir("v020_min_conf");
+        let db_path = dir.join("conf.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+        let out_dir = dir.join("reports_out");
+
+        let payments = vec![
+            DetectedPayment {
+                network: "regtest",
+                txid: "11".repeat(32),
+                pool: DetectedPool::Ironwood,
+                output_index: 0,
+                amount_zat: 100_000_000,
+                block_height: 100, // 11 confirmations at tip 110
+                detected: true,
+                sender_identified: false,
+                classification: "Insufficient information / Unverifiable",
+                limitations: "Ironwood shielded.",
+                memo_status: MemoStatus::Empty,
+                memo_text: None,
+            },
+            DetectedPayment {
+                network: "regtest",
+                txid: "22".repeat(32),
+                pool: DetectedPool::Sapling,
+                output_index: 0,
+                amount_zat: 50_000_000,
+                block_height: 108, // 3 confirmations at tip 110
+                detected: true,
+                sender_identified: false,
+                classification: "Insufficient information / Unverifiable",
+                limitations: "Sapling shielded.",
+                memo_status: MemoStatus::Empty,
+                memo_text: None,
+            },
+            DetectedPayment {
+                network: "regtest",
+                txid: "33".repeat(32),
+                pool: DetectedPool::Transparent,
+                output_index: 0,
+                amount_zat: 25_000_000,
+                block_height: 110, // 1 confirmation at tip 110
+                detected: true,
+                sender_identified: false,
+                classification: "Insufficient information / Unverifiable",
+                limitations: "Shielded-funded transparent.",
+                memo_status: MemoStatus::NotApplicable,
+                memo_text: None,
+            },
+        ];
+
+        let mut store = AuditStore::open(&db_path).expect("open db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &"cc".repeat(32),
+                20,
+                &payments,
+            )
+            .expect("record scan");
+        drop(store);
+
+        let exported =
+            export_reports(&db_path, &key_path, &out_dir, false, None, 5).expect("export min_conf");
+        assert_eq!(exported.min_confirmations_applied, 5);
+        assert_eq!(exported.excluded_unconfirmed_count, 2);
+        assert_eq!(exported.payments_count, 1);
+
+        let json_path = out_dir.join("audit_report.json");
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&exported.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("filtered report must verify VALID");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(parsed["metadata"]["min_confirmations_applied"], 5);
+        assert_eq!(parsed["metadata"]["excluded_unconfirmed_count"], 2);
+        assert_eq!(parsed["payments"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["payments"][0]["block_height"], 100);
+        assert_eq!(parsed["payments"][0]["confirmations"], 11);
+        assert_eq!(parsed["summary"]["total"]["total_zat"], 100_000_000);
+
+        let pdf_lossy =
+            String::from_utf8_lossy(&fs::read(out_dir.join("audit_report.pdf")).unwrap())
+                .into_owned();
+        assert!(pdf_lossy.contains("5 block(s) (2 payment(s) excluded below threshold)"));
+        assert!(pdf_lossy.contains("Conf: 11"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipage_pdf_summary_table_and_unbroken_200char_memo_wrapping() {
+        let dir = temp_test_dir("v020_multipage_pdf");
+        let db_path = dir.join("multi.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+        let out_dir = dir.join("reports_out");
+
+        let unbroken_memo = format!("https://example.org/{}", "x".repeat(180));
+        assert_eq!(unbroken_memo.len(), 200);
+        let wrapped = wrap_words(&unbroken_memo, 96);
+        assert!(wrapped.len() >= 3);
+        assert!(
+            wrapped.iter().all(|l| l.len() <= 96),
+            "every wrapped line must respect max_chars"
+        );
+
+        let mut payments = Vec::new();
+        for i in 0u32..35 {
+            let pool = match i % 4 {
+                0 => DetectedPool::Transparent,
+                1 => DetectedPool::Sapling,
+                2 => DetectedPool::Orchard,
+                _ => DetectedPool::Ironwood,
+            };
+            let is_t_inspected = pool == DetectedPool::Transparent;
+            payments.push(DetectedPayment {
+                network: "regtest",
+                txid: format!("{i:064x}"),
+                pool,
+                output_index: i,
+                amount_zat: 10_000_000,
+                block_height: 100 + u64::from(i),
+                detected: true,
+                sender_identified: is_t_inspected,
+                classification: if is_t_inspected {
+                    CLASSIFICATION_NO_RISK_INDICATORS
+                } else {
+                    "Insufficient information / Unverifiable"
+                },
+                limitations: if is_t_inspected {
+                    "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone."
+                } else {
+                    "Shielded transaction: origin is cryptographically hidden."
+                },
+                memo_status: if is_t_inspected {
+                    MemoStatus::NotApplicable
+                } else {
+                    MemoStatus::Text
+                },
+                memo_text: if is_t_inspected {
+                    None
+                } else {
+                    Some(unbroken_memo.clone())
+                },
+            });
+        }
+
+        let mut store = AuditStore::open(&db_path).expect("open db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                140,
+                &"dd".repeat(32),
+                20,
+                &payments,
+            )
+            .expect("record 35 donations");
+        drop(store);
+
+        let exported = export_reports(
+            &db_path,
+            &key_path,
+            &out_dir,
+            true,
+            Some("MultiPage Audit Org"),
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("export 35-donation report");
+        assert_eq!(exported.payments_count, 35);
+
+        verify_report_file(
+            &out_dir.join("audit_report.json"),
+            VerifyOptions {
+                expected_pubkey: Some(&exported.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("multi-page report must verify VALID");
+
+        let pdf_bytes = fs::read(out_dir.join("audit_report.pdf")).expect("read pdf");
+        assert!(pdf_bytes.starts_with(b"%PDF-1."));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n") || pdf_bytes.ends_with(b"%%EOF"));
+        let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_lossy.contains("2. Donation Summary by Pool"));
+        assert!(pdf_lossy.contains("Transparent (p2pkh)"));
+        assert!(pdf_lossy.contains("Ironwood (NU6.3)"));
+        assert!(pdf_lossy.contains("TOTAL"));
+        assert!(pdf_lossy.contains("Page 1 of "));
+        assert!(pdf_lossy.contains("Page 2 of "));
+        assert!(pdf_lossy.contains("Page 3 of "));
+        // Verify the unbroken 200-char memo was wrapped (not emitted as a single 200-char PDF string).
+        assert!(!pdf_lossy.contains(&unbroken_memo));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_sqlite_0444_permissive_key_warning_and_ufvk_rejection() {
+        let dir = temp_test_dir("v020_hardening");
+        let db_path = dir.join("readonly.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+        let out_dir = dir.join("reports_out");
+
+        // 1. UFVK rejection with clear Least Privilege error.
+        assert_eq!(
+            decode_uivk_str("uview1exampleufvkpayload", CliNetwork::Mainnet).unwrap_err(),
+            KeyError::UfvkNotSupported
+        );
+        assert_eq!(
+            decode_uivk_str("uviewtest1exampleufvkpayload", CliNetwork::Testnet).unwrap_err(),
+            KeyError::UfvkNotSupported
+        );
+        assert!(
+            KeyError::UfvkNotSupported
+                .to_string()
+                .contains("Least Privilege")
+        );
+
+        // 2. Permissive key file permission warning detection (0644 vs 0600 on Unix).
+        let perm_key = dir.join("perm.uivk");
+        fs::write(&perm_key, "placeholder\n").expect("write perm key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&perm_key, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(has_permissive_unix_permissions(&perm_key));
+            assert!(warn_if_permissive_key_file(&perm_key, "UIVK"));
+            fs::set_permissions(&perm_key, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(!has_permissive_unix_permissions(&perm_key));
+            assert!(!warn_if_permissive_key_file(&perm_key, "UIVK"));
+        }
+
+        // 3. Read-only 0444 SQLite database export succeeds via SQLITE_OPEN_READ_ONLY.
+        let mut store = AuditStore::open(&db_path).expect("create db");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                db_mode, 0o600,
+                "newly created SQLite DB must have 0600 mode"
+            );
+        }
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &"ee".repeat(32),
+                20,
+                &sample_payments(),
+            )
+            .expect("record scan");
+        drop(store);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let exported = export_reports(
+            &db_path,
+            &key_path,
+            &out_dir,
+            false,
+            None,
+            DEFAULT_MIN_CONFIRMATIONS,
+        )
+        .expect("export-report must succeed on a 0444 read-only SQLite database");
+        assert_eq!(exported.payments_count, 3);
+        verify_report_file(
+            &out_dir.join("audit_report.json"),
+            VerifyOptions {
+                expected_pubkey: Some(&exported.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("report exported from read-only DB must verify VALID");
+
+        // 4. Negative integer corruption in SQLite triggers explicit IntegerOverflow (not u64::MAX wrap).
+        let corrupt_db = dir.join("corrupt.db");
+        let mut cstore = AuditStore::open(&corrupt_db).expect("create corrupt db");
+        cstore
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &"ee".repeat(32),
+                20,
+                &sample_payments(),
+            )
+            .expect("record scan");
+        drop(cstore);
+        {
+            let raw_conn = rusqlite::Connection::open(&corrupt_db).unwrap();
+            raw_conn
+                .execute(
+                    "UPDATE donations SET amount_zat = -5 WHERE block_height = 110",
+                    [],
+                )
+                .unwrap();
+        }
+        let ro_store = AuditStore::open_read_only(&corrupt_db).unwrap();
+        assert!(matches!(
+            ro_store.list_donations("regtest"),
+            Err(StoreError::IntegerOverflow(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

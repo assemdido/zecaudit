@@ -135,19 +135,19 @@ cargo build --release
 cargo test -- --ignored
 ```
 
-All 22 automated tests (21 default + 1 `#[ignore]` live Mainnet TLS test) verify:
-- Zero key leakage in `inspect-key` outputs and error messages, plus `zeroize` buffer handling for raw UIVK and Ed25519 keys.
-- `https://` WebPKI TLS endpoint configuration (with 64 MiB decoding limit and connect/request timeouts), local `http://` handling, invalid scheme rejection, non-local plaintext `http://` detection on Testnet/Mainnet, and live Mainnet TLS `GetLightdInfo` (`#[ignore]`).
+All 27 automated tests (26 default + 1 `#[ignore]` live Mainnet TLS test) verify:
+- Zero key leakage in `inspect-key` outputs and error messages, `zeroize` buffer handling for raw UIVK and Ed25519 keys, permissive Unix key-file (`0644`) warnings, and explicit `UFVK` (`uview1...`/`uviewtest1...`) Least Privilege rejection.
+- `https://` WebPKI TLS endpoint configuration (client-only `tonic`, 64 MiB decoding limit, connect/request timeouts), local `http://` handling, invalid scheme rejection, non-local plaintext `http://` detection on Testnet/Mainnet, and live Mainnet TLS `GetLightdInfo` (`#[ignore]`).
 - `GetLightdInfo` `chain_name` validation across `mainnet`, `testnet`, and `regtest`, rejecting cross-network mismatches before database access.
 - Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches (including incremental scans with prior SQLite high-water state), 200-address local gRPC benchmark & `grpc_requests` budget verification, and fixed-point ZEC formatting.
-- Scan JSON summary contract (`transparent_addresses_scanned`, `fetch_memos`, `reorg_detected`, `grpc_requests`, pool summaries), disjoint `scanned_ranges` / `unscanned_gaps` / `coverage_complete` reporting in JSON and PDF, and `--allow-gap` gap protection.
-- SQLite rescan idempotency (zero duplicate rows across repeated scans) and rejection of inverted height ranges (`start_height > end_height`).
+- Chunked scanning (`--chunk-size`) with per-chunk atomic SQLite checkpoints, bounded transient gRPC retries, unified 4-pool in-memory deduplication, disjoint `scanned_ranges` / `unscanned_gaps` / `coverage_complete` reporting in JSON and PDF, and `--allow-gap` gap protection.
+- SQLite rescan idempotency, `0600` new-DB permissions, read-only `0444` DB exports (`SQLITE_OPEN_READ_ONLY`), `try_from` integer overflow detection, and rejection of inverted height ranges (`start_height > end_height`).
 - Shallow and deep (> `--reorg-window`) reorg common-ancestor resolution, interrupted rollback recovery (`pending_rollback_height`), shorter chain tip handling, and legacy schema migration.
+- Orthogonal `verification_status` and `risk_assessment` reporting with full `v0.1.x` backward compatibility, `confirmations` tracking, and `--min-confirmations` filtering (`min_confirmations_applied`, `excluded_unconfirmed_count`).
+- Unique `report_id`, 16-char `signing_key_fingerprint`, atomic temp-file+rename report exports, multi-page PDF pool summary tables with `Page X of Y` footers, and hard-wrapped 200-char unbroken tokens preventing horizontal clipping.
 - ZIP-302 memo parsing across `Memo::Empty`, `Memo::Text` (with control-character sanitization), `Memo::Arbitrary`, and invalid UTF-8 (`binary_or_non_utf8`).
 - Selective memo disclosure (`--include-memos` redacted by default vs. opt-in disclosure across JSON, CSV, and PDF) with formula-injection neutralization and WinAnsi-safe PDF rendering.
-- Optional report `--issuer` metadata inclusion in signed JSON and PDF header (Type1-safe sanitization), backward compatibility when omitted, and tamper detection when modified or removed.
-- Ed25519 key generation (`chmod 600`), standalone `export-pubkey`, mandatory `csv_sha256` verification (rejecting deleted CSV unless `--json-only` is set), `--expected-pubkey` pinning (rejecting attacker re-signed reports), deterministic JSON/CSV/PDF export, Cryptographic Integrity vs. Data Completeness disclosures, and tamper detection across JSON amounts, text fields, signatures, injected fields, and CSV cells.
-- CSV formula injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
+- Optional report `--issuer` metadata inclusion in signed JSON and PDF header (Type1-safe sanitization), standalone `export-pubkey`, mandatory `csv_sha256` verification (rejecting deleted CSV unless `--json-only` is set), `--expected-pubkey` pinning, and tamper detection across JSON, signatures, and CSV cells.
 
 ---
 
@@ -343,24 +343,29 @@ zecaudit export-report \
   --out-dir ./reports_out \
   --issuer "Zcash Community Relief Fund"
 
-# Opt-in selective disclosure of decrypted memos with signed issuer metadata:
+# Opt-in selective disclosure of decrypted memos with issuer metadata and confirmation threshold:
 zecaudit export-report \
   --db zecaudit.db \
   --key-file .secrets/signing.key \
   --out-dir ./reports_out \
   --issuer "Zcash Community Relief Fund" \
+  --min-confirmations 10 \
   --include-memos
 ```
 
-Example output (with `--issuer` and `--include-memos`):
+Example output (with `--issuer`, `--min-confirmations 1`, and `--include-memos`):
 
 ```json
 {
   "json_report_path": "./reports_out/audit_report.json",
   "csv_report_path": "./reports_out/audit_report.csv",
   "pdf_report_path": "./reports_out/audit_report.pdf",
+  "report_id": "zecaudit-9f2c8d14-7b1a-4e82-9a3f-1c0e4b6d8a21",
+  "signing_key_fingerprint": "4f8e1a2b9c7d6e5f",
   "signing_key_generated": false,
   "memos_included": true,
+  "min_confirmations_applied": 1,
+  "excluded_unconfirmed_count": 0,
   "issuer": "Zcash Community Relief Fund",
   "algorithm": "Ed25519",
   "public_key_hex": "b519b97dc6a3c0301f7a5162a19eb52fd06a4707aa98579610ea32c234fab0e6",
@@ -369,6 +374,8 @@ Example output (with `--issuer` and `--include-memos`):
   "payments_count": 3
 }
 ```
+
+Each exported payment includes orthogonal `verification_status` (e.g., `"Cryptographically Verified Receipt (Shielded Unverifiable Origin)"`, `"Cryptographically Verified Receipt (Shielded-Funded Transparent Output)"`, or `"Cryptographically Verified Receipt (Transparent Inputs Inspected)"`), `risk_assessment` (`"No automated risk indicators triggered"`), `confirmations`, and backward-compatible `classification`. Use `--chunk-size <BLOCKS>` (default `1000`) on `zecaudit scan` to control per-chunk atomic SQLite checkpoints during long Mainnet scans.
 
 ### 4. Export Issuer Public Key (`export-pubkey`) and Verify Reports Offline (`verify-report`)
 
@@ -435,14 +442,14 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
 ## Roadmap
 
-- **Current Release (v0.1.2):**
-  - **Mainnet, Testnet, and Regtest Support:** Pure-Rust WebPKI TLS (`https://` via `tonic` `tls-ring` + `tls-webpki-roots`), 64 MiB gRPC decoding limit with connect/request timeouts, remote plaintext warnings on `stderr`, and pre-scan `GetLightdInfo` + chain-tip height validation before database access (verified live on Regtest, Testnet, and Mainnet).
-  - Local ZIP-316 UIVK inspection (UIVK-only Least Privilege core with documented `zeroize` buffer boundaries) and incremental high-water Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`, `grpc_requests`, 200-address benchmarked).
-  - Zaino / Lightwalletd gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3) with opt-in local encrypted memo decryption (`--fetch-memos`) and scan-gap protection (`--allow-gap`).
-  - Idempotent local SQLite storage (`donations`, `scan_runs`, `block_checkpoints`, `network_state`) with zero key persistence, deep common-ancestor reorg rollback, crash-safe `pending_rollback_height` recovery, and disjoint `scanned_ranges` / `unscanned_gaps` / `coverage_complete` tracking.
-  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with mandatory `csv_sha256` verification unless `--json-only`), standalone `export-pubkey` and `--expected-pubkey` pinning, and pure-Rust PDF audit reports with optional signed `--issuer` metadata, explicit incomplete-coverage warnings, and selective memo disclosure (`--include-memos`).
+- **Current Release (v0.2.0):**
+  - **Orthogonal Verification & Risk Axes:** Separate `verification_status` and `risk_assessment` fields across JSON, CSV, and PDF while preserving `classification` and full backward verification of `v0.1.x` signed reports.
+  - **Confirmation Depth Filtering:** Per-payment `confirmations` calculation and `--min-confirmations <N>` filtering (`min_confirmations_applied`, `excluded_unconfirmed_count`).
+  - **Chunked Scanning, Retry & 4-Pool Dedup:** `--chunk-size <BLOCKS>` (default `1000`) with per-chunk atomic SQLite checkpoints, bounded exponential retry (up to 3 attempts) on transient gRPC errors, immediate per-tx memo buffer eviction, and unified in-memory deduplication across all 4 pools.
+  - **Report Identity, Hardened PDF & Atomic Exports:** Unique `report_id`, 16-char `signing_key_fingerprint`, multi-page PDF pool summary tables with `Page X of Y` footers and hard-wrapped unbroken tokens, plus atomic temp-file + `rename` writes.
+  - **Storage, Key & Dependency Hardening:** Client-only `tonic` (`default-features = false`), `0600` new SQLite DB permissions, `SQLITE_OPEN_READ_ONLY` export support on `0444` DB files, `try_from` integer safety, permissive Unix key-file (`0644`) warnings, explicit `UFVK` Least Privilege rejection, and hardened CI (`permissions: contents: read`, `--locked`).
+  - **Mainnet, Testnet, and Regtest Support:** Pure-Rust WebPKI TLS (`https://`), 64 MiB gRPC decoding limit, `GetLightdInfo` validation, deep common-ancestor reorg recovery, disjoint `scanned_ranges`/`unscanned_gaps`/`coverage_complete` tracking, `export-pubkey`, and `--expected-pubkey` pinning.
 - **Next Technical Milestones:**
-  - **Chunked Checkpoint Scanning:** Periodic SQLite commit checkpoints during very large Mainnet ranges with automatic retry/backoff for transient gRPC interruptions.
   - **Pluggable Local Screening:** Local-only screening list hooks for observable transparent inputs with zero external API telemetry, plus reproducible release binaries for Linux, macOS, and Windows.
 
 ---

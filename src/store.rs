@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 
 use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus};
 
@@ -114,6 +114,7 @@ pub enum StoreError {
     InvalidStoredPool(String),
     InvalidStoredMemoStatus(String),
     InvalidHeightRange { start_height: u64, end_height: u64 },
+    IntegerOverflow(String),
     TimeError,
 }
 
@@ -151,9 +152,32 @@ impl fmt::Display for StoreError {
                     "invalid scan height range: start_height ({start_height}) exceeds end_height ({end_height})"
                 )
             }
+            StoreError::IntegerOverflow(field) => {
+                write!(f, "integer conversion overflow for SQLite field '{field}'")
+            }
             StoreError::TimeError => write!(f, "system clock error while recording scan timestamp"),
         }
     }
+}
+
+fn u64_to_i64(val: u64, field: &str) -> Result<i64, StoreError> {
+    i64::try_from(val).map_err(|_| StoreError::IntegerOverflow(field.to_string()))
+}
+
+fn usize_to_i64(val: usize, field: &str) -> Result<i64, StoreError> {
+    i64::try_from(val).map_err(|_| StoreError::IntegerOverflow(field.to_string()))
+}
+
+fn i64_to_u64(val: i64, field: &str) -> Result<u64, StoreError> {
+    u64::try_from(val).map_err(|_| StoreError::IntegerOverflow(field.to_string()))
+}
+
+fn i64_to_u32(val: i64, field: &str) -> Result<u32, StoreError> {
+    u32::try_from(val).map_err(|_| StoreError::IntegerOverflow(field.to_string()))
+}
+
+fn i64_to_usize(val: i64, field: &str) -> Result<usize, StoreError> {
+    usize::try_from(val).map_err(|_| StoreError::IntegerOverflow(field.to_string()))
 }
 
 pub struct AuditStore {
@@ -162,8 +186,10 @@ pub struct AuditStore {
 
 impl AuditStore {
     /// Opens (or creates) a local SQLite audit database at `path` and initializes schema.
+    /// Newly created database files are restricted to `0600` on Unix.
     /// Viewing keys (UIVK/UFVK) are never stored in the database.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let existed = path.exists();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -171,20 +197,45 @@ impl AuditStore {
                 .map_err(|e| StoreError::CreateParentDirFailed(e.to_string()))?;
         }
         let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        let _ = existed;
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
     }
 
-    /// Opens an existing local SQLite audit database without creating an empty file.
-    pub fn open_existing(path: &Path) -> Result<Self, StoreError> {
+    /// Opens an existing local SQLite audit database strictly in read-only mode
+    /// (`SQLITE_OPEN_READ_ONLY`), supporting `0444` read-only database files without
+    /// attempting schema writes or WAL sidecar creation.
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
         if !path.exists() {
             return Err(StoreError::DatabaseNotFound(path.display().to_string()));
         }
-        let conn = Connection::open(path)?;
-        let store = Self { conn };
-        store.init_schema()?;
-        Ok(store)
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags(path, flags) {
+            Ok(c) => {
+                // Probe readability (a WAL-mode DB on a read-only filesystem may need immutable=1).
+                let probe = c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                });
+                if probe.is_ok() {
+                    c
+                } else {
+                    let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+                    Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+                }
+            }
+            Err(_) => {
+                let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+                Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+            }
+        };
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        Ok(Self { conn })
     }
 
     #[cfg(test)]
@@ -361,10 +412,16 @@ impl AuditStore {
             });
         }
 
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| StoreError::TimeError)?
-            .as_secs() as i64;
+        let now_unix = u64_to_i64(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| StoreError::TimeError)?
+                .as_secs(),
+            "scanned_at_unix",
+        )?;
+        let start_height_i64 = u64_to_i64(start_height, "start_height")?;
+        let end_height_i64 = u64_to_i64(end_height, "end_height")?;
+        let detected_count_i64 = usize_to_i64(payments.len(), "detected_count")?;
 
         let tx = self.conn.transaction()?;
 
@@ -384,11 +441,11 @@ impl AuditStore {
             params![
                 network,
                 endpoint,
-                start_height as i64,
-                end_height as i64,
+                start_height_i64,
+                end_height_i64,
                 end_block_hash,
                 i64::from(transparent_gap_limit),
-                payments.len() as i64,
+                detected_count_i64,
                 now_unix,
             ],
         )?;
@@ -427,13 +484,15 @@ impl AuditStore {
             )?;
 
             for payment in payments {
+                let amount_i64 = u64_to_i64(payment.amount_zat, "amount_zat")?;
+                let height_i64 = u64_to_i64(payment.block_height, "block_height")?;
                 let inserted = stmt.execute(params![
                     payment.network,
                     payment.txid,
                     pool_as_str(payment.pool),
                     i64::from(payment.output_index),
-                    payment.amount_zat as i64,
-                    payment.block_height as i64,
+                    amount_i64,
+                    height_i64,
                     i64::from(payment.detected),
                     i64::from(payment.sender_identified),
                     payment.classification,
@@ -469,11 +528,15 @@ impl AuditStore {
             )?;
             for (height, hash) in block_checkpoints {
                 if !hash.is_empty() {
-                    cp_stmt.execute(params![network, *height as i64, hash])?;
+                    cp_stmt.execute(params![
+                        network,
+                        u64_to_i64(*height, "checkpoint_height")?,
+                        hash
+                    ])?;
                 }
             }
             if !end_block_hash.is_empty() {
-                cp_stmt.execute(params![network, end_height as i64, end_block_hash])?;
+                cp_stmt.execute(params![network, end_height_i64, end_block_hash])?;
             }
         }
 
@@ -496,7 +559,11 @@ impl AuditStore {
             "UPDATE scan_runs
              SET newly_inserted = ?1, already_recorded = ?2
              WHERE id = ?3",
-            params![newly_inserted as i64, already_recorded as i64, run_id],
+            params![
+                usize_to_i64(newly_inserted, "newly_inserted")?,
+                usize_to_i64(already_recorded, "already_recorded")?,
+                run_id
+            ],
         )?;
 
         tx.commit()?;
@@ -521,8 +588,12 @@ impl AuditStore {
         let pending: Option<i64> = row.get(0)?;
         let max_tidx: Option<i64> = row.get(1)?;
         Ok(NetworkState {
-            pending_rollback_height: pending.map(|h| h as u64),
-            max_used_transparent_index: max_tidx.map(|i| i as u32),
+            pending_rollback_height: pending
+                .map(|h| i64_to_u64(h, "pending_rollback_height"))
+                .transpose()?,
+            max_used_transparent_index: max_tidx
+                .map(|i| i64_to_u32(i, "max_used_transparent_index"))
+                .transpose()?,
         })
     }
 
@@ -532,11 +603,12 @@ impl AuditStore {
         network: &str,
         height: u64,
     ) -> Result<Option<String>, StoreError> {
+        let height_i64 = u64_to_i64(height, "height")?;
         let mut cp_stmt = self.conn.prepare(
             "SELECT block_hash FROM block_checkpoints
              WHERE network = ?1 AND height = ?2 AND block_hash != ''",
         )?;
-        let mut cp_rows = cp_stmt.query(params![network, height as i64])?;
+        let mut cp_rows = cp_stmt.query(params![network, height_i64])?;
         if let Some(row) = cp_rows.next()? {
             let hash: String = row.get(0)?;
             return Ok(Some(hash));
@@ -548,7 +620,7 @@ impl AuditStore {
              ORDER BY id DESC
              LIMIT 1",
         )?;
-        let mut run_rows = run_stmt.query(params![network, height as i64])?;
+        let mut run_rows = run_stmt.query(params![network, height_i64])?;
         if let Some(row) = run_rows.next()? {
             let hash: String = row.get(0)?;
             return Ok(Some(hash));
@@ -563,6 +635,7 @@ impl AuditStore {
         network: &str,
         max_height: u64,
     ) -> Result<Option<(u64, String)>, StoreError> {
+        let max_height_i64 = u64_to_i64(max_height, "max_height")?;
         let mut stmt = self.conn.prepare(
             "SELECT height, block_hash FROM (
                  SELECT height, block_hash FROM block_checkpoints
@@ -574,13 +647,13 @@ impl AuditStore {
              ORDER BY height DESC
              LIMIT 1",
         )?;
-        let mut rows = stmt.query(params![network, max_height as i64])?;
+        let mut rows = stmt.query(params![network, max_height_i64])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
         let height: i64 = row.get(0)?;
         let hash: String = row.get(1)?;
-        Ok(Some((height as u64, hash)))
+        Ok(Some((i64_to_u64(height, "height")?, hash)))
     }
 
     /// Computes merged contiguous scan ranges and any disjoint unscanned gaps across all valid
@@ -598,8 +671,8 @@ impl AuditStore {
         let mut rows = stmt.query(params![network])?;
         let mut ranges = Vec::new();
         while let Some(row) = rows.next()? {
-            let start = row.get::<_, i64>(0)? as u64;
-            let end = row.get::<_, i64>(1)? as u64;
+            let start = i64_to_u64(row.get::<_, i64>(0)?, "start_height")?;
+            let end = i64_to_u64(row.get::<_, i64>(1)?, "end_height")?;
             ranges.push((start, end));
         }
         Ok(merge_scan_ranges(ranges))
@@ -614,6 +687,8 @@ impl AuditStore {
         network: &str,
         rollback_height: u64,
     ) -> Result<RollbackCounts, StoreError> {
+        let rollback_i64 = u64_to_i64(rollback_height, "rollback_height")?;
+        let truncated_height = u64_to_i64(rollback_height.saturating_sub(1), "truncated_height")?;
         let tx = self.conn.transaction()?;
 
         tx.execute(
@@ -625,17 +700,17 @@ impl AuditStore {
                      WHEN excluded.pending_rollback_height < network_state.pending_rollback_height THEN excluded.pending_rollback_height
                      ELSE network_state.pending_rollback_height
                  END",
-            params![network, rollback_height as i64],
+            params![network, rollback_i64],
         )?;
 
         let deleted_donations = tx.execute(
             "DELETE FROM donations WHERE network = ?1 AND block_height >= ?2",
-            params![network, rollback_height as i64],
+            params![network, rollback_i64],
         )?;
 
         tx.execute(
             "DELETE FROM block_checkpoints WHERE network = ?1 AND height >= ?2",
-            params![network, rollback_height as i64],
+            params![network, rollback_i64],
         )?;
 
         let deleted_scan_runs = tx.execute(
@@ -645,15 +720,14 @@ impl AuditStore {
                AND NOT EXISTS (
                    SELECT 1 FROM donations WHERE donations.first_seen_run_id = scan_runs.id
                )",
-            params![network, rollback_height as i64],
+            params![network, rollback_i64],
         )?;
 
-        let truncated_height = rollback_height.saturating_sub(1) as i64;
         let truncated_scan_runs = tx.execute(
             "UPDATE scan_runs
              SET end_height = ?1, end_block_hash = ''
              WHERE network = ?2 AND end_height >= ?3",
-            params![truncated_height, network, rollback_height as i64],
+            params![truncated_height, network, rollback_i64],
         )?;
 
         tx.commit()?;
@@ -689,11 +763,11 @@ impl AuditStore {
         Ok(Some(StoredScanRun {
             id: row.get(0)?,
             network: row.get(1)?,
-            start_height: row.get::<_, i64>(2)? as u64,
-            end_height: row.get::<_, i64>(3)? as u64,
+            start_height: i64_to_u64(row.get::<_, i64>(2)?, "start_height")?,
+            end_height: i64_to_u64(row.get::<_, i64>(3)?, "end_height")?,
             end_block_hash: row.get(4)?,
-            transparent_gap_limit: row.get::<_, i64>(5)? as u32,
-            scanned_at_unix: row.get::<_, i64>(6)? as u64,
+            transparent_gap_limit: i64_to_u32(row.get::<_, i64>(5)?, "transparent_gap_limit")?,
+            scanned_at_unix: i64_to_u64(row.get::<_, i64>(6)?, "scanned_at_unix")?,
         }))
     }
 
@@ -725,11 +799,11 @@ impl AuditStore {
         Ok(Some(StoredScanRun {
             id: row.get(0)?,
             network: row.get(1)?,
-            start_height: row.get::<_, i64>(2)? as u64,
-            end_height: row.get::<_, i64>(3)? as u64,
+            start_height: i64_to_u64(row.get::<_, i64>(2)?, "start_height")?,
+            end_height: i64_to_u64(row.get::<_, i64>(3)?, "end_height")?,
             end_block_hash: row.get(4)?,
-            transparent_gap_limit: row.get::<_, i64>(5)? as u32,
-            scanned_at_unix: row.get::<_, i64>(6)? as u64,
+            transparent_gap_limit: i64_to_u32(row.get::<_, i64>(5)?, "transparent_gap_limit")?,
+            scanned_at_unix: i64_to_u64(row.get::<_, i64>(6)?, "scanned_at_unix")?,
         }))
     }
 
@@ -740,7 +814,7 @@ impl AuditStore {
             params![network],
             |row| row.get(0),
         )?;
-        Ok(count as usize)
+        i64_to_usize(count, "scan_run_count")
     }
 
     /// Returns all persisted donations for `network` in deterministic canonical order.
@@ -776,9 +850,9 @@ impl AuditStore {
                 network: row.get(0)?,
                 txid: row.get(1)?,
                 pool,
-                output_index: row.get::<_, i64>(3)? as u32,
-                amount_zat: row.get::<_, i64>(4)? as u64,
-                block_height: row.get::<_, i64>(5)? as u64,
+                output_index: i64_to_u32(row.get::<_, i64>(3)?, "output_index")?,
+                amount_zat: i64_to_u64(row.get::<_, i64>(4)?, "amount_zat")?,
+                block_height: i64_to_u64(row.get::<_, i64>(5)?, "block_height")?,
                 detected: row.get::<_, i64>(6)? != 0,
                 sender_identified: row.get::<_, i64>(7)? != 0,
                 classification: row.get(8)?,
@@ -796,7 +870,7 @@ impl AuditStore {
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM donations", [], |row| row.get(0))?;
-        Ok(count as usize)
+        i64_to_usize(count, "donation_count")
     }
 
     #[cfg(test)]
@@ -804,7 +878,7 @@ impl AuditStore {
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM scan_runs", [], |row| row.get(0))?;
-        Ok(count as usize)
+        i64_to_usize(count, "scan_run_count")
     }
 }
 
