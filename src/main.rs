@@ -13,7 +13,8 @@ use crate::keys::{decode_uivk_file, inspect_uivk_file};
 use crate::network::CliNetwork;
 use crate::report::{export_reports, verify_report_file};
 use crate::scanner::{
-    DEFAULT_REORG_WINDOW, DEFAULT_TRANSPARENT_GAP_LIMIT, scan_output_to_json, scan_zaino,
+    DEFAULT_REORG_WINDOW, DEFAULT_TRANSPARENT_GAP_LIMIT, connect_and_validate_zaino,
+    scan_output_to_json, scan_zaino,
 };
 use crate::store::AuditStore;
 
@@ -48,11 +49,11 @@ enum Commands {
         #[arg(long, value_enum)]
         network: CliNetwork,
 
-        /// Zaino lightwalletd gRPC endpoint (e.g. http://127.0.0.1:28137).
+        /// Zaino / Lightwalletd gRPC endpoint (use https:// with TLS for remote testnet/mainnet, or http:// for local nodes).
         #[arg(long)]
         endpoint: String,
 
-        /// First block height to scan (inclusive).
+        /// First block height to scan (inclusive). IMPORTANT on testnet/mainnet: pass your Wallet Birthday Height to avoid scanning from block 1.
         #[arg(long, default_value_t = 1)]
         start_height: u64,
 
@@ -142,6 +143,14 @@ async fn main() -> ExitCode {
                 }
             };
 
+            let mut client = match connect_and_validate_zaino(&endpoint, network).await {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
             let mut audit_store = match AuditStore::open(&db) {
                 Ok(s) => s,
                 Err(err) => {
@@ -152,6 +161,7 @@ async fn main() -> ExitCode {
 
             let mut output = match scan_zaino(
                 &mut audit_store,
+                &mut client,
                 &uivk,
                 network,
                 &endpoint,
@@ -254,9 +264,11 @@ mod tests {
         verify_report_json,
     };
     use crate::scanner::{
-        CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus, ScanOutput,
-        format_zat_as_zec, parse_decrypted_memo, reconcile_reorg_checkpoint,
-        run_dynamic_gap_batches, scan_output_to_json, summarize_payments,
+        CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus, ScanError,
+        ScanOutput, TESTNET_SAPLING_ACTIVATION_HEIGHT, build_grpc_endpoint, format_zat_as_zec,
+        is_insecure_remote_endpoint, is_local_host, parse_decrypted_memo,
+        reconcile_reorg_checkpoint, run_dynamic_gap_batches, scan_output_to_json,
+        summarize_payments, validate_lightd_chain_name, validate_lightd_info,
     };
     use crate::store::{AuditStore, PersistCounts};
 
@@ -1179,5 +1191,176 @@ mod tests {
             .expect("report without issuer must verify VALID");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grpc_endpoint_configures_tls_for_https_and_allows_local_http() {
+        let (_, uses_tls_https) =
+            build_grpc_endpoint("https://mainnet.lightwalletd.com:9067").expect("https endpoint");
+        assert!(uses_tls_https, "https:// endpoints must enable WebPKI TLS");
+
+        let (_, uses_tls_upper) =
+            build_grpc_endpoint("HTTPS://testnet.zec.rocks:443").expect("uppercase https endpoint");
+        assert!(uses_tls_upper);
+
+        let (_, uses_tls_http) =
+            build_grpc_endpoint("http://127.0.0.1:28137").expect("local http endpoint");
+        assert!(!uses_tls_http, "http:// endpoints must not enable TLS");
+
+        assert!(matches!(
+            build_grpc_endpoint("ftp://example.com:9067"),
+            Err(ScanError::InvalidEndpoint(_))
+        ));
+        assert!(matches!(
+            build_grpc_endpoint("127.0.0.1:28137"),
+            Err(ScanError::InvalidEndpoint(_))
+        ));
+        assert!(matches!(
+            build_grpc_endpoint("https://"),
+            Err(ScanError::InvalidEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn lightd_chain_name_validation_enforces_exact_network_match() {
+        // Accepted values per network (including case/whitespace normalization)
+        assert!(validate_lightd_chain_name(CliNetwork::Mainnet, "main").is_ok());
+        assert!(validate_lightd_chain_name(CliNetwork::Mainnet, "mainnet").is_ok());
+        assert!(validate_lightd_chain_name(CliNetwork::Mainnet, " MAIN ").is_ok());
+        assert!(validate_lightd_chain_name(CliNetwork::Testnet, "test").is_ok());
+        assert!(validate_lightd_chain_name(CliNetwork::Testnet, "testnet").is_ok());
+        assert!(validate_lightd_chain_name(CliNetwork::Regtest, "regtest").is_ok());
+
+        // Rejected cross-network mismatches
+        assert!(matches!(
+            validate_lightd_chain_name(CliNetwork::Mainnet, "test"),
+            Err(ScanError::ChainMismatch {
+                expected: "mainnet",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_lightd_chain_name(CliNetwork::Mainnet, "regtest"),
+            Err(ScanError::ChainMismatch {
+                expected: "mainnet",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_lightd_chain_name(CliNetwork::Testnet, "main"),
+            Err(ScanError::ChainMismatch {
+                expected: "testnet",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_lightd_chain_name(CliNetwork::Testnet, "regtest"),
+            Err(ScanError::ChainMismatch {
+                expected: "testnet",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_lightd_chain_name(CliNetwork::Regtest, "test"),
+            Err(ScanError::ChainMismatch {
+                expected: "regtest",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_lightd_chain_name(CliNetwork::Regtest, "main"),
+            Err(ScanError::ChainMismatch {
+                expected: "regtest",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_lightd_chain_name(CliNetwork::Mainnet, ""),
+            Err(ScanError::ChainMismatch {
+                expected: "mainnet",
+                ref actual,
+            }) if actual == "<empty>"
+        ));
+
+        // Zebra + Zaino Regtest compatibility: accepts chain_name "test" ONLY when
+        // sapling_activation_height < 280_000 (public Testnet activation height).
+        assert!(validate_lightd_info(CliNetwork::Regtest, "regtest", 1).is_ok());
+        assert!(validate_lightd_info(CliNetwork::Regtest, "test", 1).is_ok());
+        assert!(matches!(
+            validate_lightd_info(
+                CliNetwork::Regtest,
+                "test",
+                TESTNET_SAPLING_ACTIVATION_HEIGHT
+            ),
+            Err(ScanError::ChainMismatch {
+                expected: "regtest",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_lightd_info(CliNetwork::Regtest, "main", 419_200),
+            Err(ScanError::ChainMismatch {
+                expected: "regtest",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn insecure_remote_http_endpoint_detection_works_accurately() {
+        assert!(is_local_host("localhost"));
+        assert!(is_local_host("127.0.0.1"));
+        assert!(is_local_host("[::1]"));
+        assert!(is_local_host("10.0.0.5"));
+        assert!(is_local_host("192.168.1.42"));
+        assert!(is_local_host("172.16.0.10"));
+        assert!(!is_local_host("mainnet.lightwalletd.com"));
+        assert!(!is_local_host("8.8.8.8"));
+
+        // Non-local http:// on mainnet or testnet must trigger warning
+        assert!(is_insecure_remote_endpoint(
+            "http://mainnet.lightwalletd.com:9067",
+            CliNetwork::Mainnet
+        ));
+        assert!(is_insecure_remote_endpoint(
+            "http://testnet.zec.rocks:9067",
+            CliNetwork::Testnet
+        ));
+        assert!(is_insecure_remote_endpoint(
+            "http://203.0.113.10:9067",
+            CliNetwork::Mainnet
+        ));
+
+        // TLS https:// never triggers plaintext warning
+        assert!(!is_insecure_remote_endpoint(
+            "https://mainnet.lightwalletd.com:9067",
+            CliNetwork::Mainnet
+        ));
+        assert!(!is_insecure_remote_endpoint(
+            "https://testnet.zec.rocks:443",
+            CliNetwork::Testnet
+        ));
+
+        // Local/private http:// and regtest do not trigger remote plaintext warning
+        assert!(!is_insecure_remote_endpoint(
+            "http://127.0.0.1:9067",
+            CliNetwork::Mainnet
+        ));
+        assert!(!is_insecure_remote_endpoint(
+            "http://localhost:28137",
+            CliNetwork::Testnet
+        ));
+        assert!(!is_insecure_remote_endpoint(
+            "http://[::1]:9067",
+            CliNetwork::Mainnet
+        ));
+        assert!(!is_insecure_remote_endpoint(
+            "http://192.168.1.50:9067",
+            CliNetwork::Mainnet
+        ));
+        assert!(!is_insecure_remote_endpoint(
+            "http://remote-regtest.example:28137",
+            CliNetwork::Regtest
+        ));
     }
 }

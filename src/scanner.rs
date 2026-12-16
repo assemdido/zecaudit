@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::net::IpAddr;
 
 use orchard::note_encryption::{
     CompactAction, IronwoodDomain, IronwoodVersion, NoteEncryptionDomain, OrchardDomain,
@@ -8,9 +9,9 @@ use orchard::note_encryption::{
 use sapling_crypto::note_encryption::{CompactOutputDescription, SaplingDomain};
 use serde::{Deserialize, Serialize};
 use tonic::Code;
-use tonic::transport::Endpoint;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
 use zcash_client_backend::proto::service::{
-    BlockId, BlockRange, ChainSpec, TransparentAddressBlockFilter, TxFilter,
+    BlockId, BlockRange, ChainSpec, Empty, TransparentAddressBlockFilter, TxFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zcash_keys::keys::UnifiedIncomingViewingKey;
@@ -26,6 +27,7 @@ use crate::store::{AuditStore, RollbackCounts, StoreError, StoredScanRun};
 
 pub const DEFAULT_TRANSPARENT_GAP_LIMIT: u32 = 20;
 pub const DEFAULT_REORG_WINDOW: u64 = 10;
+pub const TESTNET_SAPLING_ACTIVATION_HEIGHT: u64 = 280_000;
 
 pub const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
 pub const CLASSIFICATION_NO_RISK_INDICATORS: &str =
@@ -186,7 +188,12 @@ pub enum ScanError {
     Store(StoreError),
     InvalidGapLimit(u32),
     InvalidEndpoint(String),
+    TlsConfigFailed(String),
     ConnectFailed(String),
+    ChainMismatch {
+        expected: &'static str,
+        actual: String,
+    },
     GrpcFailed(String),
     InvalidBlockHeight(u64),
     MalformedBlockHash(u64),
@@ -224,8 +231,17 @@ impl fmt::Display for ScanError {
                 )
             }
             ScanError::InvalidEndpoint(msg) => write!(f, "invalid Zaino gRPC endpoint: {msg}"),
+            ScanError::TlsConfigFailed(msg) => {
+                write!(f, "failed to configure TLS for Zaino gRPC endpoint: {msg}")
+            }
             ScanError::ConnectFailed(msg) => {
                 write!(f, "failed to connect to Zaino gRPC endpoint: {msg}")
+            }
+            ScanError::ChainMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "server network mismatch: expected '{expected}', but Zaino/Lightwalletd reported chain_name '{actual}'"
+                )
             }
             ScanError::GrpcFailed(msg) => write!(f, "Zaino gRPC request failed: {msg}"),
             ScanError::InvalidBlockHeight(h) => {
@@ -361,8 +377,182 @@ where
     Ok(total_scanned)
 }
 
+/// Returns `true` if `host` refers to a loopback, link-local, RFC 1918 / ULA private address,
+/// or `localhost`. Public hostnames and public IP addresses return `false`.
+pub fn is_local_host(host: &str) -> bool {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare.is_empty() {
+        return false;
+    }
+    let lower = bare.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    match bare.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when `endpoint` uses plaintext `http://` to a non-local host on
+/// `mainnet` or `testnet`.
+pub fn is_insecure_remote_endpoint(endpoint: &str, network: CliNetwork) -> bool {
+    if !matches!(network, CliNetwork::Mainnet | CliNetwork::Testnet) {
+        return false;
+    }
+    let Ok(uri) = endpoint.parse::<Uri>() else {
+        return false;
+    };
+    let is_http = uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http"));
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    is_http && !is_local_host(host)
+}
+
+/// Validates the gRPC endpoint URL and configures WebPKI TLS (`ClientTlsConfig::with_webpki_roots`)
+/// automatically for `https://` endpoints while preserving plaintext `http://` for local endpoints.
+/// Returns `(endpoint, uses_tls)`.
+pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError> {
+    let parsed_uri: Uri = endpoint
+        .parse()
+        .map_err(|_| ScanError::InvalidEndpoint("malformed URL".to_string()))?;
+    let scheme = parsed_uri.scheme_str().ok_or_else(|| {
+        ScanError::InvalidEndpoint("missing URL scheme (expected http:// or https://)".to_string())
+    })?;
+    if parsed_uri.host().is_none_or(str::is_empty) {
+        return Err(ScanError::InvalidEndpoint(
+            "missing host in endpoint URL".to_string(),
+        ));
+    }
+
+    let uses_tls = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err(ScanError::InvalidEndpoint(
+            "unsupported URL scheme (expected http:// or https://)".to_string(),
+        ));
+    };
+
+    let mut grpc_endpoint = Endpoint::from_shared(endpoint.to_string())
+        .map_err(|e| ScanError::InvalidEndpoint(e.to_string()))?;
+
+    if uses_tls {
+        let tls_config = ClientTlsConfig::new().with_webpki_roots();
+        grpc_endpoint = grpc_endpoint
+            .tls_config(tls_config)
+            .map_err(|e| ScanError::TlsConfigFailed(e.to_string()))?;
+    }
+
+    Ok((grpc_endpoint, uses_tls))
+}
+
+fn sanitize_chain_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "<empty>".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Validates the `chain_name` reported by `GetLightdInfo` against the CLI `--network` flag.
+pub fn validate_lightd_chain_name(
+    expected: CliNetwork,
+    server_chain_name: &str,
+) -> Result<(), ScanError> {
+    let normalized = server_chain_name.trim().to_ascii_lowercase();
+    let matched = match expected {
+        CliNetwork::Mainnet => matches!(normalized.as_str(), "main" | "mainnet"),
+        CliNetwork::Testnet => matches!(normalized.as_str(), "test" | "testnet"),
+        CliNetwork::Regtest => normalized == "regtest",
+    };
+
+    if matched {
+        Ok(())
+    } else {
+        Err(ScanError::ChainMismatch {
+            expected: expected.as_str(),
+            actual: sanitize_chain_name(server_chain_name),
+        })
+    }
+}
+
+/// Validates `GetLightdInfo` (`chain_name` and `sapling_activation_height`) against `--network`.
+/// Zebra + Zaino Regtest servers report `chain_name = "test"` with a custom Sapling activation
+/// height below public Zcash Testnet's height (280,000), so `regtest` accepts `"test"` only when
+/// `sapling_activation_height < 280_000` while still rejecting public Testnet and Mainnet.
+pub fn validate_lightd_info(
+    expected: CliNetwork,
+    server_chain_name: &str,
+    sapling_activation_height: u64,
+) -> Result<(), ScanError> {
+    if validate_lightd_chain_name(expected, server_chain_name).is_ok() {
+        return Ok(());
+    }
+
+    let normalized = server_chain_name.trim().to_ascii_lowercase();
+    if expected == CliNetwork::Regtest
+        && normalized == "test"
+        && sapling_activation_height < TESTNET_SAPLING_ACTIVATION_HEIGHT
+    {
+        return Ok(());
+    }
+
+    Err(ScanError::ChainMismatch {
+        expected: expected.as_str(),
+        actual: sanitize_chain_name(server_chain_name),
+    })
+}
+
+/// Connects to the Zaino / Lightwalletd gRPC endpoint (with automatic WebPKI TLS for `https://`),
+/// warns on `stderr` for non-local plaintext `http://` on Testnet/Mainnet, and immediately verifies
+/// `GetLightdInfo` before any database access or chain queries occur.
+pub async fn connect_and_validate_zaino(
+    endpoint: &str,
+    network: CliNetwork,
+) -> Result<CompactTxStreamerClient<Channel>, ScanError> {
+    let (grpc_endpoint, uses_tls) = build_grpc_endpoint(endpoint)?;
+
+    if !uses_tls && is_insecure_remote_endpoint(endpoint, network) {
+        eprintln!(
+            "warning: connecting over unencrypted http:// to a non-local {} endpoint; use https:// (TLS) for remote Zaino/Lightwalletd servers",
+            network.as_str()
+        );
+    }
+
+    let channel = grpc_endpoint
+        .connect()
+        .await
+        .map_err(|e| ScanError::ConnectFailed(e.to_string()))?;
+
+    let mut client = CompactTxStreamerClient::new(channel);
+    let info = client
+        .get_lightd_info(Empty {})
+        .await
+        .map_err(|e| ScanError::GrpcFailed(format!("GetLightdInfo: {}", e.message())))?
+        .into_inner();
+    validate_lightd_info(network, &info.chain_name, info.sapling_activation_height)?;
+
+    Ok(client)
+}
+
 async fn fetch_block_hash_hex(
-    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+    client: &mut CompactTxStreamerClient<Channel>,
     height: u64,
 ) -> Result<String, ScanError> {
     let block = client
@@ -386,6 +576,7 @@ async fn fetch_block_hash_hex(
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_zaino(
     store: &mut AuditStore,
+    client: &mut CompactTxStreamerClient<Channel>,
     uivk: &UnifiedIncomingViewingKey,
     network: CliNetwork,
     endpoint: &str,
@@ -398,21 +589,13 @@ pub async fn scan_zaino(
         return Err(ScanError::InvalidGapLimit(gap_limit));
     }
 
-    let channel = Endpoint::from_shared(endpoint.to_string())
-        .map_err(|e| ScanError::InvalidEndpoint(e.to_string()))?
-        .connect()
-        .await
-        .map_err(|e| ScanError::ConnectFailed(e.to_string()))?;
-
-    let mut client = CompactTxStreamerClient::new(channel);
-
     let latest_block = client
         .get_latest_block(ChainSpec {})
         .await
         .map_err(|e| ScanError::GrpcFailed(format!("GetLatestBlock: {}", e.message())))?
         .into_inner();
     let end_height = latest_block.height;
-    let end_block_hash = fetch_block_hash_hex(&mut client, end_height).await?;
+    let end_block_hash = fetch_block_hash_hex(client, end_height).await?;
 
     // 0. Pre-scan checkpoint verification: detect chain reorgs at the prior scan's end_height
     // and atomically roll back the configurable reorg window if the block hash diverged.
@@ -424,7 +607,7 @@ pub async fn scan_zaino(
         && !prior_run.end_block_hash.is_empty()
     {
         let chain_hash_at_prior_end = if prior_run.end_height <= end_height {
-            Some(fetch_block_hash_hex(&mut client, prior_run.end_height).await?)
+            Some(fetch_block_hash_hex(client, prior_run.end_height).await?)
         } else {
             None
         };

@@ -67,6 +67,16 @@ flowchart LR
 | **Orchard** | Local compact trial decryption (`OrchardDomain`, v2 note plaintext) over Zaino `GetBlockRange`. | `sender_identified: false` (`Insufficient information / Unverifiable`). |
 | **Ironwood (NU6.3)** | Local compact trial decryption (`IronwoodDomain`, v3 note plaintext) over Zaino `GetBlockRange` (`ironwood_actions`). | `sender_identified: false` (`Insufficient information / Unverifiable`). |
 
+### Transport Security (TLS) and Chain Validation (`GetLightdInfo`)
+
+- **Pure-Rust WebPKI TLS (`https://`):** ZecAudit enables `tonic` with `tls-ring` and `tls-webpki-roots` (zero external OpenSSL system dependencies). Any `--endpoint` beginning with `https://` automatically configures `ClientTlsConfig::new().with_webpki_roots()`, while plaintext `http://` remains supported for local nodes (`127.0.0.1`, `localhost`, `[::1]`, or private LAN addresses).
+- **Unencrypted Remote Warning:** If a non-local `http://` endpoint is supplied with `--network mainnet` or `--network testnet`, ZecAudit writes a clear warning to `stderr` (keeping `stdout` valid JSON) recommending `https://`.
+- **Automatic `GetLightdInfo` Chain Guard:** Before opening SQLite or issuing block/transaction queries, ZecAudit calls `GetLightdInfo` and validates `chain_name`:
+  - `--network mainnet`: accepts only `main` or `mainnet`.
+  - `--network testnet`: accepts only `test` or `testnet`.
+  - `--network regtest`: accepts `regtest` (and Zebra/Zaino Regtest servers reporting `test` with custom `sapling_activation_height < 280,000`, while still rejecting public Zcash Testnet and Mainnet).
+  Any mismatch aborts immediately with a sanitized error without creating or modifying the database.
+
 ### Local SQLite Persistence, Idempotency, and Reorg Checkpoint Rollback
 
 - Uses `rusqlite` with the `bundled` feature (zero external SQLite system dependencies).
@@ -121,8 +131,10 @@ cargo test
 cargo build --release
 ```
 
-All 11 unit and integration tests verify:
+All 14 unit and integration tests verify:
 - Zero key leakage in `inspect-key` outputs and error messages.
+- `https://` WebPKI TLS endpoint configuration, local `http://` handling, invalid scheme rejection, and non-local plaintext `http://` detection on Testnet/Mainnet.
+- `GetLightdInfo` `chain_name` validation across `mainnet`, `testnet`, and `regtest`, rejecting cross-network mismatches before database access.
 - Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches, and fixed-point ZEC formatting.
 - Scan JSON summary contract (`transparent_addresses_scanned`, `fetch_memos`, `reorg_detected`, pool summaries).
 - SQLite rescan idempotency (zero duplicate rows across repeated scans).
@@ -250,6 +262,40 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transpa
 
 Re-running the exact same `scan` command produces `"newly_inserted": 0, "already_recorded": 3` with zero duplicate records in SQLite.
 
+### 2b. Testnet and Mainnet Usage (TLS + Wallet Birthday Height)
+
+When scanning live **Testnet** or **Mainnet** endpoints over `https://`, **always pass `--start-height` set to your Wallet Birthday Height** (the block height at or shortly before the wallet was created). Scanning from `--start-height 1` on Mainnet or Testnet forces unnecessary compact-block scanning across millions of historical blocks before your wallet existed.
+
+```bash
+# Testnet: inspect key and scan over HTTPS TLS from wallet birthday height
+zecaudit inspect-key \
+  --uivk-file .secrets/testnet_campaign.uivk \
+  --network testnet
+
+zecaudit scan \
+  --uivk-file .secrets/testnet_campaign.uivk \
+  --network testnet \
+  --endpoint https://testnet.zec.rocks:443 \
+  --start-height 3100000 \
+  --fetch-memos \
+  --db testnet_audit.db
+
+# Mainnet: inspect key and scan over HTTPS TLS from wallet birthday height
+zecaudit inspect-key \
+  --uivk-file .secrets/mainnet_campaign.uivk \
+  --network mainnet
+
+zecaudit scan \
+  --uivk-file .secrets/mainnet_campaign.uivk \
+  --network mainnet \
+  --endpoint https://mainnet.lightwalletd.com:9067 \
+  --start-height 2720000 \
+  --fetch-memos \
+  --db mainnet_audit.db
+```
+
+ZecAudit automatically verifies `GetLightdInfo.chain_name` before touching the SQLite database so pointing a `--network mainnet` scan at a Testnet server (or vice versa) fails immediately and safely.
+
 ### 3. Export Signed JSON, CSV, and PDF Reports (`export-report`)
 
 Generates `.secrets/signing.key` (mode `0600`) if absent, reads confirmed donations from SQLite, and writes `audit_report.json`, deterministic `audit_report.csv` (with its SHA-256 digest signed inside the JSON report), and `audit_report.pdf`.
@@ -335,12 +381,12 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 ## Roadmap
 
 - **Current Release (v0.1.0):**
+  - **Mainnet, Testnet, and Regtest Support:** Pure-Rust WebPKI TLS (`https://` via `tonic` `tls-ring` + `tls-webpki-roots`), remote plaintext warnings on `stderr`, and pre-scan `GetLightdInfo` `chain_name` validation before database access.
   - Local ZIP-316 UIVK inspection and Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`).
-  - Zaino gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3) with opt-in local encrypted memo decryption (`--fetch-memos`) for detected shielded transactions.
+  - Zaino / Lightwalletd gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3) with opt-in local encrypted memo decryption (`--fetch-memos`) for detected shielded transactions.
   - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence, backward-compatible migrations, and automatic reorg checkpoint detection & atomic rollback (`--reorg-window`).
   - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with optional signed `--issuer` metadata, selective memo disclosure (`--include-memos`), and explicit Cryptographic Integrity vs. Data Completeness disclosures.
 - **Next Technical Milestones:**
-  - **Mainnet and Testnet Support:** End-to-end validation and sync checkpointing against live Z3 (`zebra` + `zaino`) nodes on Mainnet and Testnet.
   - **UFVK Support:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation and net balance verification.
   - **Pluggable Local Screening:** Local-only screening list hooks for observable transparent inputs with zero external API telemetry, plus reproducible release binaries for Linux, macOS, and Windows.
 

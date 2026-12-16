@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-tonic = "0.14"
+tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
 zcash_address = "0.13"
 zcash_client_backend = { version = "0.24", features = ["lightwalletd-tonic", "orchard", "transparent-inputs"] }
 zcash_keys = { version = "0.16", features = ["sapling", "orchard", "transparent-inputs"] }
