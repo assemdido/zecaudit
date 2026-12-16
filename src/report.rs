@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::scanner::{
-    CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPool, PoolSummary,
-    format_zat_as_zec,
+    CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPool, MemoStatus,
+    PoolSummary, format_zat_as_zec,
 };
 use crate::store::{AuditStore, StoreError, StoredDonation};
 
@@ -34,6 +34,7 @@ pub struct ReportMetadata {
     pub latest_scan_run_id: i64,
     pub latest_scan_at_utc: String,
     pub total_scan_runs: usize,
+    pub memos_included: bool,
     pub generated_at_utc: String,
 }
 
@@ -78,6 +79,8 @@ pub struct ReportPayment {
     pub sender_identified: bool,
     pub classification: String,
     pub limitations: String,
+    pub memo_status: MemoStatus,
+    pub memo: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,6 +118,7 @@ pub struct ExportResult {
     pub csv_report_path: String,
     pub pdf_report_path: String,
     pub signing_key_generated: bool,
+    pub memos_included: bool,
     pub algorithm: &'static str,
     pub public_key_hex: String,
     pub payload_sha256: String,
@@ -296,7 +300,7 @@ fn default_methodology() -> MethodologyAndLimitations {
         verification_scope: "All shielded notes across Sapling, Orchard, and Ironwood (NU6.3) were detected locally via trial decryption using a read-only Unified Incoming Viewing Key (UIVK). Transparent external p2pkh receiving addresses (m/44'/133'/account'/0/i) were derived locally in consecutive dynamic gap-limit batches and queried against the local Zaino gRPC indexer until a full empty batch was observed. No seed phrase or spending key was ever requested, and no viewing key material was logged, persisted in SQLite, or transmitted over any network.".to_string(),
         cryptographic_integrity: "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.".to_string(),
         data_completeness: "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches.".to_string(),
-        shielded_pool_limitations: "Zcash shielded pools (Sapling, Orchard, and Ironwood) cryptographically conceal sender addresses and funding provenance on-chain. An Incoming Viewing Key proves receipt of confirmed funds and exact amounts, but cannot cryptographically identify the sender or source pool for shielded transactions or shielded-to-transparent deshielding outputs. Such transactions are explicitly labeled as 'Insufficient information / Unverifiable' with sender_identified set to false.".to_string(),
+        shielded_pool_limitations: "Zcash shielded pools (Sapling, Orchard, and Ironwood) cryptographically conceal sender addresses and funding provenance on-chain. An Incoming Viewing Key proves receipt of confirmed funds and exact amounts, but cannot cryptographically identify the sender or source pool for shielded transactions or shielded-to-transparent deshielding outputs. Such transactions are explicitly labeled as 'Insufficient information / Unverifiable' with sender_identified set to false. Any decrypted memo text is self-declared free text from the sender (not cryptographic proof of identity) and is redacted by default unless --include-memos is explicitly enabled.".to_string(),
         classification_definitions: vec![
             ClassificationDefinition {
                 label: CLASSIFICATION_NO_RISK_INDICATORS.to_string(),
@@ -367,8 +371,13 @@ fn summarize_report_payments(payments: &[ReportPayment]) -> ReportSummary {
     }
 }
 
-fn to_report_payment(donation: StoredDonation) -> ReportPayment {
+fn to_report_payment(donation: StoredDonation, include_memos: bool) -> ReportPayment {
     let amount_zec = format_zat_as_zec(donation.amount_zat);
+    let memo = if include_memos {
+        donation.memo_text
+    } else {
+        None
+    };
     ReportPayment {
         network: donation.network,
         txid: donation.txid,
@@ -381,6 +390,8 @@ fn to_report_payment(donation: StoredDonation) -> ReportPayment {
         sender_identified: donation.sender_identified,
         classification: donation.classification,
         limitations: donation.limitations,
+        memo_status: donation.memo_status,
+        memo,
     }
 }
 
@@ -430,7 +441,12 @@ pub fn sanitize_csv_cell(value: &str) -> String {
 }
 
 /// Renders an RFC 4180 compliant, deterministically ordered CSV accounting ledger.
-pub fn render_audit_report_csv(payments: &[ReportPayment]) -> Result<Vec<u8>, ReportError> {
+/// When `include_memos` is `false`, only `memo_status` is exported and memo text is omitted.
+/// When `include_memos` is `true`, a sanitized `memo` column is appended.
+pub fn render_audit_report_csv(
+    payments: &[ReportPayment],
+    include_memos: bool,
+) -> Result<Vec<u8>, ReportError> {
     let mut ordered: Vec<&ReportPayment> = payments.iter().collect();
     ordered.sort_by(|a, b| {
         a.block_height
@@ -441,37 +457,47 @@ pub fn render_audit_report_csv(payments: &[ReportPayment]) -> Result<Vec<u8>, Re
     });
 
     let mut writer = csv::Writer::from_writer(Vec::new());
+    let mut header = vec![
+        "network",
+        "block_height",
+        "txid",
+        "pool",
+        "output_index",
+        "amount_zat",
+        "amount_zec",
+        "detected",
+        "sender_identified",
+        "classification",
+        "limitations",
+        "memo_status",
+    ];
+    if include_memos {
+        header.push("memo");
+    }
     writer
-        .write_record([
-            "network",
-            "block_height",
-            "txid",
-            "pool",
-            "output_index",
-            "amount_zat",
-            "amount_zec",
-            "detected",
-            "sender_identified",
-            "classification",
-            "limitations",
-        ])
+        .write_record(&header)
         .map_err(|e| ReportError::CsvEncodeFailed(e.to_string()))?;
 
     for payment in ordered {
+        let mut row = vec![
+            sanitize_csv_cell(&payment.network),
+            payment.block_height.to_string(),
+            sanitize_csv_cell(&payment.txid),
+            sanitize_csv_cell(pool_csv_name(payment.pool)),
+            payment.output_index.to_string(),
+            payment.amount_zat.to_string(),
+            payment.amount_zec.clone(),
+            payment.detected.to_string(),
+            payment.sender_identified.to_string(),
+            sanitize_csv_cell(&payment.classification),
+            sanitize_csv_cell(&payment.limitations),
+            sanitize_csv_cell(payment.memo_status.as_str()),
+        ];
+        if include_memos {
+            row.push(sanitize_csv_cell(payment.memo.as_deref().unwrap_or("")));
+        }
         writer
-            .write_record([
-                sanitize_csv_cell(&payment.network),
-                payment.block_height.to_string(),
-                sanitize_csv_cell(&payment.txid),
-                sanitize_csv_cell(pool_csv_name(payment.pool)),
-                payment.output_index.to_string(),
-                payment.amount_zat.to_string(),
-                payment.amount_zec.clone(),
-                payment.detected.to_string(),
-                payment.sender_identified.to_string(),
-                sanitize_csv_cell(&payment.classification),
-                sanitize_csv_cell(&payment.limitations),
-            ])
+            .write_record(&row)
             .map_err(|e| ReportError::CsvEncodeFailed(e.to_string()))?;
     }
 
@@ -485,6 +511,7 @@ pub fn render_audit_report_csv(payments: &[ReportPayment]) -> Result<Vec<u8>, Re
 pub fn build_signed_report(
     store: &AuditStore,
     signing_key: &SigningKey,
+    include_memos: bool,
 ) -> Result<(SignedAuditReport, Vec<u8>), ReportError> {
     let latest_run = store
         .latest_scan_run()?
@@ -511,13 +538,14 @@ pub fn build_signed_report(
         latest_scan_run_id: latest_run.id,
         latest_scan_at_utc: format_unix_utc(latest_run.scanned_at_unix),
         total_scan_runs,
+        memos_included: include_memos,
         generated_at_utc: format_unix_utc(now_unix),
     };
 
     let methodology_and_limitations = default_methodology();
     let mut payments: Vec<ReportPayment> = stored_donations
         .into_iter()
-        .map(to_report_payment)
+        .map(|d| to_report_payment(d, include_memos))
         .collect();
     payments.sort_by(|a, b| {
         a.block_height
@@ -528,7 +556,7 @@ pub fn build_signed_report(
     });
     let summary = summarize_report_payments(&payments);
 
-    let csv_bytes = render_audit_report_csv(&payments)?;
+    let csv_bytes = render_audit_report_csv(&payments, include_memos)?;
     let csv_sha256 = sha256_hex(&csv_bytes);
 
     let canonical_bytes = canonical_payload_bytes(
@@ -566,10 +594,11 @@ pub fn export_reports(
     db_path: &Path,
     key_file: &Path,
     out_dir: &Path,
+    include_memos: bool,
 ) -> Result<ExportResult, ReportError> {
     let store = AuditStore::open_existing(db_path)?;
     let (signing_key, signing_key_generated) = load_or_generate_signing_key(key_file)?;
-    let (report, csv_bytes) = build_signed_report(&store, &signing_key)?;
+    let (report, csv_bytes) = build_signed_report(&store, &signing_key, include_memos)?;
 
     fs::create_dir_all(out_dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
 
@@ -594,6 +623,7 @@ pub fn export_reports(
         csv_report_path: csv_path.display().to_string(),
         pdf_report_path: pdf_path.display().to_string(),
         signing_key_generated,
+        memos_included: include_memos,
         algorithm: SIGNATURE_ALGORITHM,
         public_key_hex: report.signature.public_key_hex,
         payload_sha256: report.signature.payload_sha256,
@@ -864,12 +894,13 @@ impl PdfLayout {
 fn sanitize_pdf_ascii(input: &str) -> String {
     input
         .chars()
-        .map(|c| {
-            if c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7E {
-                c
-            } else {
-                '?'
-            }
+        .map(|c| match c {
+            ' '..='~' => c,
+            '\u{2013}' | '\u{2014}' => '-',
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\t' | '\n' | '\r' => ' ',
+            _ => '?',
         })
         .collect()
 }
@@ -992,6 +1023,15 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
             report.metadata.latest_scan_at_utc,
             report.metadata.total_scan_runs
         ),
+        false,
+    );
+    layout.add_labeled_value(
+        "Memo Disclosure:",
+        if report.metadata.memos_included {
+            "Included (opt-in via --include-memos)"
+        } else {
+            "Redacted by default (pass --include-memos to disclose)"
+        },
         false,
     );
     layout.add_labeled_value(
@@ -1188,6 +1228,32 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
                     8.2,
                     &line,
                     (0.32, 0.34, 0.38),
+                );
+                layout.y -= 11.5;
+            }
+
+            let memo_display = if report.metadata.memos_included {
+                match &payment.memo {
+                    Some(text) => format!("Memo ({}): {}", payment.memo_status.as_str(), text),
+                    None => format!("Memo Status: {}", payment.memo_status.as_str()),
+                }
+            } else if payment.memo_status == MemoStatus::Text {
+                format!(
+                    "Memo Status: {} ([REDACTED - pass --include-memos to disclose])",
+                    payment.memo_status.as_str()
+                )
+            } else {
+                format!("Memo Status: {}", payment.memo_status.as_str())
+            };
+            for line in wrap_words(&memo_display, 96) {
+                layout.ensure_space(12.0);
+                layout.draw_text_at(
+                    MARGIN_X + 6.0,
+                    layout.y,
+                    PdfFont::Regular,
+                    8.2,
+                    &line,
+                    (0.22, 0.25, 0.30),
                 );
                 layout.y -= 11.5;
             }

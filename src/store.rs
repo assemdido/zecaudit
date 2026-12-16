@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
 
-use crate::scanner::{DetectedPayment, DetectedPool};
+use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistCounts {
@@ -43,6 +43,8 @@ pub struct StoredDonation {
     pub sender_identified: bool,
     pub classification: String,
     pub limitations: String,
+    pub memo_status: MemoStatus,
+    pub memo_text: Option<String>,
 }
 
 #[derive(Debug)]
@@ -51,6 +53,7 @@ pub enum StoreError {
     CreateParentDirFailed(String),
     Sqlite(rusqlite::Error),
     InvalidStoredPool(String),
+    InvalidStoredMemoStatus(String),
     TimeError,
 }
 
@@ -72,6 +75,12 @@ impl fmt::Display for StoreError {
             StoreError::Sqlite(err) => write!(f, "SQLite error: {err}"),
             StoreError::InvalidStoredPool(pool) => {
                 write!(f, "unrecognized pool value stored in database: '{pool}'")
+            }
+            StoreError::InvalidStoredMemoStatus(status) => {
+                write!(
+                    f,
+                    "unrecognized memo_status value stored in database: '{status}'"
+                )
             }
             StoreError::TimeError => write!(f, "system clock error while recording scan timestamp"),
         }
@@ -149,12 +158,15 @@ impl AuditStore {
                 sender_identified INTEGER NOT NULL,
                 classification TEXT NOT NULL,
                 limitations TEXT NOT NULL,
+                memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+                memo_text TEXT,
                 first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
                 UNIQUE(network, txid, pool, output_index)
             );
             ",
         )?;
         self.migrate_scan_runs_end_block_hash()?;
+        self.migrate_donations_memo_columns()?;
         Ok(())
     }
 
@@ -178,6 +190,40 @@ impl AuditStore {
                 "ALTER TABLE scan_runs ADD COLUMN end_block_hash TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
+        }
+        Ok(())
+    }
+
+    /// Safely migrates existing databases created before `memo_status` and `memo_text` existed.
+    fn migrate_donations_memo_columns(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(donations)")?;
+        let mut rows = stmt.query([])?;
+        let mut has_memo_status = false;
+        let mut has_memo_text = false;
+        while let Some(row) = rows.next()? {
+            let col_name: String = row.get(1)?;
+            if col_name == "memo_status" {
+                has_memo_status = true;
+            } else if col_name == "memo_text" {
+                has_memo_text = true;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        if !has_memo_status {
+            self.conn.execute(
+                "ALTER TABLE donations ADD COLUMN memo_status TEXT NOT NULL DEFAULT 'not_fetched'",
+                [],
+            )?;
+            self.conn.execute(
+                "UPDATE donations SET memo_status = 'not_applicable' WHERE pool = 'transparent'",
+                [],
+            )?;
+        }
+        if !has_memo_text {
+            self.conn
+                .execute("ALTER TABLE donations ADD COLUMN memo_text TEXT", [])?;
         }
         Ok(())
     }
@@ -244,8 +290,20 @@ impl AuditStore {
                     sender_identified,
                     classification,
                     limitations,
+                    memo_status,
+                    memo_text,
                     first_seen_run_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+
+            let mut upgrade_memo_stmt = tx.prepare(
+                "UPDATE donations
+                 SET memo_status = ?1, memo_text = ?2, limitations = ?3
+                 WHERE network = ?4
+                   AND txid = ?5
+                   AND pool = ?6
+                   AND output_index = ?7
+                   AND memo_status = 'not_fetched'",
             )?;
 
             for payment in payments {
@@ -260,12 +318,25 @@ impl AuditStore {
                     i64::from(payment.sender_identified),
                     payment.classification,
                     payment.limitations,
+                    payment.memo_status.as_str(),
+                    payment.memo_text.as_deref(),
                     run_id,
                 ])?;
                 if inserted == 1 {
                     newly_inserted += 1;
                 } else {
                     already_recorded += 1;
+                    if payment.memo_status != MemoStatus::NotFetched {
+                        upgrade_memo_stmt.execute(params![
+                            payment.memo_status.as_str(),
+                            payment.memo_text.as_deref(),
+                            payment.limitations,
+                            payment.network,
+                            payment.txid,
+                            pool_as_str(payment.pool),
+                            i64::from(payment.output_index),
+                        ])?;
+                    }
                 }
             }
         }
@@ -418,7 +489,9 @@ impl AuditStore {
                 detected,
                 sender_identified,
                 classification,
-                limitations
+                limitations,
+                memo_status,
+                memo_text
              FROM donations
              WHERE network = ?1
              ORDER BY block_height ASC, txid ASC, pool ASC, output_index ASC",
@@ -429,6 +502,9 @@ impl AuditStore {
         while let Some(row) = rows.next()? {
             let pool_str: String = row.get(2)?;
             let pool = pool_from_str(&pool_str)?;
+            let memo_status_str: String = row.get(10)?;
+            let memo_status = MemoStatus::from_str_label(&memo_status_str)
+                .ok_or_else(|| StoreError::InvalidStoredMemoStatus(memo_status_str))?;
             donations.push(StoredDonation {
                 network: row.get(0)?,
                 txid: row.get(1)?,
@@ -440,6 +516,8 @@ impl AuditStore {
                 sender_identified: row.get::<_, i64>(7)? != 0,
                 classification: row.get(8)?,
                 limitations: row.get(9)?,
+                memo_status,
+                memo_text: row.get(11)?,
             });
         }
 

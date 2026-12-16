@@ -108,12 +108,14 @@ cargo test
 cargo build
 ```
 
-All 8 unit and integration tests verify:
+All 10 unit and integration tests verify:
 - Zero key leakage in `inspect-key` outputs and error messages.
 - Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches, and fixed-point ZEC formatting.
-- Scan JSON summary contract (`transparent_addresses_scanned`, `reorg_detected`, pool summaries).
+- Scan JSON summary contract (`transparent_addresses_scanned`, `fetch_memos`, `reorg_detected`, pool summaries).
 - SQLite rescan idempotency (zero duplicate rows across repeated scans).
 - Reorg detection (`end_block_hash` mismatch), legacy schema migration, atomic `--reorg-window` rollback preserving finalized donations, and duplicate-free post-reorg rescan.
+- ZIP-302 memo parsing across `Memo::Empty`, `Memo::Text` (with control-character sanitization), `Memo::Arbitrary`, and invalid UTF-8 (`binary_or_non_utf8`).
+- Selective memo disclosure (`--include-memos` redacted by default vs. opt-in disclosure across JSON, CSV, and PDF) with formula-injection neutralization and WinAnsi-safe PDF rendering.
 - Ed25519 key generation (`chmod 600`), deterministic JSON/CSV/PDF export, Cryptographic Integrity vs. Data Completeness disclosures, updated risk classification text, valid signature verification, and tamper detection across JSON amounts, text fields, signatures, injected fields, and CSV cells.
 - CSV formula injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
@@ -148,7 +150,7 @@ Example output:
 
 ### 2. Scan Blocks and Persist to SQLite (`scan`)
 
-Connects exclusively to Zaino gRPC, checks the stored checkpoint for chain reorgs (`--reorg-window` defaults to `10`), performs local trial decryption and Dynamic Gap Limit transparent scanning (`--gap-limit` defaults to `20` per batch), and persists deduplicated results to SQLite (`--db` defaults to `zecaudit.db`):
+Connects exclusively to Zaino gRPC, checks the stored checkpoint for chain reorgs (`--reorg-window` defaults to `10`), performs local trial decryption and Dynamic Gap Limit transparent scanning (`--gap-limit` defaults to `20` per batch), optionally fetches ONLY detected shielded transactions via `GetTransaction` to decrypt full 512-byte encrypted memos locally (`--fetch-memos`), and persists deduplicated results to SQLite (`--db` defaults to `zecaudit.db`):
 
 ```bash
 zecaudit scan \
@@ -157,8 +159,11 @@ zecaudit scan \
   --endpoint http://127.0.0.1:28137 \
   --start-height 1 \
   --reorg-window 10 \
+  --fetch-memos \
   --db zecaudit.db
 ```
+
+When `--fetch-memos` is passed, each shielded payment records `memo_status` (`empty`, `text`, or `binary_or_non_utf8`) and sanitized `memo_text` (when `text`), while transparent outputs record `memo_status = "not_applicable"`. Even when a text memo is present, `sender_identified` remains `false` and `classification` remains `"Insufficient information / Unverifiable"` because a memo is self-declared free text, not cryptographic proof of identity.
 
 Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transparent_addresses_scanned: 40` across batches `0..20` and empty `20..40`):
 
@@ -228,13 +233,21 @@ Re-running the exact same `scan` command produces `"newly_inserted": 0, "already
 
 ### 3. Export Signed JSON, CSV, and PDF Reports (`export-report`)
 
-Generates `.secrets/signing.key` (mode `0600`) if absent, reads confirmed donations from SQLite, and writes `audit_report.json`, deterministic `audit_report.csv` (with its SHA-256 digest signed inside the JSON report), and `audit_report.pdf`:
+Generates `.secrets/signing.key` (mode `0600`) if absent, reads confirmed donations from SQLite, and writes `audit_report.json`, deterministic `audit_report.csv` (with its SHA-256 digest signed inside the JSON report), and `audit_report.pdf`. By default, decrypted memo text is **redacted** (only `memo_status` is exported); pass `--include-memos` to explicitly opt in to disclosing memo text across JSON, CSV (formula-injection protected), and PDF (WinAnsi-safe):
 
 ```bash
+# Default (memos redacted for donor privacy):
 zecaudit export-report \
   --db zecaudit.db \
   --key-file .secrets/signing.key \
   --out-dir ./reports_out
+
+# Opt-in selective disclosure of decrypted memos:
+zecaudit export-report \
+  --db zecaudit.db \
+  --key-file .secrets/signing.key \
+  --out-dir ./reports_out \
+  --include-memos
 ```
 
 Example output:
@@ -245,9 +258,10 @@ Example output:
   "csv_report_path": "./reports_out/audit_report.csv",
   "pdf_report_path": "./reports_out/audit_report.pdf",
   "signing_key_generated": false,
+  "memos_included": false,
   "algorithm": "Ed25519",
   "public_key_hex": "b519b97dc6a3c0301f7a5162a19eb52fd06a4707aa98579610ea32c234fab0e6",
-  "payload_sha256": "7270b7871235f87af4c82c7800044809dd7f49cd3eb263dd823d21c197e8954d",
+  "payload_sha256": "aa868c0dc4f69427bcfde7b55712a23ad3da4bca10e27883fa7979d7834fa2ef",
   "csv_sha256": "476a8606608589f3aed3dc7b9e34027f6b114d09125f490efbad1f344cfc54a6",
   "payments_count": 3
 }
@@ -287,7 +301,7 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
 1. **Incoming-Only Visibility (UIVK):** A Unified Incoming Viewing Key detects incoming shielded notes and derived external transparent receipts, but cannot detect outgoing spends, internal change notes, or current net spendable balance. (Full spend/balance accounting requires a Unified Full Viewing Key, planned for a future milestone.)
 2. **Shielded Sender Unverifiability:** Sapling, Orchard, and Ironwood hide sender addresses and input provenance by design. ZecAudit will never fabricate sender attribution or claim risk clearance for shielded origins.
-3. **Compact-Block Scanning Scope:** The current PoC performs compact trial decryption (`CompactBlock`) and does not yet fetch full encrypted memos (`GetTransaction`) for shielded donations.
+3. **Self-Declared Memo Semantics:** Decrypted shielded memos (fetched opt-in via `--fetch-memos`) are free-form text written by the sender and are NOT cryptographic proof of sender identity or source of funds. Memos are redacted by default during `export-report` unless `--include-memos` is explicitly passed.
 4. **Dynamic Gap Limit Scope:** External transparent discovery scans consecutive batches of `gap_limit` (`m/44'/133'/account'/0/i`, default `20`) until a full consecutive batch has zero activity. If a wallet intentionally skips more than `gap_limit` consecutive unused transparent indices before receiving funds, increase `--gap-limit`.
 5. **Data Completeness vs. Signature Integrity:** A `VALID` result from `verify-report` guarantees file integrity since signing, not completeness of chain history; operators must ensure `--start-height` covers the true wallet birthday height against a trusted Zaino indexer.
 
@@ -297,12 +311,11 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
 - **Current Release (v0.1.0):**
   - Local ZIP-316 UIVK inspection and Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`).
-  - Zaino gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3).
-  - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence and automatic reorg checkpoint detection & atomic rollback (`--reorg-window`).
-  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with explicit Cryptographic Integrity vs. Data Completeness disclosures.
+  - Zaino gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3) with opt-in local encrypted memo decryption (`--fetch-memos`) for detected shielded transactions.
+  - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence, backward-compatible migrations, and automatic reorg checkpoint detection & atomic rollback (`--reorg-window`).
+  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with selective memo disclosure (`--include-memos`) and explicit Cryptographic Integrity vs. Data Completeness disclosures.
 - **Next Technical Milestones:**
   - **Mainnet and Testnet Support:** End-to-end validation and sync checkpointing against live Z3 (`zebra` + `zaino`) nodes on Mainnet and Testnet.
-  - **Encrypted Memo Extraction:** Optional fetching and local decryption of shielded transaction memos (`GetTransaction`) with selective disclosure and redaction filters.
   - **UFVK Support:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation and net balance verification.
   - **Pluggable Local Screening:** Local-only screening list hooks for observable transparent inputs with zero external API telemetry, plus reproducible release binaries for Linux, macOS, and Windows.
 

@@ -64,6 +64,10 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_REORG_WINDOW)]
         reorg_window: u64,
 
+        /// Fetch full detected shielded transactions via Zaino GetTransaction and decrypt memos locally.
+        #[arg(long, default_value_t = false)]
+        fetch_memos: bool,
+
         /// Path to the local SQLite database for persisting scan runs and donations.
         #[arg(long, default_value = "zecaudit.db")]
         db: PathBuf,
@@ -82,6 +86,10 @@ enum Commands {
         /// Output directory where audit_report.json, audit_report.csv, and audit_report.pdf will be written.
         #[arg(long, default_value = "./reports_out")]
         out_dir: PathBuf,
+
+        /// Explicitly disclose decrypted memo text in exported JSON, CSV, and PDF reports (redacted by default).
+        #[arg(long, default_value_t = false)]
+        include_memos: bool,
     },
 
     /// Verify the SHA-256 digest, Ed25519 signature, and optional CSV digest of an audit report.
@@ -119,6 +127,7 @@ async fn main() -> ExitCode {
             start_height,
             gap_limit,
             reorg_window,
+            fetch_memos,
             db,
         } => {
             let uivk = match decode_uivk_file(&uivk_file, network) {
@@ -145,6 +154,7 @@ async fn main() -> ExitCode {
                 start_height,
                 gap_limit,
                 reorg_window,
+                fetch_memos,
             )
             .await
             {
@@ -190,7 +200,8 @@ async fn main() -> ExitCode {
             db,
             key_file,
             out_dir,
-        } => match export_reports(&db, &key_file, &out_dir) {
+            include_memos,
+        } => match export_reports(&db, &key_file, &out_dir, include_memos) {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
                     println!("{json}");
@@ -227,6 +238,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use zcash_keys::keys::UnifiedIncomingViewingKey;
+    use zcash_protocol::memo::{Memo, MemoBytes};
 
     use crate::keys::{
         derive_transparent_address_batch, derive_transparent_addresses, inspect_uivk_to_json,
@@ -237,9 +249,9 @@ mod tests {
         verify_report_json,
     };
     use crate::scanner::{
-        CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, ScanOutput,
-        format_zat_as_zec, reconcile_reorg_checkpoint, run_dynamic_gap_batches,
-        scan_output_to_json, summarize_payments,
+        CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus, ScanOutput,
+        format_zat_as_zec, parse_decrypted_memo, reconcile_reorg_checkpoint,
+        run_dynamic_gap_batches, scan_output_to_json, summarize_payments,
     };
     use crate::store::{AuditStore, PersistCounts};
 
@@ -259,6 +271,8 @@ mod tests {
                 sender_identified: false,
                 classification: "Insufficient information / Unverifiable",
                 limitations: "Transparent output funded from a shielded pool.",
+                memo_status: MemoStatus::NotApplicable,
+                memo_text: None,
             },
             DetectedPayment {
                 network: "regtest",
@@ -271,6 +285,8 @@ mod tests {
                 sender_identified: false,
                 classification: "Insufficient information / Unverifiable",
                 limitations: "Sapling shielded transaction.",
+                memo_status: MemoStatus::NotFetched,
+                memo_text: None,
             },
             DetectedPayment {
                 network: "regtest",
@@ -283,6 +299,8 @@ mod tests {
                 sender_identified: false,
                 classification: "Insufficient information / Unverifiable",
                 limitations: "Ironwood (NU6.3) shielded transaction.",
+                memo_status: MemoStatus::NotFetched,
+                memo_text: None,
             },
         ]
     }
@@ -372,6 +390,7 @@ mod tests {
             end_block_hash: "11".repeat(32),
             transparent_gap_limit: 20,
             transparent_addresses_scanned: 40,
+            fetch_memos: false,
             reorg_detected: false,
             reorg_rollback_height: None,
             payments,
@@ -456,6 +475,8 @@ mod tests {
             sender_identified: false,
             classification: "Insufficient information / Unverifiable",
             limitations: "Ironwood (NU6.3) shielded transaction.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
         });
         let block_hash_111 = "cd".repeat(32);
         let run3 = store
@@ -503,8 +524,9 @@ mod tests {
         drop(store);
 
         // Export generates Ed25519 key with 0600 permissions, signed JSON, and pure-Rust PDF.
-        let export1 = export_reports(&db_path, &key_path, &out_dir).expect("export reports");
+        let export1 = export_reports(&db_path, &key_path, &out_dir, false).expect("export reports");
         assert!(export1.signing_key_generated);
+        assert!(!export1.memos_included);
         assert_eq!(export1.algorithm, "Ed25519");
         assert_eq!(export1.payments_count, 3);
 
@@ -520,7 +542,8 @@ mod tests {
         }
 
         // Second export reuses the existing key and yields the exact same public key.
-        let export2 = export_reports(&db_path, &key_path, &out_dir).expect("re-export reports");
+        let export2 =
+            export_reports(&db_path, &key_path, &out_dir, false).expect("re-export reports");
         assert!(!export2.signing_key_generated);
         assert_eq!(export2.public_key_hex, export1.public_key_hex);
 
@@ -601,6 +624,7 @@ mod tests {
                 "sender_identified",
                 "classification",
                 "limitations",
+                "memo_status",
             ]
         );
         let rows: Vec<csv::StringRecord> = rdr
@@ -783,6 +807,8 @@ mod tests {
             sender_identified: false,
             classification: "Insufficient information / Unverifiable",
             limitations: "Sapling shielded transaction.",
+            memo_status: MemoStatus::NotFetched,
+            memo_text: None,
         };
         let mut initial_payments = vec![finalized_payment.clone()];
         initial_payments.extend(sample_payments()); // heights 108, 108, 110
@@ -838,6 +864,8 @@ mod tests {
             sender_identified: true,
             classification: CLASSIFICATION_NO_RISK_INDICATORS,
             limitations: "Transparent inputs are observable on-chain.",
+            memo_status: MemoStatus::NotApplicable,
+            memo_text: None,
         };
         let post_reorg_hash_111 = "cc".repeat(32);
         let rescan_counts = store
@@ -866,6 +894,195 @@ mod tests {
             .expect("latest run");
         assert_eq!(latest.end_height, 111);
         assert_eq!(latest.end_block_hash, post_reorg_hash_111);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memo_parsing_handles_empty_text_binary_and_control_chars() {
+        // 1. Empty memo (0xF6)
+        let empty_raw = MemoBytes::empty().into_bytes();
+        assert_eq!(parse_decrypted_memo(&empty_raw), (MemoStatus::Empty, None));
+
+        // 2. Valid UTF-8 text memo with control characters (tabs, newlines, bell)
+        let text_memo: Memo = "Donation\tfor\nCampaign\x07 #42"
+            .parse()
+            .expect("valid text memo");
+        let text_raw = text_memo.encode().into_bytes();
+        assert_eq!(
+            parse_decrypted_memo(&text_raw),
+            (
+                MemoStatus::Text,
+                Some("Donation for Campaign #42".to_string())
+            )
+        );
+
+        // 3. Binary / arbitrary memo (0xFF prefix)
+        let arb = Memo::Arbitrary(Box::new([0xABu8; 511]));
+        let arb_raw = arb.encode().into_bytes();
+        assert_eq!(
+            parse_decrypted_memo(&arb_raw),
+            (MemoStatus::BinaryOrNonUtf8, None)
+        );
+
+        // 4. Invalid UTF-8 bytes in text range -> treated as binary_or_non_utf8 without storing raw bytes
+        let mut invalid_utf8 = [0u8; 512];
+        invalid_utf8[0] = 0x80;
+        invalid_utf8[1] = 0xFF;
+        assert_eq!(
+            parse_decrypted_memo(&invalid_utf8),
+            (MemoStatus::BinaryOrNonUtf8, None)
+        );
+    }
+
+    #[test]
+    fn selective_memo_disclosure_redacts_by_default_and_protects_csv_pdf() {
+        let dir = temp_test_dir("selective_memos");
+        let db_path = dir.join("memo_test.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+        let out_redacted = dir.join("out_redacted");
+        let out_disclosed = dir.join("out_disclosed");
+
+        // Includes formula-injection prefix `=` and non-WinAnsi Unicode symbols (\u{2605}, \u{1F680}).
+        let tricky_memo = "=SUM(A1:A5) | Grant \u{2605} Receipt \u{1F680}".to_string();
+
+        let payments = vec![
+            DetectedPayment {
+                network: "regtest",
+                txid: "aa".repeat(32),
+                pool: DetectedPool::Transparent,
+                output_index: 0,
+                amount_zat: 25_000_000,
+                block_height: 110,
+                detected: true,
+                sender_identified: false,
+                classification: "Insufficient information / Unverifiable",
+                limitations: "Transparent output funded from a shielded pool.",
+                memo_status: MemoStatus::NotApplicable,
+                memo_text: None,
+            },
+            DetectedPayment {
+                network: "regtest",
+                txid: "dd".repeat(32),
+                pool: DetectedPool::Ironwood,
+                output_index: 0,
+                amount_zat: 150_000_000,
+                block_height: 108,
+                detected: true,
+                sender_identified: false,
+                classification: "Insufficient information / Unverifiable",
+                limitations: "Ironwood (NU6.3) shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key. Decrypted memo is self-declared free text from the sender and is not cryptographic proof of sender identity.",
+                memo_status: MemoStatus::Text,
+                memo_text: Some(tricky_memo.clone()),
+            },
+        ];
+
+        let mut store = AuditStore::open(&db_path).expect("open memo db");
+        let end_hash = "ee".repeat(32);
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &end_hash,
+                20,
+                &payments,
+            )
+            .expect("record payments with memo");
+        drop(store);
+
+        // Mode A: default (--include-memos = false) -> memo text strictly redacted everywhere.
+        let exp_redacted =
+            export_reports(&db_path, &key_path, &out_redacted, false).expect("export redacted");
+        assert!(!exp_redacted.memos_included);
+
+        let redacted_json_path = out_redacted.join("audit_report.json");
+        let redacted_csv_path = out_redacted.join("audit_report.csv");
+        let redacted_pdf_path = out_redacted.join("audit_report.pdf");
+        verify_report_file(&redacted_json_path, None).expect("redacted report must verify VALID");
+
+        let redacted_json = fs::read_to_string(&redacted_json_path).expect("read redacted json");
+        let redacted_csv = fs::read_to_string(&redacted_csv_path).expect("read redacted csv");
+        let redacted_pdf = fs::read(&redacted_pdf_path).expect("read redacted pdf");
+        assert!(!redacted_json.contains("=SUM(A1:A5)"));
+        assert!(!redacted_csv.contains("=SUM(A1:A5)"));
+        assert!(!String::from_utf8_lossy(&redacted_pdf).contains("=SUM(A1:A5)"));
+        assert!(
+            String::from_utf8_lossy(&redacted_pdf)
+                .contains("[REDACTED - pass --include-memos to disclose]")
+        );
+        let parsed_redacted: serde_json::Value =
+            serde_json::from_str(&redacted_json).expect("parse redacted json");
+        assert_eq!(parsed_redacted["metadata"]["memos_included"], false);
+        assert_eq!(parsed_redacted["payments"][0]["memo_status"], "text");
+        assert!(parsed_redacted["payments"][0]["memo"].is_null());
+        assert_eq!(
+            parsed_redacted["payments"][1]["memo_status"],
+            "not_applicable"
+        );
+        assert!(parsed_redacted["payments"][1]["memo"].is_null());
+
+        // Mode B: opt-in (--include-memos = true) -> memo disclosed, CSV neutralized, PDF WinAnsi-safe.
+        let exp_disclosed =
+            export_reports(&db_path, &key_path, &out_disclosed, true).expect("export disclosed");
+        assert!(exp_disclosed.memos_included);
+        assert_ne!(exp_disclosed.csv_sha256, exp_redacted.csv_sha256);
+
+        let disclosed_json_path = out_disclosed.join("audit_report.json");
+        let disclosed_csv_path = out_disclosed.join("audit_report.csv");
+        let disclosed_pdf_path = out_disclosed.join("audit_report.pdf");
+        verify_report_file(&disclosed_json_path, None).expect("disclosed report must verify VALID");
+
+        let disclosed_json = fs::read_to_string(&disclosed_json_path).expect("read disclosed json");
+        let disclosed_csv = fs::read_to_string(&disclosed_csv_path).expect("read disclosed csv");
+        let disclosed_pdf = fs::read(&disclosed_pdf_path).expect("read disclosed pdf");
+        assert!(disclosed_pdf.starts_with(b"%PDF-1."));
+        assert!(disclosed_pdf.ends_with(b"%%EOF\n") || disclosed_pdf.ends_with(b"%%EOF"));
+        assert!(
+            String::from_utf8_lossy(&disclosed_pdf).contains("Grant ? Receipt ?"),
+            "non-WinAnsi characters must be safely converted in PDF output"
+        );
+
+        let parsed_disclosed: serde_json::Value =
+            serde_json::from_str(&disclosed_json).expect("parse disclosed json");
+        assert_eq!(parsed_disclosed["metadata"]["memos_included"], true);
+        assert_eq!(parsed_disclosed["payments"][0]["memo"], tricky_memo);
+        assert_eq!(parsed_disclosed["payments"][0]["sender_identified"], false);
+        assert_eq!(
+            parsed_disclosed["payments"][0]["classification"],
+            "Insufficient information / Unverifiable"
+        );
+
+        let mut rdr = csv::Reader::from_reader(disclosed_csv.as_bytes());
+        let headers: Vec<String> = rdr
+            .headers()
+            .expect("disclosed csv headers")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(headers.len(), 13);
+        assert_eq!(headers[11], "memo_status");
+        assert_eq!(headers[12], "memo");
+        let rows: Vec<csv::StringRecord> = rdr
+            .records()
+            .map(|r| r.expect("disclosed csv record"))
+            .collect();
+        assert_eq!(&rows[0][11], "text");
+        assert!(
+            rows[0][12].starts_with("'=SUM(A1:A5)"),
+            "formula-like memo cell must be neutralized with leading apostrophe in CSV"
+        );
+        assert_eq!(&rows[1][11], "not_applicable");
+        assert_eq!(&rows[1][12], "");
+
+        // Tampering with the disclosed memo cell in CSV must fail verification.
+        let tampered_csv = disclosed_csv.replacen("Receipt", "Tampered", 1);
+        fs::write(&disclosed_csv_path, &tampered_csv).expect("overwrite csv");
+        assert!(matches!(
+            verify_report_file(&disclosed_json_path, None),
+            Err(ReportError::CsvHashMismatch)
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

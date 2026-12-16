@@ -1,19 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use orchard::note_encryption::{CompactAction, IronwoodDomain, OrchardDomain};
+use orchard::note_encryption::{
+    CompactAction, IronwoodDomain, IronwoodVersion, NoteEncryptionDomain, OrchardDomain,
+    OrchardVersion,
+};
 use sapling_crypto::note_encryption::{CompactOutputDescription, SaplingDomain};
 use serde::{Deserialize, Serialize};
 use tonic::Code;
 use tonic::transport::Endpoint;
 use zcash_client_backend::proto::service::{
-    BlockId, BlockRange, ChainSpec, TransparentAddressBlockFilter,
+    BlockId, BlockRange, ChainSpec, TransparentAddressBlockFilter, TxFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zcash_keys::keys::UnifiedIncomingViewingKey;
-use zcash_note_encryption::try_compact_note_decryption;
+use zcash_note_encryption::{try_compact_note_decryption, try_note_decryption};
 use zcash_primitives::transaction::{Transaction, components::sapling::zip212_enforcement};
 use zcash_protocol::consensus::{BlockHeight, BranchId};
+use zcash_protocol::memo::Memo;
 use zcash_transparent::address::TransparentAddress;
 
 use crate::keys::{KeyError, derive_transparent_address_batch};
@@ -36,6 +40,94 @@ pub enum DetectedPool {
     Ironwood,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoStatus {
+    NotFetched,
+    Empty,
+    Text,
+    BinaryOrNonUtf8,
+    NotApplicable,
+}
+
+impl MemoStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoStatus::NotFetched => "not_fetched",
+            MemoStatus::Empty => "empty",
+            MemoStatus::Text => "text",
+            MemoStatus::BinaryOrNonUtf8 => "binary_or_non_utf8",
+            MemoStatus::NotApplicable => "not_applicable",
+        }
+    }
+
+    pub fn from_str_label(value: &str) -> Option<Self> {
+        match value {
+            "not_fetched" => Some(MemoStatus::NotFetched),
+            "empty" => Some(MemoStatus::Empty),
+            "text" => Some(MemoStatus::Text),
+            "binary_or_non_utf8" => Some(MemoStatus::BinaryOrNonUtf8),
+            "not_applicable" => Some(MemoStatus::NotApplicable),
+            _ => None,
+        }
+    }
+}
+
+/// Parses a decrypted 512-byte Zcash memo field per ZIP-302 into a sanitized status and optional text.
+/// Non-printable control characters are stripped or normalized, and raw binary/non-UTF-8 bytes are never stored.
+pub fn parse_decrypted_memo(raw_memo: &[u8; 512]) -> (MemoStatus, Option<String>) {
+    match Memo::from_bytes(raw_memo) {
+        Ok(Memo::Empty) => (MemoStatus::Empty, None),
+        Ok(Memo::Text(text_memo)) => {
+            let cleaned = sanitize_memo_text(&text_memo);
+            if cleaned.is_empty() {
+                (MemoStatus::Empty, None)
+            } else {
+                (MemoStatus::Text, Some(cleaned))
+            }
+        }
+        Ok(Memo::Arbitrary(_)) | Ok(Memo::Future(_)) | Err(_) => {
+            (MemoStatus::BinaryOrNonUtf8, None)
+        }
+    }
+}
+
+fn sanitize_memo_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn shielded_limitations(pool: DetectedPool, has_text_memo: bool) -> &'static str {
+    match (pool, has_text_memo) {
+        (DetectedPool::Sapling, false) => {
+            "Sapling shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key."
+        }
+        (DetectedPool::Sapling, true) => {
+            "Sapling shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key. Decrypted memo is self-declared free text from the sender and is not cryptographic proof of sender identity."
+        }
+        (DetectedPool::Orchard, false) => {
+            "Orchard shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key."
+        }
+        (DetectedPool::Orchard, true) => {
+            "Orchard shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key. Decrypted memo is self-declared free text from the sender and is not cryptographic proof of sender identity."
+        }
+        (DetectedPool::Ironwood, false) => {
+            "Ironwood (NU6.3) shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key."
+        }
+        (DetectedPool::Ironwood, true) => {
+            "Ironwood (NU6.3) shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key. Decrypted memo is self-declared free text from the sender and is not cryptographic proof of sender identity."
+        }
+        (DetectedPool::Transparent, _) => "Transparent output: memo field is not applicable.",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DetectedPayment {
     pub network: &'static str,
@@ -48,6 +140,8 @@ pub struct DetectedPayment {
     pub sender_identified: bool,
     pub classification: &'static str,
     pub limitations: &'static str,
+    pub memo_status: MemoStatus,
+    pub memo_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,6 +173,7 @@ pub struct ScanOutput {
     pub end_block_hash: String,
     pub transparent_gap_limit: u32,
     pub transparent_addresses_scanned: u32,
+    pub fetch_memos: bool,
     pub reorg_detected: bool,
     pub reorg_rollback_height: Option<u64>,
     pub payments: Vec<DetectedPayment>,
@@ -285,7 +380,8 @@ async fn fetch_block_hash_hex(
 }
 
 /// Scans Zaino gRPC locally using the provided UIVK across Transparent, Sapling, Orchard, and Ironwood.
-/// Performs pre-scan reorg checkpoint verification against SQLite and dynamic gap-limit transparent discovery.
+/// Performs pre-scan reorg checkpoint verification against SQLite, dynamic gap-limit transparent discovery,
+/// and optional local full-transaction encrypted memo decryption (`fetch_memos`).
 /// The UIVK never leaves local memory and is never logged or transmitted.
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_zaino(
@@ -296,6 +392,7 @@ pub async fn scan_zaino(
     start_height: u64,
     gap_limit: u32,
     reorg_window: u64,
+    fetch_memos: bool,
 ) -> Result<ScanOutput, ScanError> {
     if gap_limit < DEFAULT_TRANSPARENT_GAP_LIMIT {
         return Err(ScanError::InvalidGapLimit(gap_limit));
@@ -357,6 +454,7 @@ pub async fn scan_zaino(
             end_block_hash,
             transparent_gap_limit: gap_limit,
             transparent_addresses_scanned: 0,
+            fetch_memos,
             reorg_detected,
             reorg_rollback_height,
             payments,
@@ -365,6 +463,7 @@ pub async fn scan_zaino(
     }
 
     let mut payments = Vec::new();
+    let mut shielded_memo_targets: Vec<(usize, [u8; 32])> = Vec::new();
 
     // 1. Shielded pools (Sapling, Orchard, Ironwood) via local trial decryption over compact blocks.
     let prepared_sapling = uivk.sapling().as_ref().map(|ivk| ivk.prepare());
@@ -404,9 +503,9 @@ pub async fn scan_zaino(
             let zip212 = zip212_enforcement(&network, consensus_height);
 
             for tx in &block.vtx {
-                if tx.txid.len() != 32 {
+                let Ok(raw_txid): Result<[u8; 32], _> = tx.txid.as_slice().try_into() else {
                     continue;
-                }
+                };
                 let txid = tx.txid().to_string();
 
                 if let Some(sapling_ivk) = &prepared_sapling {
@@ -423,6 +522,7 @@ pub async fn scan_zaino(
                         {
                             let amount_zat = note.value().inner();
                             if amount_zat > 0 {
+                                let payment_idx = payments.len();
                                 payments.push(DetectedPayment {
                                     network: network.as_str(),
                                     txid: txid.clone(),
@@ -433,8 +533,13 @@ pub async fn scan_zaino(
                                     detected: true,
                                     sender_identified: false,
                                     classification: CLASSIFICATION_UNVERIFIABLE,
-                                    limitations: "Sapling shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key.",
+                                    limitations: shielded_limitations(DetectedPool::Sapling, false),
+                                    memo_status: MemoStatus::NotFetched,
+                                    memo_text: None,
                                 });
+                                if fetch_memos {
+                                    shielded_memo_targets.push((payment_idx, raw_txid));
+                                }
                             }
                         }
                     }
@@ -454,6 +559,7 @@ pub async fn scan_zaino(
                         {
                             let amount_zat = note.value().inner();
                             if amount_zat > 0 {
+                                let payment_idx = payments.len();
                                 payments.push(DetectedPayment {
                                     network: network.as_str(),
                                     txid: txid.clone(),
@@ -464,8 +570,13 @@ pub async fn scan_zaino(
                                     detected: true,
                                     sender_identified: false,
                                     classification: CLASSIFICATION_UNVERIFIABLE,
-                                    limitations: "Orchard shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key.",
+                                    limitations: shielded_limitations(DetectedPool::Orchard, false),
+                                    memo_status: MemoStatus::NotFetched,
+                                    memo_text: None,
                                 });
+                                if fetch_memos {
+                                    shielded_memo_targets.push((payment_idx, raw_txid));
+                                }
                             }
                         }
                     }
@@ -483,6 +594,7 @@ pub async fn scan_zaino(
                         {
                             let amount_zat = note.value().inner();
                             if amount_zat > 0 {
+                                let payment_idx = payments.len();
                                 payments.push(DetectedPayment {
                                     network: network.as_str(),
                                     txid: txid.clone(),
@@ -493,12 +605,84 @@ pub async fn scan_zaino(
                                     detected: true,
                                     sender_identified: false,
                                     classification: CLASSIFICATION_UNVERIFIABLE,
-                                    limitations: "Ironwood (NU6.3) shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key.",
+                                    limitations: shielded_limitations(
+                                        DetectedPool::Ironwood,
+                                        false,
+                                    ),
+                                    memo_status: MemoStatus::NotFetched,
+                                    memo_text: None,
                                 });
+                                if fetch_memos {
+                                    shielded_memo_targets.push((payment_idx, raw_txid));
+                                }
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 1b. Optional local encrypted memo decryption: fetch ONLY detected shielded transactions
+    // via Zaino GetTransaction and decrypt the full 512-byte memo locally with the UIVK.
+    if fetch_memos && !shielded_memo_targets.is_empty() {
+        let mut fetched_txs: HashMap<[u8; 32], Transaction> = HashMap::new();
+
+        for (payment_idx, raw_txid) in shielded_memo_targets {
+            let payment = &mut payments[payment_idx];
+            let height_u32 = u32::try_from(payment.block_height)
+                .map_err(|_| ScanError::InvalidBlockHeight(payment.block_height))?;
+            let consensus_height = BlockHeight::from_u32(height_u32);
+
+            if let std::collections::hash_map::Entry::Vacant(entry) = fetched_txs.entry(raw_txid) {
+                let raw_tx = client
+                    .get_transaction(TxFilter {
+                        block: None,
+                        index: 0,
+                        hash: raw_txid.to_vec(),
+                    })
+                    .await
+                    .map_err(|e| ScanError::GrpcFailed(format!("GetTransaction: {}", e.message())))?
+                    .into_inner();
+                let branch_id = BranchId::for_height(&network, consensus_height);
+                let full_tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|_| {
+                    ScanError::MalformedRawTransaction {
+                        block_height: payment.block_height,
+                    }
+                })?;
+                entry.insert(full_tx);
+            }
+
+            let full_tx = &fetched_txs[&raw_txid];
+            let output_idx = payment.output_index as usize;
+            let raw_memo: Option<[u8; 512]> = match payment.pool {
+                DetectedPool::Sapling => prepared_sapling.as_ref().and_then(|sapling_ivk| {
+                    let bundle = full_tx.sapling_bundle()?;
+                    let output = bundle.shielded_outputs().get(output_idx)?;
+                    let domain = SaplingDomain::new(zip212_enforcement(&network, consensus_height));
+                    try_note_decryption(&domain, sapling_ivk, output).map(|(_, _, memo)| memo)
+                }),
+                DetectedPool::Orchard => prepared_orchard.as_ref().and_then(|orchard_ivk| {
+                    let bundle = full_tx.orchard_bundle()?;
+                    let action = bundle.actions().get(output_idx)?;
+                    let domain = NoteEncryptionDomain::<OrchardVersion>::for_action(action);
+                    try_note_decryption(&domain, orchard_ivk, action).map(|(_, _, memo)| memo)
+                }),
+                DetectedPool::Ironwood => prepared_orchard.as_ref().and_then(|orchard_ivk| {
+                    let bundle = full_tx.ironwood_bundle()?;
+                    let action = bundle.actions().get(output_idx)?;
+                    let domain = NoteEncryptionDomain::<IronwoodVersion>::for_action(action);
+                    try_note_decryption(&domain, orchard_ivk, action).map(|(_, _, memo)| memo)
+                }),
+                DetectedPool::Transparent => None,
+            };
+
+            if let Some(memo_bytes) = raw_memo {
+                let (memo_status, memo_text) = parse_decrypted_memo(&memo_bytes);
+                let has_text = memo_status == MemoStatus::Text;
+                payment.memo_status = memo_status;
+                payment.memo_text = memo_text;
+                payment.limitations = shielded_limitations(payment.pool, has_text);
             }
         }
     }
@@ -656,6 +840,8 @@ pub async fn scan_zaino(
                             sender_identified,
                             classification,
                             limitations,
+                            memo_status: MemoStatus::NotApplicable,
+                            memo_text: None,
                         });
                     }
                 }
@@ -688,6 +874,7 @@ pub async fn scan_zaino(
         end_block_hash,
         transparent_gap_limit: gap_limit,
         transparent_addresses_scanned,
+        fetch_memos,
         reorg_detected,
         reorg_rollback_height,
         payments,
