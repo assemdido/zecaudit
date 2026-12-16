@@ -1,5 +1,7 @@
 # ZecAudit
 
+[![CI](https://github.com/assemdido/zecaudit/actions/workflows/ci.yml/badge.svg)](https://github.com/assemdido/zecaudit/actions/workflows/ci.yml)
+
 **Local-First Verifiable Donation Accounting and Selective Disclosure CLI for Zcash**
 
 ZecAudit is an open-source Rust command-line tool designed for nonprofits, grant recipients, community treasuries, and auditors who need verifiable Zcash donation accounting without surrendering spending authority, uploading viewing keys to cloud services, or misrepresenting the cryptographic privacy properties of shielded transactions.
@@ -27,11 +29,11 @@ ZecAudit enforces the following security invariants by design:
 - **Sanitized Error Paths:** Key decoding errors are mapped to static, sanitized messages so malformed inputs cannot echo raw key bytes to terminal logs.
 - **Strict File Permissions for Signing Keys:** When `export-report` generates a new Ed25519 signing keypair, the parent directory is configured with mode `0700` and the private signing key file is created with mode `0600` (`chmod 600`) on Unix systems.
 - **Honest Risk & Attribution Classifications:** Every detected payment separates verifiable facts from unverifiable shielded provenance using four explicit classifications:
-  - `No known risk indicators detected`
+  - `No automated risk flags triggered (not an AML/compliance clearance)`
   - `Potential risk indicators detected`
   - `High-risk association detected`
   - `Insufficient information / Unverifiable` (mandatory for Sapling, Orchard, Ironwood, and shielded-funded transparent outputs where `sender_identified` is `false`).
-- **Git Hygiene:** `.secrets/`, `.env*`, `*.db`, `*.sqlite`, `reports_out/`, and `/target` are excluded via `.gitignore`.
+- **Git Hygiene & Security Policy:** `.secrets/`, `.env*`, `*.db`, `*.sqlite`, `reports_out/`, and `/target` are excluded via `.gitignore`. See [SECURITY.md](SECURITY.md) for the full local-first threat model and responsible disclosure policy.
 
 ---
 
@@ -71,20 +73,22 @@ ZecAudit is built on the stable `librustzcash` NU6.3 / Ironwood crate stack (`zc
 
 | Pool | Detection Method | Sender Identification |
 | :--- | :--- | :--- |
-| **Transparent (`p2pkh`)** | Locally derives BIP44 external receiving addresses from the UIVK transparent component (`0..gap_limit`, minimum `20`) and queries confirmed transactions via Zaino gRPC (`GetTaddressTransactions` with fallback to `GetTaddressTxids`). | Inspects full transaction inputs (`vin`). Shielded-funded deshielding outputs (`vin` empty) are honestly marked `sender_identified: false` / `Insufficient information / Unverifiable`. |
+| **Transparent (`p2pkh`)** | Locally derives BIP44 external receiving addresses (`m/44'/133'/account'/0/i`) in consecutive **Dynamic Gap Limit** batches of size `gap_limit` (default `20`), automatically advancing to the next batch whenever activity is found and stopping only after a full consecutive empty batch. Queries confirmed transactions via Zaino gRPC (`GetTaddressTransactions` with fallback to `GetTaddressTxids`). | Inspects full transaction inputs (`vin`). Shielded-funded deshielding outputs (`vin` empty) are honestly marked `sender_identified: false` / `Insufficient information / Unverifiable`; observable transparent-input transactions are labeled `No automated risk flags triggered (not an AML/compliance clearance)`. |
 | **Sapling** | Local compact trial decryption (`SaplingDomain`, ZIP-212 aware) over Zaino `GetBlockRange`. | `sender_identified: false` (`Insufficient information / Unverifiable`). |
 | **Orchard** | Local compact trial decryption (`OrchardDomain`, v2 note plaintext) over Zaino `GetBlockRange`. | `sender_identified: false` (`Insufficient information / Unverifiable`). |
 | **Ironwood (NU6.3)** | Local compact trial decryption (`IronwoodDomain`, v3 note plaintext) over Zaino `GetBlockRange` (`ironwood_actions`). | `sender_identified: false` (`Insufficient information / Unverifiable`). |
 
-### Local SQLite Persistence and Idempotency
+### Local SQLite Persistence, Idempotency, and Reorg Checkpoint Rollback
 
 - Uses `rusqlite` with the `bundled` feature (zero external SQLite system dependencies).
-- Persists `scan_runs` and `donations` inside atomic SQLite transactions with a `UNIQUE(network, txid, pool, output_index)` constraint.
+- Persists `scan_runs` (including `end_height` and `end_block_hash`, with automatic backward-compatible schema migration for existing databases) and `donations` inside atomic SQLite transactions with a `UNIQUE(network, txid, pool, output_index)` constraint.
 - Re-scanning overlapping block ranges is strictly idempotent: existing payments are counted under `already_recorded` and never duplicated.
+- **Reorg Detection & Atomic Rollback:** Before scanning, ZecAudit verifies the canonical chain hash at the previous scan's `end_height` via Zaino (`GetBlock`). If the block hash diverges from the stored `end_block_hash`, ZecAudit atomically rolls back donations and scan watermarks within `--reorg-window` (default `10` blocks) while preserving earlier finalized donations, then automatically rescans the rolled-back range.
 
-### Cryptographic Report Integrity, CSV Ledger, and Pure-Rust PDF
+### Cryptographic Report Integrity vs. Data Completeness, CSV Ledger, and Pure-Rust PDF
 
-- **JSON Report (`audit_report.json`):** Contains `metadata`, `methodology_and_limitations`, `summary`, `payments`, `csv_sha256`, and `signature` (`Ed25519`, `public_key_hex`, `payload_sha256`, `signature_hex`). Verification enforces `#[serde(deny_unknown_fields)]`, recomputes `SHA-256` over the canonical unsigned payload (including `csv_sha256`), and verifies the Ed25519 signature strictly (`verify_strict`).
+- **Cryptographic Integrity vs. Data Completeness:** Every exported JSON and PDF report explicitly distinguishes between **Cryptographic Integrity** (Ed25519 + SHA-256 prove that `audit_report.json` and `audit_report.csv` have not been modified since signing) and **Data Completeness** (completeness depends on scanning from the true wallet birthday/creation height through the target tip, recorded in `metadata.scanned_height_range`, against a trustworthy Zaino indexer).
+- **JSON Report (`audit_report.json`):** Contains `metadata` (including `scanned_height_range` and `end_block_hash`), `methodology_and_limitations`, `summary`, `payments`, `csv_sha256`, and `signature` (`Ed25519`, `public_key_hex`, `payload_sha256`, `signature_hex`). Verification enforces `#[serde(deny_unknown_fields)]`, recomputes `SHA-256` over the canonical unsigned payload (including `csv_sha256`), and verifies the Ed25519 signature strictly (`verify_strict`).
 - **CSV Accounting Ledger (`audit_report.csv`):** Generated with the `csv` crate (RFC 4180 compliant) in deterministic order (`block_height ASC, txid ASC, pool ASC, output_index ASC`) with fixed-point `amount_zec` formatting and CSV formula injection protection (`=`, `+`, `-`, `@`). Its `SHA-256` digest is embedded in `audit_report.json` prior to Ed25519 signing and verified automatically by `verify-report`.
 - **PDF Report (`audit_report.pdf`):** Rendered in pure Rust via `pdf-writer` using standard built-in PDF Type1 fonts (`Helvetica`, `Helvetica-Bold`, `Courier`) with zero external `.ttf` files or native system libraries.
 
@@ -104,12 +108,13 @@ cargo test
 cargo build
 ```
 
-All 6 unit and integration tests verify:
+All 8 unit and integration tests verify:
 - Zero key leakage in `inspect-key` outputs and error messages.
-- Transparent gap-limit derivation (`0..20`) and fixed-point ZEC formatting.
-- Scan JSON summary contract.
+- Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches, and fixed-point ZEC formatting.
+- Scan JSON summary contract (`transparent_addresses_scanned`, `reorg_detected`, pool summaries).
 - SQLite rescan idempotency (zero duplicate rows across repeated scans).
-- Ed25519 key generation (`chmod 600`), deterministic JSON/CSV/PDF export, valid signature verification, and tamper detection across JSON amounts, text fields, signatures, injected fields, and CSV cells.
+- Reorg detection (`end_block_hash` mismatch), legacy schema migration, atomic `--reorg-window` rollback preserving finalized donations, and duplicate-free post-reorg rescan.
+- Ed25519 key generation (`chmod 600`), deterministic JSON/CSV/PDF export, Cryptographic Integrity vs. Data Completeness disclosures, updated risk classification text, valid signature verification, and tamper detection across JSON amounts, text fields, signatures, injected fields, and CSV cells.
 - CSV formula injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
 ---
@@ -143,7 +148,7 @@ Example output:
 
 ### 2. Scan Blocks and Persist to SQLite (`scan`)
 
-Connects exclusively to Zaino gRPC, performs local trial decryption and transparent gap-limit scanning, and persists deduplicated results to SQLite (`--db` defaults to `zecaudit.db`):
+Connects exclusively to Zaino gRPC, checks the stored checkpoint for chain reorgs (`--reorg-window` defaults to `10`), performs local trial decryption and Dynamic Gap Limit transparent scanning (`--gap-limit` defaults to `20` per batch), and persists deduplicated results to SQLite (`--db` defaults to `zecaudit.db`):
 
 ```bash
 zecaudit scan \
@@ -151,10 +156,11 @@ zecaudit scan \
   --network regtest \
   --endpoint http://127.0.0.1:28137 \
   --start-height 1 \
+  --reorg-window 10 \
   --db zecaudit.db
 ```
 
-Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`):
+Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transparent_addresses_scanned: 40` across batches `0..20` and empty `20..40`):
 
 ```json
 {
@@ -163,7 +169,11 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`):
   "db_path": "zecaudit.db",
   "start_height": 1,
   "end_height": 110,
+  "end_block_hash": "<canonical-hex-block-hash-at-110>",
   "transparent_gap_limit": 20,
+  "transparent_addresses_scanned": 40,
+  "reorg_detected": false,
+  "reorg_rollback_height": null,
   "payments": [
     {
       "network": "regtest",
@@ -278,22 +288,22 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 1. **Incoming-Only Visibility (UIVK):** A Unified Incoming Viewing Key detects incoming shielded notes and derived external transparent receipts, but cannot detect outgoing spends, internal change notes, or current net spendable balance. (Full spend/balance accounting requires a Unified Full Viewing Key, planned for a future milestone.)
 2. **Shielded Sender Unverifiability:** Sapling, Orchard, and Ironwood hide sender addresses and input provenance by design. ZecAudit will never fabricate sender attribution or claim risk clearance for shielded origins.
 3. **Compact-Block Scanning Scope:** The current PoC performs compact trial decryption (`CompactBlock`) and does not yet fetch full encrypted memos (`GetTransaction`) for shielded donations.
-4. **Transparent Gap Limit:** Transparent discovery scans non-hardened external `p2pkh` indices `0..gap_limit` (default `20`). Addresses beyond the configured gap limit require increasing `--gap-limit`.
-5. **Reorg Handling:** The PoC assumes finalized blocks within the scanned height range; automated chain-reorganization rollback and checkpoint tracking are scheduled for the production milestone.
+4. **Dynamic Gap Limit Scope:** External transparent discovery scans consecutive batches of `gap_limit` (`m/44'/133'/account'/0/i`, default `20`) until a full consecutive batch has zero activity. If a wallet intentionally skips more than `gap_limit` consecutive unused transparent indices before receiving funds, increase `--gap-limit`.
+5. **Data Completeness vs. Signature Integrity:** A `VALID` result from `verify-report` guarantees file integrity since signing, not completeness of chain history; operators must ensure `--start-height` covers the true wallet birthday height against a trusted Zaino indexer.
 
 ---
 
 ## Roadmap
 
 - **Current Release (v0.1.0):**
-  - Local ZIP-316 UIVK inspection and transparent `p2pkh` gap-limit derivation.
+  - Local ZIP-316 UIVK inspection and Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`).
   - Zaino gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3).
-  - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence.
-  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with offline CLI verification.
+  - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence and automatic reorg checkpoint detection & atomic rollback (`--reorg-window`).
+  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with explicit Cryptographic Integrity vs. Data Completeness disclosures.
 - **Next Technical Milestones:**
   - **Mainnet and Testnet Support:** End-to-end validation and sync checkpointing against live Z3 (`zebra` + `zaino`) nodes on Mainnet and Testnet.
   - **Encrypted Memo Extraction:** Optional fetching and local decryption of shielded transaction memos (`GetTransaction`) with selective disclosure and redaction filters.
-  - **UFVK & Reorg Resilience:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation, plus automated chain-reorganization rollback handling.
+  - **UFVK Support:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation and net balance verification.
   - **Pluggable Local Screening:** Local-only screening list hooks for observable transparent inputs with zero external API telemetry, plus reproducible release binaries for Linux, macOS, and Windows.
 
 ---

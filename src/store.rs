@@ -13,12 +13,20 @@ pub struct PersistCounts {
     pub already_recorded: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RollbackCounts {
+    pub deleted_donations: usize,
+    pub deleted_scan_runs: usize,
+    pub truncated_scan_runs: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredScanRun {
     pub id: i64,
     pub network: String,
     pub start_height: u64,
     pub end_height: u64,
+    pub end_block_hash: String,
     pub transparent_gap_limit: u32,
     pub scanned_at_unix: u64,
 }
@@ -121,6 +129,7 @@ impl AuditStore {
                 endpoint TEXT NOT NULL,
                 start_height INTEGER NOT NULL,
                 end_height INTEGER NOT NULL,
+                end_block_hash TEXT NOT NULL DEFAULT '',
                 transparent_gap_limit INTEGER NOT NULL,
                 detected_count INTEGER NOT NULL,
                 newly_inserted INTEGER NOT NULL,
@@ -145,17 +154,44 @@ impl AuditStore {
             );
             ",
         )?;
+        self.migrate_scan_runs_end_block_hash()?;
+        Ok(())
+    }
+
+    /// Safely migrates existing databases created before `end_block_hash` was introduced.
+    fn migrate_scan_runs_end_block_hash(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(scan_runs)")?;
+        let mut rows = stmt.query([])?;
+        let mut has_end_block_hash = false;
+        while let Some(row) = rows.next()? {
+            let col_name: String = row.get(1)?;
+            if col_name == "end_block_hash" {
+                has_end_block_hash = true;
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        if !has_end_block_hash {
+            self.conn.execute(
+                "ALTER TABLE scan_runs ADD COLUMN end_block_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(())
     }
 
     /// Persists a scan run and all detected payments idempotently inside a single transaction.
     /// Duplicate rows matching `(network, txid, pool, output_index)` are ignored without error.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_scan_run(
         &mut self,
         network: &str,
         endpoint: &str,
         start_height: u64,
         end_height: u64,
+        end_block_hash: &str,
         transparent_gap_limit: u32,
         payments: &[DetectedPayment],
     ) -> Result<PersistCounts, StoreError> {
@@ -172,17 +208,19 @@ impl AuditStore {
                 endpoint,
                 start_height,
                 end_height,
+                end_block_hash,
                 transparent_gap_limit,
                 detected_count,
                 newly_inserted,
                 already_recorded,
                 scanned_at_unix
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8)",
             params![
                 network,
                 endpoint,
                 start_height as i64,
                 end_height as i64,
+                end_block_hash,
                 i64::from(transparent_gap_limit),
                 payments.len() as i64,
                 now_unix,
@@ -247,6 +285,48 @@ impl AuditStore {
         })
     }
 
+    /// Atomically rolls back donations and scan runs at or above `rollback_height` for `network`.
+    /// Scan runs that still own finalized donations below `rollback_height` have their watermark
+    /// truncated to `rollback_height - 1` (clearing `end_block_hash`) to preserve FK integrity.
+    pub fn rollback_from_height(
+        &mut self,
+        network: &str,
+        rollback_height: u64,
+    ) -> Result<RollbackCounts, StoreError> {
+        let tx = self.conn.transaction()?;
+
+        let deleted_donations = tx.execute(
+            "DELETE FROM donations WHERE network = ?1 AND block_height >= ?2",
+            params![network, rollback_height as i64],
+        )?;
+
+        let deleted_scan_runs = tx.execute(
+            "DELETE FROM scan_runs
+             WHERE network = ?1
+               AND end_height >= ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM donations WHERE donations.first_seen_run_id = scan_runs.id
+               )",
+            params![network, rollback_height as i64],
+        )?;
+
+        let truncated_height = rollback_height.saturating_sub(1) as i64;
+        let truncated_scan_runs = tx.execute(
+            "UPDATE scan_runs
+             SET end_height = ?1, end_block_hash = ''
+             WHERE network = ?2 AND end_height >= ?3",
+            params![truncated_height, network, rollback_height as i64],
+        )?;
+
+        tx.commit()?;
+
+        Ok(RollbackCounts {
+            deleted_donations,
+            deleted_scan_runs,
+            truncated_scan_runs,
+        })
+    }
+
     /// Returns the most recent scan run recorded in `scan_runs`, if any.
     pub fn latest_scan_run(&self) -> Result<Option<StoredScanRun>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -255,6 +335,7 @@ impl AuditStore {
                 network,
                 start_height,
                 end_height,
+                end_block_hash,
                 transparent_gap_limit,
                 scanned_at_unix
              FROM scan_runs
@@ -272,8 +353,45 @@ impl AuditStore {
             network: row.get(1)?,
             start_height: row.get::<_, i64>(2)? as u64,
             end_height: row.get::<_, i64>(3)? as u64,
-            transparent_gap_limit: row.get::<_, i64>(4)? as u32,
-            scanned_at_unix: row.get::<_, i64>(5)? as u64,
+            end_block_hash: row.get(4)?,
+            transparent_gap_limit: row.get::<_, i64>(5)? as u32,
+            scanned_at_unix: row.get::<_, i64>(6)? as u64,
+        }))
+    }
+
+    /// Returns the most recent scan run recorded for a specific `network`, if any.
+    pub fn latest_scan_run_for_network(
+        &self,
+        network: &str,
+    ) -> Result<Option<StoredScanRun>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                id,
+                network,
+                start_height,
+                end_height,
+                end_block_hash,
+                transparent_gap_limit,
+                scanned_at_unix
+             FROM scan_runs
+             WHERE network = ?1
+             ORDER BY id DESC
+             LIMIT 1",
+        )?;
+
+        let mut rows = stmt.query(params![network])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+
+        Ok(Some(StoredScanRun {
+            id: row.get(0)?,
+            network: row.get(1)?,
+            start_height: row.get::<_, i64>(2)? as u64,
+            end_height: row.get::<_, i64>(3)? as u64,
+            end_block_hash: row.get(4)?,
+            transparent_gap_limit: row.get::<_, i64>(5)? as u32,
+            scanned_at_unix: row.get::<_, i64>(6)? as u64,
         }))
     }
 

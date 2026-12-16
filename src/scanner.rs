@@ -16,13 +16,16 @@ use zcash_primitives::transaction::{Transaction, components::sapling::zip212_enf
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_transparent::address::TransparentAddress;
 
-use crate::keys::{KeyError, derive_transparent_addresses};
+use crate::keys::{KeyError, derive_transparent_address_batch};
 use crate::network::CliNetwork;
+use crate::store::{AuditStore, RollbackCounts, StoreError, StoredScanRun};
 
 pub const DEFAULT_TRANSPARENT_GAP_LIMIT: u32 = 20;
+pub const DEFAULT_REORG_WINDOW: u64 = 10;
 
-const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
-const CLASSIFICATION_NO_RISK_INDICATORS: &str = "No known risk indicators detected";
+pub const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
+pub const CLASSIFICATION_NO_RISK_INDICATORS: &str =
+    "No automated risk flags triggered (not an AML/compliance clearance)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,7 +76,11 @@ pub struct ScanOutput {
     pub db_path: String,
     pub start_height: u64,
     pub end_height: u64,
+    pub end_block_hash: String,
     pub transparent_gap_limit: u32,
+    pub transparent_addresses_scanned: u32,
+    pub reorg_detected: bool,
+    pub reorg_rollback_height: Option<u64>,
     pub payments: Vec<DetectedPayment>,
     pub summary: ScanSummary,
 }
@@ -81,11 +88,13 @@ pub struct ScanOutput {
 #[derive(Debug)]
 pub enum ScanError {
     Key(KeyError),
+    Store(StoreError),
     InvalidGapLimit(u32),
     InvalidEndpoint(String),
     ConnectFailed(String),
     GrpcFailed(String),
     InvalidBlockHeight(u64),
+    MalformedBlockHash(u64),
     MalformedCompactData {
         block_height: u64,
         pool: &'static str,
@@ -102,10 +111,17 @@ impl From<KeyError> for ScanError {
     }
 }
 
+impl From<StoreError> for ScanError {
+    fn from(value: StoreError) -> Self {
+        ScanError::Store(value)
+    }
+}
+
 impl fmt::Display for ScanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ScanError::Key(e) => write!(f, "{e}"),
+            ScanError::Store(e) => write!(f, "{e}"),
             ScanError::InvalidGapLimit(g) => {
                 write!(
                     f,
@@ -119,6 +135,12 @@ impl fmt::Display for ScanError {
             ScanError::GrpcFailed(msg) => write!(f, "Zaino gRPC request failed: {msg}"),
             ScanError::InvalidBlockHeight(h) => {
                 write!(f, "block height {h} exceeds supported u32 range")
+            }
+            ScanError::MalformedBlockHash(h) => {
+                write!(
+                    f,
+                    "malformed block hash returned by Zaino at block height {h}"
+                )
             }
             ScanError::MalformedCompactData { block_height, pool } => {
                 write!(
@@ -194,14 +216,86 @@ pub fn summarize_payments(payments: &[DetectedPayment]) -> ScanSummary {
     }
 }
 
+/// Computes the inclusive block height from which a reorg rollback should begin.
+pub fn compute_reorg_rollback_height(prior_end_height: u64, reorg_window: u64) -> u64 {
+    prior_end_height.saturating_sub(reorg_window).max(1)
+}
+
+/// Checks whether the chain block hash at `prior.end_height` diverges from the stored
+/// `prior.end_block_hash`. If a reorg is detected, atomically rolls back donations and
+/// scan runs within `reorg_window` and returns `Some((rollback_height, counts))`.
+pub fn reconcile_reorg_checkpoint(
+    store: &mut AuditStore,
+    network: &str,
+    reorg_window: u64,
+    prior: &StoredScanRun,
+    chain_block_hash_at_prior_end: Option<&str>,
+) -> Result<Option<(u64, RollbackCounts)>, ScanError> {
+    if prior.end_block_hash.is_empty() {
+        return Ok(None);
+    }
+
+    if chain_block_hash_at_prior_end == Some(prior.end_block_hash.as_str()) {
+        return Ok(None);
+    }
+
+    let rollback_height = compute_reorg_rollback_height(prior.end_height, reorg_window);
+    let counts = store.rollback_from_height(network, rollback_height)?;
+    Ok(Some((rollback_height, counts)))
+}
+
+/// Drives dynamic gap-limit batch expansion: invokes `scan_batch(batch_start, gap_limit)`
+/// repeatedly as long as each batch observes at least one transaction (`had_activity == true`),
+/// stopping only after a full consecutive batch of `gap_limit` addresses has zero activity.
+/// Returns the total number of transparent addresses scanned across all batches.
+#[cfg(test)]
+pub fn run_dynamic_gap_batches<F, E>(gap_limit: u32, mut scan_batch: F) -> Result<u32, E>
+where
+    F: FnMut(u32, u32) -> Result<(u32, bool), E>,
+{
+    let mut batch_start = 0u32;
+    let mut total_scanned = 0u32;
+    loop {
+        let (scanned_in_batch, had_activity) = scan_batch(batch_start, gap_limit)?;
+        total_scanned = total_scanned.saturating_add(scanned_in_batch);
+        if scanned_in_batch == 0 || !had_activity {
+            break;
+        }
+        batch_start = batch_start.saturating_add(gap_limit);
+    }
+    Ok(total_scanned)
+}
+
+async fn fetch_block_hash_hex(
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+    height: u64,
+) -> Result<String, ScanError> {
+    let block = client
+        .get_block(BlockId {
+            height,
+            hash: Vec::new(),
+        })
+        .await
+        .map_err(|e| ScanError::GrpcFailed(format!("GetBlock({height}): {}", e.message())))?
+        .into_inner();
+    if block.hash.len() != 32 && block.header.is_empty() {
+        return Err(ScanError::MalformedBlockHash(height));
+    }
+    Ok(block.hash().to_string())
+}
+
 /// Scans Zaino gRPC locally using the provided UIVK across Transparent, Sapling, Orchard, and Ironwood.
+/// Performs pre-scan reorg checkpoint verification against SQLite and dynamic gap-limit transparent discovery.
 /// The UIVK never leaves local memory and is never logged or transmitted.
+#[allow(clippy::too_many_arguments)]
 pub async fn scan_zaino(
+    store: &mut AuditStore,
     uivk: &UnifiedIncomingViewingKey,
     network: CliNetwork,
     endpoint: &str,
     start_height: u64,
     gap_limit: u32,
+    reorg_window: u64,
 ) -> Result<ScanOutput, ScanError> {
     if gap_limit < DEFAULT_TRANSPARENT_GAP_LIMIT {
         return Err(ScanError::InvalidGapLimit(gap_limit));
@@ -221,17 +315,50 @@ pub async fn scan_zaino(
         .map_err(|e| ScanError::GrpcFailed(format!("GetLatestBlock: {}", e.message())))?
         .into_inner();
     let end_height = latest_block.height;
+    let end_block_hash = fetch_block_hash_hex(&mut client, end_height).await?;
 
-    if start_height > end_height {
+    // 0. Pre-scan checkpoint verification: detect chain reorgs at the prior scan's end_height
+    // and atomically roll back the configurable reorg window if the block hash diverged.
+    let mut reorg_detected = false;
+    let mut reorg_rollback_height = None;
+    let mut effective_start_height = start_height;
+
+    if let Some(prior_run) = store.latest_scan_run_for_network(network.as_str())?
+        && !prior_run.end_block_hash.is_empty()
+    {
+        let chain_hash_at_prior_end = if prior_run.end_height <= end_height {
+            Some(fetch_block_hash_hex(&mut client, prior_run.end_height).await?)
+        } else {
+            None
+        };
+
+        if let Some((rollback_height, _)) = reconcile_reorg_checkpoint(
+            store,
+            network.as_str(),
+            reorg_window,
+            &prior_run,
+            chain_hash_at_prior_end.as_deref(),
+        )? {
+            reorg_detected = true;
+            reorg_rollback_height = Some(rollback_height);
+            effective_start_height = effective_start_height.min(rollback_height);
+        }
+    }
+
+    if effective_start_height > end_height {
         let payments = Vec::new();
         let summary = summarize_payments(&payments);
         return Ok(ScanOutput {
             network: network.as_str(),
             endpoint: endpoint.to_string(),
             db_path: String::new(),
-            start_height,
+            start_height: effective_start_height,
             end_height,
+            end_block_hash,
             transparent_gap_limit: gap_limit,
+            transparent_addresses_scanned: 0,
+            reorg_detected,
+            reorg_rollback_height,
             payments,
             summary,
         });
@@ -249,7 +376,7 @@ pub async fn scan_zaino(
     if prepared_sapling.is_some() || prepared_orchard.is_some() {
         let range_req = BlockRange {
             start: Some(BlockId {
-                height: start_height,
+                height: effective_start_height,
                 hash: Vec::new(),
             }),
             end: Some(BlockId {
@@ -376,137 +503,168 @@ pub async fn scan_zaino(
         }
     }
 
-    // 2. Transparent pool via locally derived p2pkh addresses (0..gap_limit) queried on Zaino.
-    let derived_addrs = derive_transparent_addresses(uivk, network, gap_limit)?;
-    let watched_taddrs: HashMap<TransparentAddress, String> = derived_addrs
-        .iter()
-        .map(|d| (d.address, d.encoded.clone()))
-        .collect();
+    // 2. Transparent pool via Dynamic Gap Limit batches of external p2pkh addresses
+    // (`m/44'/133'/account'/0/i`) queried on Zaino. Expands automatically by `gap_limit`
+    // whenever any address in the current batch has on-chain activity, stopping only after
+    // a full consecutive batch of `gap_limit` addresses has zero transactions.
+    let mut watched_taddrs: HashMap<TransparentAddress, String> = HashMap::new();
     let mut seen_transparent_outputs: HashSet<(String, usize)> = HashSet::new();
+    let mut transparent_addresses_scanned = 0u32;
 
-    for derived in &derived_addrs {
-        let filter = TransparentAddressBlockFilter {
-            address: derived.encoded.clone(),
-            range: Some(BlockRange {
-                start: Some(BlockId {
-                    height: start_height,
-                    hash: Vec::new(),
-                }),
-                end: Some(BlockId {
-                    height: end_height,
-                    hash: Vec::new(),
-                }),
-                pool_types: Vec::new(),
-            }),
-        };
-
-        let mut tx_stream = match client.get_taddress_transactions(filter.clone()).await {
-            Ok(resp) => resp.into_inner(),
-            Err(status) if status.code() == Code::Unimplemented => client
-                .get_taddress_txids(filter)
-                .await
-                .map_err(|e| ScanError::GrpcFailed(format!("GetTaddressTxids: {}", e.message())))?
-                .into_inner(),
-            Err(status) => {
-                return Err(ScanError::GrpcFailed(format!(
-                    "GetTaddressTransactions: {}",
-                    status.message()
-                )));
+    if uivk.has_transparent() {
+        let mut batch_start = 0u32;
+        loop {
+            let batch = derive_transparent_address_batch(uivk, network, batch_start, gap_limit)?;
+            if batch.is_empty() {
+                break;
             }
-        };
-
-        while let Some(raw_tx) = tx_stream.message().await.map_err(|e| {
-            ScanError::GrpcFailed(format!("GetTaddressTransactions stream: {}", e.message()))
-        })? {
-            // Skip mempool (height 0) or non-mainchain fork sentinel (u64::MAX).
-            if raw_tx.height == 0 || raw_tx.height == u64::MAX {
-                continue;
+            for derived in &batch {
+                watched_taddrs.insert(derived.address, derived.encoded.clone());
             }
-            if raw_tx.height < start_height || raw_tx.height > end_height {
-                continue;
-            }
+            transparent_addresses_scanned =
+                transparent_addresses_scanned.saturating_add(batch.len() as u32);
 
-            let height_u32 = u32::try_from(raw_tx.height)
-                .map_err(|_| ScanError::InvalidBlockHeight(raw_tx.height))?;
-            let consensus_height = BlockHeight::from_u32(height_u32);
-            let branch_id = BranchId::for_height(&network, consensus_height);
+            let mut batch_had_activity = false;
 
-            let tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|_| {
-                ScanError::MalformedRawTransaction {
-                    block_height: raw_tx.height,
-                }
-            })?;
-            let txid = tx.txid().to_string();
-
-            let Some(t_bundle) = tx.transparent_bundle() else {
-                continue;
-            };
-
-            let has_transparent_inputs = !t_bundle.is_coinbase() && !t_bundle.vin.is_empty();
-            let has_shielded_spends = tx
-                .sapling_bundle()
-                .is_some_and(|b| !b.shielded_spends().is_empty())
-                || tx
-                    .orchard_bundle()
-                    .is_some_and(|b| b.flags().spends_enabled() && !b.actions().is_empty())
-                || tx
-                    .ironwood_bundle()
-                    .is_some_and(|b| b.flags().spends_enabled() && !b.actions().is_empty());
-
-            let (sender_identified, classification, limitations) = if has_transparent_inputs {
-                (
-                    true,
-                    CLASSIFICATION_NO_RISK_INDICATORS,
-                    "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone.",
-                )
-            } else if t_bundle.is_coinbase() {
-                (
-                    false,
-                    CLASSIFICATION_NO_RISK_INDICATORS,
-                    "Coinbase reward output: generated by block mining with no sender address.",
-                )
-            } else if has_shielded_spends {
-                (
-                    false,
-                    CLASSIFICATION_UNVERIFIABLE,
-                    "Transparent output funded from a shielded pool (no transparent inputs): sender address and origin are cryptographically hidden on-chain and cannot be verified.",
-                )
-            } else {
-                (
-                    false,
-                    CLASSIFICATION_UNVERIFIABLE,
-                    "No transparent inputs observed; funding origin could not be verified from on-chain data.",
-                )
-            };
-
-            for (vout_idx, tx_out) in t_bundle.vout.iter().enumerate() {
-                let Some(recipient) = tx_out.recipient_address() else {
-                    continue;
+            for derived in &batch {
+                let filter = TransparentAddressBlockFilter {
+                    address: derived.encoded.clone(),
+                    range: Some(BlockRange {
+                        start: Some(BlockId {
+                            height: effective_start_height,
+                            hash: Vec::new(),
+                        }),
+                        end: Some(BlockId {
+                            height: end_height,
+                            hash: Vec::new(),
+                        }),
+                        pool_types: Vec::new(),
+                    }),
                 };
-                if !watched_taddrs.contains_key(&recipient) {
-                    continue;
-                }
-                if !seen_transparent_outputs.insert((txid.clone(), vout_idx)) {
-                    continue;
-                }
-                let amount_zat = tx_out.value().into_u64();
-                if amount_zat == 0 {
-                    continue;
-                }
 
-                payments.push(DetectedPayment {
-                    network: network.as_str(),
-                    txid: txid.clone(),
-                    pool: DetectedPool::Transparent,
-                    output_index: vout_idx as u32,
-                    amount_zat,
-                    block_height: raw_tx.height,
-                    detected: true,
-                    sender_identified,
-                    classification,
-                    limitations,
-                });
+                let mut tx_stream = match client.get_taddress_transactions(filter.clone()).await {
+                    Ok(resp) => resp.into_inner(),
+                    Err(status) if status.code() == Code::Unimplemented => client
+                        .get_taddress_txids(filter)
+                        .await
+                        .map_err(|e| {
+                            ScanError::GrpcFailed(format!("GetTaddressTxids: {}", e.message()))
+                        })?
+                        .into_inner(),
+                    Err(status) => {
+                        return Err(ScanError::GrpcFailed(format!(
+                            "GetTaddressTransactions: {}",
+                            status.message()
+                        )));
+                    }
+                };
+
+                while let Some(raw_tx) = tx_stream.message().await.map_err(|e| {
+                    ScanError::GrpcFailed(format!(
+                        "GetTaddressTransactions stream: {}",
+                        e.message()
+                    ))
+                })? {
+                    // Skip mempool (height 0) or non-mainchain fork sentinel (u64::MAX).
+                    if raw_tx.height == 0 || raw_tx.height == u64::MAX {
+                        continue;
+                    }
+                    if raw_tx.height < effective_start_height || raw_tx.height > end_height {
+                        continue;
+                    }
+
+                    batch_had_activity = true;
+
+                    let height_u32 = u32::try_from(raw_tx.height)
+                        .map_err(|_| ScanError::InvalidBlockHeight(raw_tx.height))?;
+                    let consensus_height = BlockHeight::from_u32(height_u32);
+                    let branch_id = BranchId::for_height(&network, consensus_height);
+
+                    let tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|_| {
+                        ScanError::MalformedRawTransaction {
+                            block_height: raw_tx.height,
+                        }
+                    })?;
+                    let txid = tx.txid().to_string();
+
+                    let Some(t_bundle) = tx.transparent_bundle() else {
+                        continue;
+                    };
+
+                    let has_transparent_inputs =
+                        !t_bundle.is_coinbase() && !t_bundle.vin.is_empty();
+                    let has_shielded_spends = tx
+                        .sapling_bundle()
+                        .is_some_and(|b| !b.shielded_spends().is_empty())
+                        || tx
+                            .orchard_bundle()
+                            .is_some_and(|b| b.flags().spends_enabled() && !b.actions().is_empty())
+                        || tx
+                            .ironwood_bundle()
+                            .is_some_and(|b| b.flags().spends_enabled() && !b.actions().is_empty());
+
+                    let (sender_identified, classification, limitations) = if has_transparent_inputs
+                    {
+                        (
+                            true,
+                            CLASSIFICATION_NO_RISK_INDICATORS,
+                            "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone.",
+                        )
+                    } else if t_bundle.is_coinbase() {
+                        (
+                            false,
+                            CLASSIFICATION_NO_RISK_INDICATORS,
+                            "Coinbase reward output: generated by block mining with no sender address.",
+                        )
+                    } else if has_shielded_spends {
+                        (
+                            false,
+                            CLASSIFICATION_UNVERIFIABLE,
+                            "Transparent output funded from a shielded pool (no transparent inputs): sender address and origin are cryptographically hidden on-chain and cannot be verified.",
+                        )
+                    } else {
+                        (
+                            false,
+                            CLASSIFICATION_UNVERIFIABLE,
+                            "No transparent inputs observed; funding origin could not be verified from on-chain data.",
+                        )
+                    };
+
+                    for (vout_idx, tx_out) in t_bundle.vout.iter().enumerate() {
+                        let Some(recipient) = tx_out.recipient_address() else {
+                            continue;
+                        };
+                        if !watched_taddrs.contains_key(&recipient) {
+                            continue;
+                        }
+                        if !seen_transparent_outputs.insert((txid.clone(), vout_idx)) {
+                            continue;
+                        }
+                        let amount_zat = tx_out.value().into_u64();
+                        if amount_zat == 0 {
+                            continue;
+                        }
+
+                        payments.push(DetectedPayment {
+                            network: network.as_str(),
+                            txid: txid.clone(),
+                            pool: DetectedPool::Transparent,
+                            output_index: vout_idx as u32,
+                            amount_zat,
+                            block_height: raw_tx.height,
+                            detected: true,
+                            sender_identified,
+                            classification,
+                            limitations,
+                        });
+                    }
+                }
             }
+
+            if !batch_had_activity {
+                break;
+            }
+            batch_start = batch_start.saturating_add(gap_limit);
         }
     }
 
@@ -525,9 +683,13 @@ pub async fn scan_zaino(
         network: network.as_str(),
         endpoint: endpoint.to_string(),
         db_path: String::new(),
-        start_height,
+        start_height: effective_start_height,
         end_height,
+        end_block_hash,
         transparent_gap_limit: gap_limit,
+        transparent_addresses_scanned,
+        reorg_detected,
+        reorg_rollback_height,
         payments,
         summary,
     })

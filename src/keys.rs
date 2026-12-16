@@ -133,18 +133,24 @@ pub struct DerivedTransparentAddress {
     pub encoded: String,
 }
 
-/// Derives `p2pkh` receiving addresses for non-hardened child indices `0..gap_limit`.
-pub fn derive_transparent_addresses(
+/// Derives `p2pkh` external receiving addresses (`m/44'/133'/account'/0/i`) for the
+/// non-hardened child index range `start_index..(start_index + batch_size)`.
+pub fn derive_transparent_address_batch(
     uivk: &UnifiedIncomingViewingKey,
     network: CliNetwork,
-    gap_limit: u32,
+    start_index: u32,
+    batch_size: u32,
 ) -> Result<Vec<DerivedTransparentAddress>, KeyError> {
     let Some(ext_ivk) = uivk.transparent().as_ref() else {
         return Ok(Vec::new());
     };
 
-    let mut derived = Vec::with_capacity(gap_limit as usize);
-    for index in 0..gap_limit {
+    let end_index = start_index
+        .checked_add(batch_size)
+        .ok_or(KeyError::TransparentDerivationFailed)?;
+
+    let mut derived = Vec::with_capacity(batch_size as usize);
+    for index in start_index..end_index {
         let child_index = NonHardenedChildIndex::from_index(index)
             .ok_or(KeyError::TransparentDerivationFailed)?;
         let address = ext_ivk
@@ -154,4 +160,14 @@ pub fn derive_transparent_addresses(
         derived.push(DerivedTransparentAddress { address, encoded });
     }
     Ok(derived)
+}
+
+/// Derives `p2pkh` receiving addresses for non-hardened child indices `0..gap_limit`.
+#[cfg(test)]
+pub fn derive_transparent_addresses(
+    uivk: &UnifiedIncomingViewingKey,
+    network: CliNetwork,
+    gap_limit: u32,
+) -> Result<Vec<DerivedTransparentAddress>, KeyError> {
+    derive_transparent_address_batch(uivk, network, 0, gap_limit)
 }

@@ -12,7 +12,9 @@ use clap::{Parser, Subcommand};
 use crate::keys::{decode_uivk_file, inspect_uivk_file};
 use crate::network::CliNetwork;
 use crate::report::{export_reports, verify_report_file};
-use crate::scanner::{DEFAULT_TRANSPARENT_GAP_LIMIT, scan_output_to_json, scan_zaino};
+use crate::scanner::{
+    DEFAULT_REORG_WINDOW, DEFAULT_TRANSPARENT_GAP_LIMIT, scan_output_to_json, scan_zaino,
+};
 use crate::store::AuditStore;
 
 /// ZecAudit - Local-first verifiable donation accounting and selective disclosure CLI for Zcash.
@@ -54,9 +56,13 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         start_height: u64,
 
-        /// Number of transparent p2pkh receiving indices to derive (minimum 20).
+        /// Number of transparent p2pkh receiving indices per dynamic gap-limit batch (minimum 20).
         #[arg(long, default_value_t = DEFAULT_TRANSPARENT_GAP_LIMIT)]
         gap_limit: u32,
+
+        /// Number of blocks to roll back and rescan if a chain reorg is detected at the last checkpoint.
+        #[arg(long, default_value_t = DEFAULT_REORG_WINDOW)]
+        reorg_window: u64,
 
         /// Path to the local SQLite database for persisting scan runs and donations.
         #[arg(long, default_value = "zecaudit.db")]
@@ -112,6 +118,7 @@ async fn main() -> ExitCode {
             endpoint,
             start_height,
             gap_limit,
+            reorg_window,
             db,
         } => {
             let uivk = match decode_uivk_file(&uivk_file, network) {
@@ -122,17 +129,26 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let mut output =
-                match scan_zaino(&uivk, network, &endpoint, start_height, gap_limit).await {
-                    Ok(out) => out,
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-
             let mut audit_store = match AuditStore::open(&db) {
                 Ok(s) => s,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let mut output = match scan_zaino(
+                &mut audit_store,
+                &uivk,
+                network,
+                &endpoint,
+                start_height,
+                gap_limit,
+                reorg_window,
+            )
+            .await
+            {
+                Ok(out) => out,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::FAILURE;
@@ -144,6 +160,7 @@ async fn main() -> ExitCode {
                 &output.endpoint,
                 output.start_height,
                 output.end_height,
+                &output.end_block_hash,
                 output.transparent_gap_limit,
                 &output.payments,
             ) {
@@ -211,15 +228,18 @@ mod tests {
 
     use zcash_keys::keys::UnifiedIncomingViewingKey;
 
-    use crate::keys::{derive_transparent_addresses, inspect_uivk_to_json};
+    use crate::keys::{
+        derive_transparent_address_batch, derive_transparent_addresses, inspect_uivk_to_json,
+    };
     use crate::network::CliNetwork;
     use crate::report::{
         ReportError, export_reports, format_unix_utc, sanitize_csv_cell, verify_report_file,
         verify_report_json,
     };
     use crate::scanner::{
-        DetectedPayment, DetectedPool, ScanOutput, format_zat_as_zec, scan_output_to_json,
-        summarize_payments,
+        CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, ScanOutput,
+        format_zat_as_zec, reconcile_reorg_checkpoint, run_dynamic_gap_batches,
+        scan_output_to_json, summarize_payments,
     };
     use crate::store::{AuditStore, PersistCounts};
 
@@ -349,7 +369,11 @@ mod tests {
             db_path: "zecaudit.db".to_string(),
             start_height: 1,
             end_height: 110,
+            end_block_hash: "11".repeat(32),
             transparent_gap_limit: 20,
+            transparent_addresses_scanned: 40,
+            reorg_detected: false,
+            reorg_rollback_height: None,
             payments,
             summary,
         };
@@ -357,6 +381,8 @@ mod tests {
         let json = scan_output_to_json(&output).expect("serialize scan output");
         assert!(!json.contains("uivk"));
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed["transparent_addresses_scanned"], 40);
+        assert_eq!(parsed["reorg_detected"], false);
         assert_eq!(parsed["summary"]["transparent"]["total_zat"], 25_000_000);
         assert_eq!(parsed["summary"]["sapling"]["total_zat"], 75_000_000);
         assert_eq!(parsed["summary"]["orchard"]["total_zat"], 0);
@@ -373,8 +399,17 @@ mod tests {
         let payments = sample_payments();
 
         // First scan inserts all 3 payments.
+        let block_hash_110 = "ab".repeat(32);
         let run1 = store
-            .record_scan_run("regtest", "http://127.0.0.1:28137", 1, 110, 20, &payments)
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &block_hash_110,
+                20,
+                &payments,
+            )
             .expect("first scan run should succeed");
         assert_eq!(
             run1,
@@ -388,7 +423,15 @@ mod tests {
 
         // Second scan over the same blocks inserts 0 duplicates and counts 3 already_recorded.
         let run2 = store
-            .record_scan_run("regtest", "http://127.0.0.1:28137", 1, 110, 20, &payments)
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &block_hash_110,
+                20,
+                &payments,
+            )
             .expect("second scan run should succeed without duplicate errors");
         assert_eq!(
             run2,
@@ -414,8 +457,17 @@ mod tests {
             classification: "Insufficient information / Unverifiable",
             limitations: "Ironwood (NU6.3) shielded transaction.",
         });
+        let block_hash_111 = "cd".repeat(32);
         let run3 = store
-            .record_scan_run("regtest", "http://127.0.0.1:28137", 1, 111, 20, &extended)
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                111,
+                &block_hash_111,
+                20,
+                &extended,
+            )
             .expect("third scan run should insert only new payment");
         assert_eq!(
             run3,
@@ -436,12 +488,14 @@ mod tests {
         let out_dir = dir.join("reports_out");
 
         let mut store = AuditStore::open(&db_path).expect("open temp db");
+        let end_hash = "ef".repeat(32);
         store
             .record_scan_run(
                 "regtest",
                 "http://127.0.0.1:28137",
                 1,
                 110,
+                &end_hash,
                 20,
                 &sample_payments(),
             )
@@ -501,6 +555,29 @@ mod tests {
             csv_text.is_ascii(),
             "generated CSV audit report must contain strictly English ASCII text"
         );
+
+        // Verify Cryptographic Integrity vs. Data Completeness disclosures, scanned_height_range,
+        // and updated risk classification wording in both JSON and PDF.
+        let report_val: serde_json::Value = serde_json::from_str(&json_text).expect("parse report");
+        assert_eq!(report_val["metadata"]["scanned_height_range"], "1..=110");
+        assert_eq!(report_val["metadata"]["end_block_hash"], end_hash);
+        let integrity_text = report_val["methodology_and_limitations"]["cryptographic_integrity"]
+            .as_str()
+            .expect("cryptographic_integrity field");
+        let completeness_text = report_val["methodology_and_limitations"]["data_completeness"]
+            .as_str()
+            .expect("data_completeness field");
+        assert!(integrity_text.contains("Cryptographic Integrity"));
+        assert!(completeness_text.contains("Data Completeness"));
+        assert!(json_text.contains(CLASSIFICATION_NO_RISK_INDICATORS));
+        assert!(!json_text.contains("No known risk indicators detected"));
+
+        let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_lossy.contains("Cryptographic Integrity"));
+        assert!(pdf_lossy.contains("Data Completeness"));
+        assert!(pdf_lossy.contains("1..=110"));
+        assert!(pdf_lossy.contains("No automated risk flags triggered"));
+        assert!(!pdf_lossy.contains("No known risk indicators detected"));
 
         // Verify deterministic CSV columns, ordering (block_height ASC, txid ASC, pool ASC, output_index ASC), and decimal amounts.
         let mut rdr = csv::Reader::from_reader(csv_text.as_bytes());
@@ -624,5 +701,172 @@ mod tests {
             sanitize_csv_cell("Insufficient information / Unverifiable"),
             "Insufficient information / Unverifiable"
         );
+    }
+
+    #[test]
+    fn dynamic_gap_limit_expands_across_multiple_batches() {
+        let decoded = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("public example UIVK should decode cleanly");
+        assert!(decoded.has_transparent());
+
+        // Simulate on-chain transparent activity at child index 2 (batch 0: 0..20)
+        // and child index 25 (batch 1: 20..40), with batch 2 (40..60) completely empty.
+        let active_indices = [2u32, 25u32];
+        let mut derived_all = Vec::new();
+        let mut batch_starts = Vec::new();
+
+        let total_scanned = run_dynamic_gap_batches(20, |start_idx, batch_size| {
+            batch_starts.push(start_idx);
+            let batch = derive_transparent_address_batch(
+                &decoded,
+                CliNetwork::Regtest,
+                start_idx,
+                batch_size,
+            )
+            .expect("batch derivation should succeed");
+            let end_idx = start_idx + batch_size;
+            let had_activity = active_indices
+                .iter()
+                .any(|&idx| idx >= start_idx && idx < end_idx);
+            derived_all.extend(batch.iter().map(|d| d.encoded.clone()));
+            Ok::<(u32, bool), ()>((batch.len() as u32, had_activity))
+        })
+        .expect("dynamic gap scan should succeed");
+
+        assert_eq!(batch_starts, vec![0, 20, 40]);
+        assert_eq!(total_scanned, 60);
+        assert_eq!(derived_all.len(), 60);
+        let unique: std::collections::HashSet<&String> = derived_all.iter().collect();
+        assert_eq!(
+            unique.len(),
+            60,
+            "all derived addresses across batches must be unique"
+        );
+    }
+
+    #[test]
+    fn reorg_detection_rolls_back_window_and_rescans_without_duplicates() {
+        // Verify backward-compatible migration of a legacy DB missing `end_block_hash`.
+        let dir = temp_test_dir("reorg_rollback");
+        let db_path = dir.join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                "
+                CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL
+                );
+                ",
+            )
+            .expect("create legacy schema");
+        }
+
+        let mut store = AuditStore::open(&db_path).expect("open and migrate legacy db");
+
+        let finalized_payment = DetectedPayment {
+            network: "regtest",
+            txid: "11".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 50_000_000,
+            block_height: 50,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: "Sapling shielded transaction.",
+        };
+        let mut initial_payments = vec![finalized_payment.clone()];
+        initial_payments.extend(sample_payments()); // heights 108, 108, 110
+
+        let old_hash_110 = "aa".repeat(32);
+        let run1 = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &old_hash_110,
+                20,
+                &initial_payments,
+            )
+            .expect("record initial scan");
+        assert_eq!(run1.newly_inserted, 4);
+        assert_eq!(store.donation_count().unwrap(), 4);
+
+        // Matching hash at height 110 -> no reorg detected.
+        let prior = store
+            .latest_scan_run_for_network("regtest")
+            .unwrap()
+            .expect("prior run");
+        let no_reorg =
+            reconcile_reorg_checkpoint(&mut store, "regtest", 10, &prior, Some(&old_hash_110))
+                .expect("check matching hash");
+        assert!(no_reorg.is_none());
+        assert_eq!(store.donation_count().unwrap(), 4);
+
+        // Diverging hash at height 110 -> reorg detected! Rollback window 10 => cutoff height 100.
+        let reorged_hash_110 = "bb".repeat(32);
+        let (rollback_height, rollback_counts) =
+            reconcile_reorg_checkpoint(&mut store, "regtest", 10, &prior, Some(&reorged_hash_110))
+                .expect("rollback should succeed")
+                .expect("reorg must be detected");
+        assert_eq!(rollback_height, 100);
+        // Heights 108, 108, 110 removed; finalized height 50 preserved.
+        assert_eq!(rollback_counts.deleted_donations, 3);
+        assert_eq!(rollback_counts.truncated_scan_runs, 1);
+        assert_eq!(store.donation_count().unwrap(), 1);
+
+        // Rescan after reorg (covering finalized block 50 + new canonical post-reorg block 109)
+        // inserts only the new post-reorg donation with zero duplicates on block 50.
+        let replacement_payment = DetectedPayment {
+            network: "regtest",
+            txid: "99".repeat(32),
+            pool: DetectedPool::Transparent,
+            output_index: 0,
+            amount_zat: 30_000_000,
+            block_height: 109,
+            detected: true,
+            sender_identified: true,
+            classification: CLASSIFICATION_NO_RISK_INDICATORS,
+            limitations: "Transparent inputs are observable on-chain.",
+        };
+        let post_reorg_hash_111 = "cc".repeat(32);
+        let rescan_counts = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                111,
+                &post_reorg_hash_111,
+                20,
+                &[finalized_payment, replacement_payment],
+            )
+            .expect("post-reorg rescan should succeed");
+        assert_eq!(
+            rescan_counts,
+            PersistCounts {
+                newly_inserted: 1,
+                already_recorded: 1,
+            }
+        );
+        assert_eq!(store.donation_count().unwrap(), 2);
+
+        let latest = store
+            .latest_scan_run_for_network("regtest")
+            .unwrap()
+            .expect("latest run");
+        assert_eq!(latest.end_height, 111);
+        assert_eq!(latest.end_block_hash, post_reorg_hash_111);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

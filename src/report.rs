@@ -10,7 +10,10 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::scanner::{DetectedPool, PoolSummary, format_zat_as_zec};
+use crate::scanner::{
+    CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPool, PoolSummary,
+    format_zat_as_zec,
+};
 use crate::store::{AuditStore, StoreError, StoredDonation};
 
 pub const REPORT_SCHEMA_VERSION: &str = "1.0.0";
@@ -25,6 +28,8 @@ pub struct ReportMetadata {
     pub network: String,
     pub start_height: u64,
     pub end_height: u64,
+    pub scanned_height_range: String,
+    pub end_block_hash: String,
     pub transparent_gap_limit: u32,
     pub latest_scan_run_id: i64,
     pub latest_scan_at_utc: String,
@@ -43,6 +48,8 @@ pub struct ClassificationDefinition {
 #[serde(deny_unknown_fields)]
 pub struct MethodologyAndLimitations {
     pub verification_scope: String,
+    pub cryptographic_integrity: String,
+    pub data_completeness: String,
     pub shielded_pool_limitations: String,
     pub classification_definitions: Vec<ClassificationDefinition>,
 }
@@ -286,12 +293,14 @@ pub fn format_unix_utc(secs: u64) -> String {
 
 fn default_methodology() -> MethodologyAndLimitations {
     MethodologyAndLimitations {
-        verification_scope: "All shielded notes across Sapling, Orchard, and Ironwood (NU6.3) were detected locally via trial decryption using a read-only Unified Incoming Viewing Key (UIVK). Transparent p2pkh receiving addresses were derived locally from the UIVK transparent component up to the configured gap limit and queried against the local Zaino gRPC indexer. No seed phrase or spending key was ever requested, and no viewing key material was logged, persisted in SQLite, or transmitted over any network.".to_string(),
+        verification_scope: "All shielded notes across Sapling, Orchard, and Ironwood (NU6.3) were detected locally via trial decryption using a read-only Unified Incoming Viewing Key (UIVK). Transparent external p2pkh receiving addresses (m/44'/133'/account'/0/i) were derived locally in consecutive dynamic gap-limit batches and queried against the local Zaino gRPC indexer until a full empty batch was observed. No seed phrase or spending key was ever requested, and no viewing key material was logged, persisted in SQLite, or transmitted over any network.".to_string(),
+        cryptographic_integrity: "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.".to_string(),
+        data_completeness: "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches.".to_string(),
         shielded_pool_limitations: "Zcash shielded pools (Sapling, Orchard, and Ironwood) cryptographically conceal sender addresses and funding provenance on-chain. An Incoming Viewing Key proves receipt of confirmed funds and exact amounts, but cannot cryptographically identify the sender or source pool for shielded transactions or shielded-to-transparent deshielding outputs. Such transactions are explicitly labeled as 'Insufficient information / Unverifiable' with sender_identified set to false.".to_string(),
         classification_definitions: vec![
             ClassificationDefinition {
-                label: "No known risk indicators detected".to_string(),
-                meaning: "Observable transparent inputs or coinbase origins were inspected with no risk indicators detected in local verification scope; real-world identity still cannot be established from chain data alone.".to_string(),
+                label: CLASSIFICATION_NO_RISK_INDICATORS.to_string(),
+                meaning: "Observable transparent inputs or coinbase origins were inspected with no automated risk flags triggered in local verification scope. This is NOT an AML, KYC, or legal compliance clearance, and real-world identity cannot be established from chain data alone.".to_string(),
             },
             ClassificationDefinition {
                 label: "Potential risk indicators detected".to_string(),
@@ -302,7 +311,7 @@ fn default_methodology() -> MethodologyAndLimitations {
                 meaning: "Observable transparent input data matched a verified high-risk indicator under local screening rules.".to_string(),
             },
             ClassificationDefinition {
-                label: "Insufficient information / Unverifiable".to_string(),
+                label: CLASSIFICATION_UNVERIFIABLE.to_string(),
                 meaning: "Sender address or funding provenance is cryptographically hidden (e.g., Sapling, Orchard, Ironwood, or shielded-funded transparent output) and cannot be verified from viewing keys alone.".to_string(),
             },
         ],
@@ -488,6 +497,7 @@ pub fn build_signed_report(
         .map_err(|_| ReportError::TimeError)?
         .as_secs();
 
+    let scanned_height_range = format!("{}..={}", latest_run.start_height, latest_run.end_height);
     let metadata = ReportMetadata {
         tool_name: env!("CARGO_PKG_NAME").to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -495,6 +505,8 @@ pub fn build_signed_report(
         network: latest_run.network,
         start_height: latest_run.start_height,
         end_height: latest_run.end_height,
+        scanned_height_range,
+        end_block_hash: latest_run.end_block_hash,
         transparent_gap_limit: latest_run.transparent_gap_limit,
         latest_scan_run_id: latest_run.id,
         latest_scan_at_utc: format_unix_utc(latest_run.scanned_at_unix),
@@ -957,18 +969,18 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     );
     layout.add_labeled_value("Network:", &report.metadata.network, false);
     layout.add_labeled_value(
-        "Scanned Block Range:",
-        &format!(
-            "{} to {} (inclusive)",
-            report.metadata.start_height, report.metadata.end_height
-        ),
+        "Scanned Height Range:",
+        &format!("{} (inclusive)", report.metadata.scanned_height_range),
         false,
     );
+    if !report.metadata.end_block_hash.is_empty() {
+        layout.add_labeled_value("End Block Hash:", &report.metadata.end_block_hash, true);
+    }
     layout.add_labeled_value(
         "Transparent Gap Limit:",
         &format!(
-            "{} p2pkh indices (0..{})",
-            report.metadata.transparent_gap_limit, report.metadata.transparent_gap_limit
+            "{} p2pkh indices per dynamic batch",
+            report.metadata.transparent_gap_limit
         ),
         false,
     );
@@ -1197,6 +1209,33 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     layout.y -= 13.0;
     layout.add_wrapped_paragraph(
         &report.methodology_and_limitations.verification_scope,
+        PdfFont::Regular,
+        9.0,
+        94,
+        12.5,
+        (0.18, 0.18, 0.18),
+    );
+
+    layout.ensure_space(20.0);
+    layout.draw_text_at(
+        MARGIN_X,
+        layout.y,
+        PdfFont::Bold,
+        9.5,
+        "Cryptographic Integrity vs. Data Completeness",
+        (0.15, 0.15, 0.15),
+    );
+    layout.y -= 13.0;
+    layout.add_wrapped_paragraph(
+        &report.methodology_and_limitations.cryptographic_integrity,
+        PdfFont::Regular,
+        9.0,
+        94,
+        12.5,
+        (0.18, 0.18, 0.18),
+    );
+    layout.add_wrapped_paragraph(
+        &report.methodology_and_limitations.data_completeness,
         PdfFont::Regular,
         9.0,
         94,
