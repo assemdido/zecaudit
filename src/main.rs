@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 
 use crate::keys::{decode_uivk_file, inspect_uivk_file};
 use crate::network::CliNetwork;
-use crate::report::{export_reports, verify_report_file};
+use crate::report::{VerifyOptions, export_public_key, export_reports, verify_report_file};
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_TRANSPARENT_GAP_LIMIT, connect_and_validate_zaino,
     scan_output_to_json, scan_zaino,
@@ -69,6 +69,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         fetch_memos: bool,
 
+        /// Allow scanning with a height gap after the previous scan's end_height (rejected by default).
+        #[arg(long, default_value_t = false)]
+        allow_gap: bool,
+
         /// Path to the local SQLite database for persisting scan runs and donations.
         #[arg(long, default_value = "zecaudit.db")]
         db: PathBuf,
@@ -97,15 +101,34 @@ enum Commands {
         issuer: Option<String>,
     },
 
-    /// Verify the SHA-256 digest, Ed25519 signature, and optional CSV digest of an audit report.
+    /// Export the Ed25519 public key (hex) from a local signing key file for independent out-of-band distribution.
+    ExportPubkey {
+        /// Path to the existing Ed25519 signing key file.
+        #[arg(long, default_value = ".secrets/signing.key")]
+        key_file: PathBuf,
+
+        /// Output path where the hex-encoded public key will be written.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Verify the SHA-256 digest, Ed25519 signature, and CSV integrity of an audit report.
     VerifyReport {
         /// Path to the signed audit_report.json file.
         #[arg(long)]
         report: PathBuf,
 
-        /// Optional explicit path to audit_report.csv (defaults to sibling audit_report.csv if present).
+        /// Optional explicit path to audit_report.csv (required by default as sibling audit_report.csv unless --json-only is set).
         #[arg(long)]
         csv: Option<PathBuf>,
+
+        /// Skip companion audit_report.csv verification explicitly (otherwise missing CSV fails verification).
+        #[arg(long, default_value_t = false)]
+        json_only: bool,
+
+        /// Expected issuer Ed25519 public key (64-char hex string or path to a file created by 'export-pubkey').
+        #[arg(long, value_name = "HEX_OR_FILE")]
+        expected_pubkey: Option<String>,
     },
 }
 
@@ -133,6 +156,7 @@ async fn main() -> ExitCode {
             gap_limit,
             reorg_window,
             fetch_memos,
+            allow_gap,
             db,
         } => {
             let uivk = match decode_uivk_file(&uivk_file, network) {
@@ -143,13 +167,14 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let mut client = match connect_and_validate_zaino(&endpoint, network).await {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let (mut client, tip_height) =
+                match connect_and_validate_zaino(&endpoint, network, start_height).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
 
             let mut audit_store = match AuditStore::open(&db) {
                 Ok(s) => s,
@@ -166,9 +191,11 @@ async fn main() -> ExitCode {
                 network,
                 &endpoint,
                 start_height,
+                tip_height,
                 gap_limit,
                 reorg_window,
                 fetch_memos,
+                allow_gap,
             )
             .await
             {
@@ -179,7 +206,7 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let persist_counts = match audit_store.record_scan_run(
+            let persist_counts = match audit_store.record_scan_run_with_state(
                 output.network,
                 &output.endpoint,
                 output.start_height,
@@ -187,6 +214,8 @@ async fn main() -> ExitCode {
                 &output.end_block_hash,
                 output.transparent_gap_limit,
                 &output.payments,
+                &output.block_checkpoints,
+                output.max_used_transparent_index,
             ) {
                 Ok(counts) => counts,
                 Err(err) => {
@@ -232,17 +261,44 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::VerifyReport { report, csv } => match verify_report_file(&report, csv.as_deref())
-        {
-            Ok(()) => {
-                println!("VALID");
-                ExitCode::SUCCESS
-            }
+        Commands::ExportPubkey { key_file, out } => match export_public_key(&key_file, &out) {
+            Ok(result) => match serde_json::to_string_pretty(&result) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(_) => {
+                    eprintln!("error: failed to serialize public key export result");
+                    ExitCode::FAILURE
+                }
+            },
             Err(err) => {
-                eprintln!("INVALID: {err}");
+                eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
+        Commands::VerifyReport {
+            report,
+            csv,
+            json_only,
+            expected_pubkey,
+        } => {
+            let options = VerifyOptions {
+                csv_override: csv.as_deref(),
+                json_only,
+                expected_pubkey: expected_pubkey.as_deref(),
+            };
+            match verify_report_file(&report, options) {
+                Ok(_) => {
+                    println!("VALID");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("INVALID: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
@@ -260,17 +316,19 @@ mod tests {
     };
     use crate::network::CliNetwork;
     use crate::report::{
-        ReportError, export_reports, format_unix_utc, sanitize_csv_cell, verify_report_file,
+        ReportError, VerifyOptions, build_signed_report, export_public_key, export_reports,
+        format_unix_utc, load_or_generate_signing_key, sanitize_csv_cell, verify_report_file,
         verify_report_json,
     };
     use crate::scanner::{
         CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus, ScanError,
         ScanOutput, TESTNET_SAPLING_ACTIVATION_HEIGHT, build_grpc_endpoint, format_zat_as_zec,
         is_insecure_remote_endpoint, is_local_host, parse_decrypted_memo,
-        reconcile_reorg_checkpoint, run_dynamic_gap_batches, scan_output_to_json,
-        summarize_payments, validate_lightd_chain_name, validate_lightd_info,
+        resolve_reorg_and_recovery, run_dynamic_gap_batches, run_dynamic_gap_batches_with_floor,
+        scan_output_to_json, summarize_payments, validate_lightd_chain_name, validate_lightd_info,
+        validate_no_scan_gap,
     };
-    use crate::store::{AuditStore, PersistCounts};
+    use crate::store::{AuditStore, PersistCounts, StoreError};
 
     /// Public ZIP-316 / zcash_address documentation example UIVK (not a real wallet secret).
     const EXAMPLE_MAINNET_UIVK: &str = "uivk1djetqg3fws7y7qu5tekynvcdhz69gsyq07ewvppmzxdqhpfzdgmx8urnkqzv7ylz78ez43ux266pqjhecd59fzhn7wpe6zarnzh804hjtkyad25ryqla5pnc8p5wdl3phj9fczhz64zprun3ux7y9jc08567xryumuz59rjmg4uuflpjqwnq0j0tzce0x74t4tv3gfjq7nczkawxy6y7hse733ae3vw7qfjd0ss0pytvezxp42p6rrpzeh6t2zrz7zpjk0xhngcm6gwdppxs58jkx56gsfflugehf5vjlmu7vj3393gj6u37wenavtqyhdvcdeaj86s6jczl4zq";
@@ -412,6 +470,8 @@ mod tests {
             reorg_rollback_height: None,
             payments,
             summary,
+            block_checkpoints: Vec::new(),
+            max_used_transparent_index: None,
         };
 
         let json = scan_output_to_json(&output).expect("serialize scan output");
@@ -571,10 +631,23 @@ mod tests {
         let pdf_path = out_dir.join("audit_report.pdf");
 
         // Verify unmodified signed JSON report and sibling CSV succeed.
-        verify_report_file(&json_path, None)
-            .expect("unmodified report and sibling CSV must verify as VALID");
-        verify_report_file(&json_path, Some(&csv_path))
-            .expect("explicit --csv verification must succeed");
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&export1.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("unmodified report and sibling CSV must verify as VALID");
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                csv_override: Some(&csv_path),
+                expected_pubkey: Some(&export1.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("explicit --csv verification must succeed");
 
         // Check PDF header/trailer and verify private signing key never appears in JSON, CSV, or PDF.
         let priv_key_hex = fs::read_to_string(&key_path)
@@ -716,13 +789,26 @@ mod tests {
         let tampered_csv = csv_text.replacen("0.25000000", "0.25000001", 1);
         fs::write(&tampered_csv_path, &tampered_csv).expect("write tampered csv");
         assert!(matches!(
-            verify_report_file(&json_path, Some(&tampered_csv_path)),
+            verify_report_file(
+                &json_path,
+                VerifyOptions {
+                    csv_override: Some(&tampered_csv_path),
+                    expected_pubkey: Some(&export1.public_key_hex),
+                    ..Default::default()
+                },
+            ),
             Err(ReportError::CsvHashMismatch)
         ));
         // Overwriting sibling audit_report.csv must also be caught automatically without --csv.
         fs::write(&csv_path, &tampered_csv).expect("overwrite sibling csv");
         assert!(matches!(
-            verify_report_file(&json_path, None),
+            verify_report_file(
+                &json_path,
+                VerifyOptions {
+                    expected_pubkey: Some(&export1.public_key_hex),
+                    ..Default::default()
+                },
+            ),
             Err(ReportError::CsvHashMismatch)
         ));
 
@@ -787,8 +873,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reorg_detection_rolls_back_window_and_rescans_without_duplicates() {
+    #[tokio::test]
+    async fn reorg_detection_rolls_back_window_and_rescans_without_duplicates() {
         // Verify backward-compatible migration of a legacy DB missing `end_block_hash`.
         let dir = temp_test_dir("reorg_rollback");
         let db_path = dir.join("legacy.db");
@@ -848,30 +934,46 @@ mod tests {
         assert_eq!(store.donation_count().unwrap(), 4);
 
         // Matching hash at height 110 -> no reorg detected.
-        let prior = store
-            .latest_scan_run_for_network("regtest")
-            .unwrap()
-            .expect("prior run");
-        let no_reorg =
-            reconcile_reorg_checkpoint(&mut store, "regtest", 10, &prior, Some(&old_hash_110))
-                .expect("check matching hash");
+        let no_reorg = resolve_reorg_and_recovery(&mut store, "regtest", 110, 10, {
+            let expected = old_hash_110.clone();
+            move |_| {
+                let h = expected.clone();
+                async move { Ok(Some(h)) }
+            }
+        })
+        .await
+        .expect("check matching hash");
         assert!(no_reorg.is_none());
         assert_eq!(store.donation_count().unwrap(), 4);
 
         // Diverging hash at height 110 -> reorg detected! Rollback window 10 => cutoff height 100.
         let reorged_hash_110 = "bb".repeat(32);
         let (rollback_height, rollback_counts) =
-            reconcile_reorg_checkpoint(&mut store, "regtest", 10, &prior, Some(&reorged_hash_110))
-                .expect("rollback should succeed")
-                .expect("reorg must be detected");
+            resolve_reorg_and_recovery(&mut store, "regtest", 110, 10, {
+                let h = reorged_hash_110.clone();
+                move |_| {
+                    let v = h.clone();
+                    async move { Ok(Some(v)) }
+                }
+            })
+            .await
+            .expect("rollback should succeed")
+            .expect("reorg must be detected");
         assert_eq!(rollback_height, 100);
         // Heights 108, 108, 110 removed; finalized height 50 preserved.
         assert_eq!(rollback_counts.deleted_donations, 3);
         assert_eq!(rollback_counts.truncated_scan_runs, 1);
         assert_eq!(store.donation_count().unwrap(), 1);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            Some(100)
+        );
 
         // Rescan after reorg (covering finalized block 50 + new canonical post-reorg block 109)
-        // inserts only the new post-reorg donation with zero duplicates on block 50.
+        // inserts only the new post-reorg donation with zero duplicates on block 50 and clears pending_rollback_height.
         let replacement_payment = DetectedPayment {
             network: "regtest",
             txid: "99".repeat(32),
@@ -906,6 +1008,13 @@ mod tests {
             }
         );
         assert_eq!(store.donation_count().unwrap(), 2);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
 
         let latest = store
             .latest_scan_run_for_network("regtest")
@@ -1019,7 +1128,14 @@ mod tests {
         let redacted_json_path = out_redacted.join("audit_report.json");
         let redacted_csv_path = out_redacted.join("audit_report.csv");
         let redacted_pdf_path = out_redacted.join("audit_report.pdf");
-        verify_report_file(&redacted_json_path, None).expect("redacted report must verify VALID");
+        verify_report_file(
+            &redacted_json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&exp_redacted.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("redacted report must verify VALID");
 
         let redacted_json = fs::read_to_string(&redacted_json_path).expect("read redacted json");
         let redacted_csv = fs::read_to_string(&redacted_csv_path).expect("read redacted csv");
@@ -1051,7 +1167,14 @@ mod tests {
         let disclosed_json_path = out_disclosed.join("audit_report.json");
         let disclosed_csv_path = out_disclosed.join("audit_report.csv");
         let disclosed_pdf_path = out_disclosed.join("audit_report.pdf");
-        verify_report_file(&disclosed_json_path, None).expect("disclosed report must verify VALID");
+        verify_report_file(
+            &disclosed_json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&exp_disclosed.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("disclosed report must verify VALID");
 
         let disclosed_json = fs::read_to_string(&disclosed_json_path).expect("read disclosed json");
         let disclosed_csv = fs::read_to_string(&disclosed_csv_path).expect("read disclosed csv");
@@ -1099,7 +1222,13 @@ mod tests {
         let tampered_csv = disclosed_csv.replacen("Receipt", "Tampered", 1);
         fs::write(&disclosed_csv_path, &tampered_csv).expect("overwrite csv");
         assert!(matches!(
-            verify_report_file(&disclosed_json_path, None),
+            verify_report_file(
+                &disclosed_json_path,
+                VerifyOptions {
+                    expected_pubkey: Some(&exp_disclosed.public_key_hex),
+                    ..Default::default()
+                },
+            ),
             Err(ReportError::CsvHashMismatch)
         ));
 
@@ -1143,7 +1272,14 @@ mod tests {
 
         let json_path = out_with_issuer.join("audit_report.json");
         let pdf_path = out_with_issuer.join("audit_report.pdf");
-        verify_report_file(&json_path, None).expect("report with issuer must verify VALID");
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&export_with.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("report with issuer must verify VALID");
 
         let json_text = fs::read_to_string(&json_path).expect("read json");
         let pdf_bytes = fs::read(&pdf_path).expect("read pdf");
@@ -1187,8 +1323,14 @@ mod tests {
         let parsed_no_issuer: serde_json::Value =
             serde_json::from_str(&no_issuer_json).expect("parse json");
         assert!(parsed_no_issuer["metadata"].get("issuer").is_none());
-        verify_report_file(&no_issuer_json_path, None)
-            .expect("report without issuer must verify VALID");
+        verify_report_file(
+            &no_issuer_json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&export_without.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("report without issuer must verify VALID");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1362,5 +1504,405 @@ mod tests {
             "http://remote-regtest.example:28137",
             CliNetwork::Regtest
         ));
+    }
+
+    #[test]
+    fn verify_report_requires_csv_unless_json_only_and_enforces_expected_pubkey() {
+        let dir = temp_test_dir("p0_verify_hardening");
+        let db_path = dir.join("verify.db");
+        let issuer_key_path = dir.join(".secrets").join("issuer.key");
+        let attacker_key_path = dir.join(".secrets").join("attacker.key");
+        let pubkey_file = dir.join("issuer.pub");
+        let out_dir = dir.join("reports_out");
+        let forged_dir = dir.join("forged_out");
+
+        let mut store = AuditStore::open(&db_path).expect("open db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &"aa".repeat(32),
+                20,
+                &sample_payments(),
+            )
+            .expect("record scan");
+        drop(store);
+
+        let exported = export_reports(
+            &db_path,
+            &issuer_key_path,
+            &out_dir,
+            false,
+            Some("Official Issuer"),
+        )
+        .expect("export official report");
+
+        // Export public key cleanly to file and confirm private key bytes are never written.
+        let pk_res = export_public_key(&issuer_key_path, &pubkey_file).expect("export pubkey");
+        assert_eq!(pk_res.public_key_hex, exported.public_key_hex);
+        let pubkey_file_text = fs::read_to_string(&pubkey_file).expect("read pubkey file");
+        assert_eq!(pubkey_file_text.trim(), exported.public_key_hex);
+        let priv_hex = fs::read_to_string(&issuer_key_path).expect("read priv");
+        assert!(!pubkey_file_text.contains(priv_hex.trim()));
+
+        let json_path = out_dir.join("audit_report.json");
+        let csv_path = out_dir.join("audit_report.csv");
+
+        // Verify pinning with both raw hex and exported pubkey file succeeds.
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&exported.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("raw hex expected-pubkey must verify VALID");
+        let pubkey_path_str = pubkey_file.display().to_string();
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&pubkey_path_str),
+                ..Default::default()
+            },
+        )
+        .expect("file expected-pubkey must verify VALID");
+
+        // Deleting audit_report.csv MUST fail with CsvFileMissing unless --json-only is set.
+        fs::remove_file(&csv_path).expect("delete csv");
+        assert!(matches!(
+            verify_report_file(
+                &json_path,
+                VerifyOptions {
+                    expected_pubkey: Some(&exported.public_key_hex),
+                    ..Default::default()
+                },
+            ),
+            Err(ReportError::CsvFileMissing(_))
+        ));
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                json_only: true,
+                expected_pubkey: Some(&exported.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("--json-only must allow verifying JSON without companion CSV");
+
+        // Attacker re-signs a forged report with their own Ed25519 key -> must fail PublicKeyMismatch!
+        let forged = export_reports(
+            &db_path,
+            &attacker_key_path,
+            &forged_dir,
+            false,
+            Some("Forged Issuer"),
+        )
+        .expect("export forged report");
+        assert_ne!(forged.public_key_hex, exported.public_key_hex);
+        let forged_json = forged_dir.join("audit_report.json");
+        assert!(matches!(
+            verify_report_file(
+                &forged_json,
+                VerifyOptions {
+                    expected_pubkey: Some(&pubkey_path_str),
+                    ..Default::default()
+                },
+            ),
+            Err(ReportError::PublicKeyMismatch { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deep_reorg_walks_back_past_window_to_common_ancestor() {
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+
+        // Build checkpoints for blocks 1..=110 on original chain A.
+        let checkpoints: Vec<(u64, String)> = (1u64..=110)
+            .map(|h| (h, format!("chainA_{h:058}")))
+            .collect();
+        let hash_110 = checkpoints.last().unwrap().1.clone();
+
+        let make_pay = |tx_byte: &str, height: u64| DetectedPayment {
+            network: "regtest",
+            txid: tx_byte.repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 10_000_000,
+            block_height: height,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: "Sapling shielded transaction.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+
+        let payments = vec![
+            make_pay("11", 85),  // finalized ancestor (below fork)
+            make_pay("22", 94),  // orphaned in deep reorg (beyond 10-block window!)
+            make_pay("33", 108), // orphaned in shallow window
+        ];
+
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &hash_110,
+                20,
+                &payments,
+                &checkpoints,
+                None,
+            )
+            .expect("record initial chain A scan");
+        assert_eq!(store.donation_count().unwrap(), 3);
+
+        // Simulate a 19-block deep reorg: blocks 1..=91 match chain A, blocks 92..=110 diverged to chain B.
+        // With reorg_window = 10, initial anchor 99 diverges, forcing backward walk until common ancestor <= 91!
+        let (rollback_height, counts) =
+            resolve_reorg_and_recovery(&mut store, "regtest", 110, 10, |h| async move {
+                if h <= 91 {
+                    Ok(Some(format!("chainA_{h:058}")))
+                } else {
+                    Ok(Some(format!("chainB_{h:058}")))
+                }
+            })
+            .await
+            .expect("deep reorg rollback must succeed")
+            .expect("deep reorg must be detected");
+
+        assert!(
+            rollback_height <= 92,
+            "deep reorg must walk back past 10-block window (got {rollback_height})"
+        );
+        // Both height 94 (deep orphan) and height 108 (shallow orphan) must be removed; height 85 kept!
+        assert_eq!(counts.deleted_donations, 2);
+        assert_eq!(store.donation_count().unwrap(), 1);
+        let remaining = store.list_donations("regtest").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].block_height, 85);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            Some(rollback_height)
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_rollback_recovers_automatically_and_shorter_tip_never_corrupts_db() {
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+
+        let checkpoints: Vec<(u64, String)> = (1u64..=110)
+            .map(|h| (h, format!("canon_{h:059}")))
+            .collect();
+        let hash_110 = checkpoints.last().unwrap().1.clone();
+
+        let finalized = DetectedPayment {
+            network: "regtest",
+            txid: "11".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 50_000_000,
+            block_height: 50,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: "Sapling shielded transaction.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+        let mut initial = vec![finalized.clone()];
+        initial.extend(sample_payments()); // 108, 108, 110
+
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &hash_110,
+                20,
+                &initial,
+                &checkpoints,
+                None,
+            )
+            .expect("record scan 1");
+
+        // 1. Trigger rollback and simulate crash BEFORE record_scan_run_with_state completes.
+        let (rb1, _) = resolve_reorg_and_recovery(&mut store, "regtest", 110, 10, |h| async move {
+            if h < 105 {
+                Ok(Some(format!("canon_{h:059}")))
+            } else {
+                Ok(Some(format!("fork_{h:060}")))
+            }
+        })
+        .await
+        .expect("rollback 1")
+        .expect("reorg detected");
+        assert_eq!(rb1, 100);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            Some(100)
+        );
+
+        // Next run after crash MUST still detect pending_rollback_height == 100 and recover automatically!
+        let (rb_recover, _) =
+            resolve_reorg_and_recovery(&mut store, "regtest", 112, 10, |h| async move {
+                if h < 105 {
+                    Ok(Some(format!("canon_{h:059}")))
+                } else {
+                    Ok(Some(format!("fork_{h:060}")))
+                }
+            })
+            .await
+            .expect("recovery check")
+            .expect("interrupted rollback must trigger recovery");
+        assert_eq!(rb_recover, 100);
+
+        // Completing the rescan clears pending_rollback_height atomically.
+        let post_checkpoints: Vec<(u64, String)> = (100u64..=112)
+            .map(|h| (h, format!("fork_{h:060}")))
+            .collect();
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                100,
+                112,
+                &post_checkpoints.last().unwrap().1,
+                20,
+                &[],
+                &post_checkpoints,
+                None,
+            )
+            .expect("commit recovery scan");
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+
+        // 2. Chain tip shorter than stored end_height (tip=92 < stored=112) rolls back cleanly to <= 92.
+        let (rb_short, _) =
+            resolve_reorg_and_recovery(&mut store, "regtest", 92, 10, |h| async move {
+                Ok(Some(format!("canon_{h:059}")))
+            })
+            .await
+            .expect("shorter tip rollback")
+            .expect("shorter tip must trigger rollback");
+        assert!(rb_short <= 92);
+
+        // 3. Store strictly refuses writing any scan_runs row with start_height > end_height.
+        let invalid = store.record_scan_run_with_state(
+            "regtest",
+            "http://127.0.0.1:28137",
+            200,
+            92,
+            &format!("canon_{:059}", 92),
+            20,
+            &[],
+            &[],
+            None,
+        );
+        assert!(matches!(
+            invalid,
+            Err(StoreError::InvalidHeightRange {
+                start_height: 200,
+                end_height: 92,
+            })
+        ));
+    }
+
+    #[test]
+    fn cumulative_scanned_height_range_and_scan_gap_rejection() {
+        let dir = temp_test_dir("p0_cumulative_gap");
+        let db_path = dir.join("cum.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+
+        let mut store = AuditStore::open(&db_path).expect("open db");
+        // Run 1: blocks 1..=110
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &"aa".repeat(32),
+                20,
+                &sample_payments(),
+            )
+            .expect("run 1");
+
+        // Gap validation: contiguous 111 allowed; gap 150 rejected unless allow_gap=true.
+        assert!(validate_no_scan_gap(Some(110), 111, false).is_ok());
+        assert!(validate_no_scan_gap(Some(110), 100, false).is_ok());
+        assert!(matches!(
+            validate_no_scan_gap(Some(110), 150, false),
+            Err(ScanError::ScanRangeGap {
+                prior_end_height: 110,
+                requested_start_height: 150,
+            })
+        ));
+        assert!(validate_no_scan_gap(Some(110), 150, true).is_ok());
+
+        // Run 2: incremental scan 111..=120
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                111,
+                120,
+                &"bb".repeat(32),
+                20,
+                &[],
+            )
+            .expect("run 2");
+
+        let (signing_key, _) = load_or_generate_signing_key(&key_path).expect("signing key");
+        let (report, _) =
+            build_signed_report(&store, &signing_key, false, None).expect("build report");
+        assert_eq!(report.metadata.start_height, 1);
+        assert_eq!(report.metadata.end_height, 120);
+        assert_eq!(report.metadata.scanned_height_range, "1..=120");
+        assert_eq!(report.metadata.total_scan_runs, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_dynamic_gap_limit_advances_past_earlier_batches() {
+        // Simulate an incremental scan (--start-height 111) where batch 0 (0..20) has NO new
+        // activity in 111..=115, but prior SQLite state recorded max_used_transparent_index = 2
+        // (from an earlier scan) AND a new donation arrives at child index 22 (batch 1).
+        let new_activity_indices = [22u32];
+        let mut batches_visited = Vec::new();
+
+        let total_scanned =
+            run_dynamic_gap_batches_with_floor(20, Some(2), |batch_start, gap_limit| {
+                batches_visited.push(batch_start);
+                let batch_end = batch_start + gap_limit;
+                let had_activity = new_activity_indices
+                    .iter()
+                    .any(|&idx| idx >= batch_start && idx < batch_end);
+                Ok::<(u32, bool), ()>((gap_limit, had_activity))
+            })
+            .expect("incremental dynamic gap scan");
+
+        // Must NOT stop at batch 0; must scan batch 0 (0..20), batch 1 (20..40, finds index 22),
+        // and batch 2 (40..60, empty trailing gap).
+        assert_eq!(batches_visited, vec![0, 20, 40]);
+        assert_eq!(total_scanned, 60);
     }
 }

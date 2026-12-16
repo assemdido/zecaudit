@@ -9,6 +9,7 @@ use zcash_keys::keys::UnifiedIncomingViewingKey;
 use zcash_protocol::consensus::Parameters;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
+use zeroize::Zeroizing;
 
 use crate::network::{CliNetwork, network_type_label};
 
@@ -91,11 +92,12 @@ pub fn decode_uivk_str(
 }
 
 /// Reads and decodes a UIVK file locally without leaking key material.
+/// Raw file contents are wrapped in `Zeroizing<String>` and cleared on drop.
 pub fn decode_uivk_file(
     path: &Path,
     expected_network: CliNetwork,
 ) -> Result<UnifiedIncomingViewingKey, KeyError> {
-    let raw_key = fs::read_to_string(path).map_err(|_| KeyError::ReadFileFailed)?;
+    let raw_key = Zeroizing::new(fs::read_to_string(path).map_err(|_| KeyError::ReadFileFailed)?);
     decode_uivk_str(&raw_key, expected_network)
 }
 
@@ -123,7 +125,7 @@ pub fn inspect_uivk_to_json(
 }
 
 pub fn inspect_uivk_file(path: &Path, expected_network: CliNetwork) -> Result<String, KeyError> {
-    let raw_key = fs::read_to_string(path).map_err(|_| KeyError::ReadFileFailed)?;
+    let raw_key = Zeroizing::new(fs::read_to_string(path).map_err(|_| KeyError::ReadFileFailed)?);
     inspect_uivk_to_json(&raw_key, expected_network)
 }
 

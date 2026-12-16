@@ -25,7 +25,7 @@ Organizations accepting Zcash donations across Transparent, Sapling, Orchard, an
 ZecAudit enforces the following security invariants by design:
 
 - **Zero Spending Authority Required:** ZecAudit never requests, reads, or accepts seed phrases, mnemonic words, or spending keys (`USK`). It operates exclusively with read-only Unified Incoming Viewing Keys (`UIVK`, ZIP-316).
-- **Local-Only Key Handling:** UIVK files are read strictly in local memory for trial decryption and transparent child address derivation. Viewing keys are never transmitted over gRPC or HTTP, never written to stdout/stderr/logs, never stored in SQLite, and never embedded in exported JSON or PDF reports.
+- **Local-Only Key Handling & Memory Zeroization:** UIVK and Ed25519 private key files are read strictly in local memory inside `zeroize::Zeroizing` buffers (with `ed25519-dalek`'s `zeroize` feature enabled) so secret material is wiped on drop. Viewing keys are never transmitted over gRPC or HTTP, never written to stdout/stderr/logs, never stored in SQLite, and never embedded in exported JSON or PDF reports.
 - **Sanitized Error Paths:** Key decoding errors are mapped to static, sanitized messages so malformed inputs cannot echo raw key bytes to terminal logs.
 - **Strict File Permissions for Signing Keys:** When `export-report` generates a new Ed25519 signing keypair, the parent directory is configured with mode `0700` and the private signing key file is created with mode `0600` (`chmod 600`) on Unix systems.
 - **Honest Risk & Attribution Classifications:** Every detected payment separates verifiable facts from unverifiable shielded provenance using four explicit classifications:
@@ -69,7 +69,7 @@ flowchart LR
 
 ### Transport Security (TLS) and Chain Validation (`GetLightdInfo`)
 
-- **Pure-Rust WebPKI TLS (`https://`):** ZecAudit enables `tonic` with `tls-ring` and `tls-webpki-roots` (zero external OpenSSL system dependencies). Any `--endpoint` beginning with `https://` automatically configures `ClientTlsConfig::new().with_webpki_roots()`, while plaintext `http://` remains supported for local nodes (`127.0.0.1`, `localhost`, `[::1]`, or private LAN addresses).
+- **Pure-Rust WebPKI TLS (`https://`):** ZecAudit enables `tonic` with `tls-ring` and `tls-webpki-roots` (zero external OpenSSL system dependencies), a 64 MiB gRPC decoding limit (`max_decoding_message_size`), and bounded connect (`15s`) and request (`60s`) timeouts. Any `--endpoint` beginning with `https://` automatically configures `ClientTlsConfig::new().with_webpki_roots()`, while plaintext `http://` remains supported for local nodes (`127.0.0.1`, `localhost`, `[::1]`, or private LAN addresses).
 - **Unencrypted Remote Warning:** If a non-local `http://` endpoint is supplied with `--network mainnet` or `--network testnet`, ZecAudit writes a clear warning to `stderr` (keeping `stdout` valid JSON) recommending `https://`.
 - **Automatic `GetLightdInfo` Chain Guard:** Before opening SQLite or issuing block/transaction queries, ZecAudit calls `GetLightdInfo` and validates `chain_name`:
   - `--network mainnet`: accepts only `main` or `mainnet`.
@@ -82,7 +82,8 @@ flowchart LR
 - Uses `rusqlite` with the `bundled` feature (zero external SQLite system dependencies).
 - Persists `scan_runs` (including `end_height` and `end_block_hash`, with automatic backward-compatible schema migration for existing databases) and `donations` inside atomic SQLite transactions with a `UNIQUE(network, txid, pool, output_index)` constraint.
 - Re-scanning overlapping block ranges is strictly idempotent: existing payments are counted under `already_recorded` and never duplicated.
-- **Reorg Detection & Atomic Rollback:** Before scanning, ZecAudit verifies the canonical chain hash at the previous scan's `end_height` via Zaino (`GetBlock`). If the block hash diverges from the stored `end_block_hash`, ZecAudit atomically rolls back donations and scan watermarks within `--reorg-window` (default `10` blocks) while preserving earlier finalized donations, then automatically rescans the rolled-back range.
+- **Reorg Detection, Deep Common-Ancestor Walk & Crash Recovery:** Before scanning, ZecAudit verifies the canonical chain hash at the previous scan's `end_height` via Zaino (`GetBlock`). If the block hash diverges or the chain tip is shorter than the stored watermark, ZecAudit walks backwards verifying stored ancestor `block_checkpoints` until the true common ancestor is confirmed (handling reorgs deeper than `--reorg-window`), persists `pending_rollback_height` atomically in `network_state`, rolls back stale records, and clears `pending_rollback_height` only after the post-reorg rescan commits a fresh canonical `end_block_hash`. Interrupted rollbacks recover automatically on the next run.
+- **Scan Contiguity & Cumulative Coverage:** `--start-height > chain_tip` is rejected before opening SQLite, and gaps (`--start-height > prior_end_height + 1`) are rejected unless `--allow-gap` is explicitly passed. Exported reports compute cumulative `scanned_height_range` (`min(start_height)..=max(end_height)`) across all valid runs for the network.
 
 ### Cryptographic Report Integrity vs. Data Completeness, CSV Ledger, and Pure-Rust PDF
 
@@ -131,18 +132,18 @@ cargo test
 cargo build --release
 ```
 
-All 14 unit and integration tests verify:
-- Zero key leakage in `inspect-key` outputs and error messages.
-- `https://` WebPKI TLS endpoint configuration, local `http://` handling, invalid scheme rejection, and non-local plaintext `http://` detection on Testnet/Mainnet.
+All 19 unit and integration tests verify:
+- Zero key leakage in `inspect-key` outputs and error messages, plus `zeroize` buffer handling for UIVK and Ed25519 keys.
+- `https://` WebPKI TLS endpoint configuration (with 64 MiB decoding limit and connect/request timeouts), local `http://` handling, invalid scheme rejection, and non-local plaintext `http://` detection on Testnet/Mainnet.
 - `GetLightdInfo` `chain_name` validation across `mainnet`, `testnet`, and `regtest`, rejecting cross-network mismatches before database access.
-- Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches, and fixed-point ZEC formatting.
-- Scan JSON summary contract (`transparent_addresses_scanned`, `fetch_memos`, `reorg_detected`, pool summaries).
-- SQLite rescan idempotency (zero duplicate rows across repeated scans).
-- Reorg detection (`end_block_hash` mismatch), legacy schema migration, atomic `--reorg-window` rollback preserving finalized donations, and duplicate-free post-reorg rescan.
+- Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches (including incremental scans with prior SQLite high-water state), and fixed-point ZEC formatting.
+- Scan JSON summary contract (`transparent_addresses_scanned`, `fetch_memos`, `reorg_detected`, pool summaries), cumulative `scanned_height_range`, and `--allow-gap` gap protection.
+- SQLite rescan idempotency (zero duplicate rows across repeated scans) and rejection of inverted height ranges (`start_height > end_height`).
+- Shallow and deep (> `--reorg-window`) reorg common-ancestor resolution, interrupted rollback recovery (`pending_rollback_height`), shorter chain tip handling, and legacy schema migration.
 - ZIP-302 memo parsing across `Memo::Empty`, `Memo::Text` (with control-character sanitization), `Memo::Arbitrary`, and invalid UTF-8 (`binary_or_non_utf8`).
 - Selective memo disclosure (`--include-memos` redacted by default vs. opt-in disclosure across JSON, CSV, and PDF) with formula-injection neutralization and WinAnsi-safe PDF rendering.
 - Optional report `--issuer` metadata inclusion in signed JSON and PDF header (Type1-safe sanitization), backward compatibility when omitted, and tamper detection when modified or removed.
-- Ed25519 key generation (`chmod 600`), deterministic JSON/CSV/PDF export, Cryptographic Integrity vs. Data Completeness disclosures, updated risk classification text, valid signature verification, and tamper detection across JSON amounts, text fields, signatures, injected fields, and CSV cells.
+- Ed25519 key generation (`chmod 600`), standalone `export-pubkey`, mandatory `csv_sha256` verification (rejecting deleted CSV unless `--json-only` is set), `--expected-pubkey` pinning (rejecting attacker re-signed reports), deterministic JSON/CSV/PDF export, Cryptographic Integrity vs. Data Completeness disclosures, and tamper detection across JSON amounts, text fields, signatures, injected fields, and CSV cells.
 - CSV formula injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
 ---
@@ -338,30 +339,53 @@ Example output (with `--issuer` and `--include-memos`):
 }
 ```
 
-### 4. Verify a Signed Report and CSV Ledger Offline (`verify-report`)
+### 4. Export Issuer Public Key (`export-pubkey`) and Verify Reports Offline (`verify-report`)
 
-Recomputes the canonical payload SHA-256 digest, verifies the Ed25519 signature offline, and validates `csv_sha256` against the sibling `audit_report.csv` (or an explicit `--csv <PATH>`):
+Publish your Ed25519 public key independently (e.g., on your organization's website or GitHub repository) so auditors can pin the official signing key with `--expected-pubkey`:
 
 ```bash
-zecaudit verify-report --report ./reports_out/audit_report.json
-# Or verify against an explicit CSV file path:
-zecaudit verify-report \
-  --report ./reports_out/audit_report.json \
-  --csv ./reports_out/audit_report.csv
+zecaudit export-pubkey \
+  --key-file .secrets/signing.key \
+  --out ./issuer_signing.pub
 ```
 
-Output on an unmodified report and CSV (exit code `0`):
+`verify-report` recomputes the canonical payload SHA-256 digest, verifies the Ed25519 signature strictly, pins `public_key_hex` against `--expected-pubkey <HEX_OR_FILE>` (warning on `stderr` if omitted), and **requires** companion `audit_report.csv` verification whenever `csv_sha256` is present (failing with `CsvFileMissing` if deleted unless `--json-only` is explicitly passed):
+
+```bash
+# Recommended: verify JSON + sibling CSV pinned against the issuer's published public key file
+zecaudit verify-report \
+  --report ./reports_out/audit_report.json \
+  --expected-pubkey ./issuer_signing.pub
+
+# Or pin using a raw 64-char hex public key and explicit CSV path:
+zecaudit verify-report \
+  --report ./reports_out/audit_report.json \
+  --csv ./reports_out/audit_report.csv \
+  --expected-pubkey b519b97dc6a3c0301f7a5162a19eb52fd06a4707aa98579610ea32c234fab0e6
+
+# Explicitly skip companion CSV verification when verifying JSON standalone:
+zecaudit verify-report \
+  --report ./reports_out/audit_report.json \
+  --expected-pubkey ./issuer_signing.pub \
+  --json-only
+```
+
+Output on an unmodified report and CSV signed by the pinned public key (exit code `0`):
 
 ```text
 VALID
 ```
 
-Output if any byte of the JSON payload or any cell of `audit_report.csv` is modified (non-zero exit code `1`):
+Output if the report, CSV, or signing key fails verification (non-zero exit code `1`):
 
 ```text
 INVALID: SHA-256 payload digest mismatch (report content was modified)
 # or:
 INVALID: SHA-256 CSV digest mismatch (audit_report.csv was modified)
+# or:
+INVALID: signed report includes csv_sha256, but companion CSV file was not found at './reports_out/audit_report.csv' (pass --csv <PATH> or --json-only explicitly)
+# or:
+INVALID: Ed25519 public key mismatch: expected '...', but report was signed by '...'
 ```
 
 ---
@@ -380,12 +404,12 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
 ## Roadmap
 
-- **Current Release (v0.1.0):**
-  - **Mainnet, Testnet, and Regtest Support:** Pure-Rust WebPKI TLS (`https://` via `tonic` `tls-ring` + `tls-webpki-roots`), remote plaintext warnings on `stderr`, and pre-scan `GetLightdInfo` `chain_name` validation before database access.
-  - Local ZIP-316 UIVK inspection and Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`).
-  - Zaino / Lightwalletd gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3) with opt-in local encrypted memo decryption (`--fetch-memos`) for detected shielded transactions.
-  - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence, backward-compatible migrations, and automatic reorg checkpoint detection & atomic rollback (`--reorg-window`).
-  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with optional signed `--issuer` metadata, selective memo disclosure (`--include-memos`), and explicit Cryptographic Integrity vs. Data Completeness disclosures.
+- **Current Release (v0.1.1):**
+  - **Mainnet, Testnet, and Regtest Support:** Pure-Rust WebPKI TLS (`https://` via `tonic` `tls-ring` + `tls-webpki-roots`), 64 MiB gRPC decoding limit with connect/request timeouts, remote plaintext warnings on `stderr`, and pre-scan `GetLightdInfo` + chain-tip height validation before database access.
+  - Local ZIP-316 UIVK inspection with `zeroize` secret memory clearing and full-history + high-water Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`).
+  - Zaino / Lightwalletd gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3) with opt-in local encrypted memo decryption (`--fetch-memos`) and scan-gap protection (`--allow-gap`).
+  - Idempotent local SQLite storage (`donations`, `scan_runs`, `block_checkpoints`, `network_state`) with zero key persistence, deep common-ancestor reorg rollback, crash-safe `pending_rollback_height` recovery, and cumulative `scanned_height_range` reporting.
+  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with mandatory `csv_sha256` verification unless `--json-only`), standalone `export-pubkey` and `--expected-pubkey` pinning, and pure-Rust PDF audit reports with optional signed `--issuer` metadata and selective memo disclosure (`--include-memos`).
 - **Next Technical Milestones:**
   - **UFVK Support:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation and net balance verification.
   - **Pluggable Local Screening:** Local-only screening list hooks for observable transparent inputs with zero external API telemetry, plus reproducible release binaries for Linux, macOS, and Windows.

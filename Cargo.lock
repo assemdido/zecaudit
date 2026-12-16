@@ -3081,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "zecaudit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "csv",
@@ -3104,6 +3104,7 @@ dependencies = [
  "zcash_primitives",
  "zcash_protocol",
  "zcash_transparent",
+ "zeroize",
 ]
 
 [[package]]

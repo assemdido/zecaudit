@@ -1,6 +1,6 @@
 [package]
 name = "zecaudit"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Local-first verifiable donation accounting and selective disclosure CLI for Zcash"
@@ -8,7 +8,7 @@ description = "Local-first verifiable donation accounting and selective disclosu
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 csv = "1"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 hex = "0.4"
 orchard = "0.15"
 pdf-writer = "0.14"
@@ -27,3 +27,4 @@ zcash_note_encryption = "0.4"
 zcash_primitives = "0.30"
 zcash_protocol = "0.10"
 zcash_transparent = { version = "0.10", features = ["transparent-inputs"] }
+zeroize = "1"

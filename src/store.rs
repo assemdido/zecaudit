@@ -20,6 +20,12 @@ pub struct RollbackCounts {
     pub truncated_scan_runs: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkState {
+    pub pending_rollback_height: Option<u64>,
+    pub max_used_transparent_index: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredScanRun {
     pub id: i64,
@@ -54,6 +60,7 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     InvalidStoredPool(String),
     InvalidStoredMemoStatus(String),
+    InvalidHeightRange { start_height: u64, end_height: u64 },
     TimeError,
 }
 
@@ -80,6 +87,15 @@ impl fmt::Display for StoreError {
                 write!(
                     f,
                     "unrecognized memo_status value stored in database: '{status}'"
+                )
+            }
+            StoreError::InvalidHeightRange {
+                start_height,
+                end_height,
+            } => {
+                write!(
+                    f,
+                    "invalid scan height range: start_height ({start_height}) exceeds end_height ({end_height})"
                 )
             }
             StoreError::TimeError => write!(f, "system clock error while recording scan timestamp"),
@@ -131,6 +147,7 @@ impl AuditStore {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS scan_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -162,6 +179,19 @@ impl AuditStore {
                 memo_text TEXT,
                 first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
                 UNIQUE(network, txid, pool, output_index)
+            );
+
+            CREATE TABLE IF NOT EXISTS network_state (
+                network TEXT PRIMARY KEY,
+                pending_rollback_height INTEGER,
+                max_used_transparent_index INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS block_checkpoints (
+                network TEXT NOT NULL,
+                height INTEGER NOT NULL,
+                block_hash TEXT NOT NULL,
+                PRIMARY KEY (network, height)
             );
             ",
         )?;
@@ -230,6 +260,7 @@ impl AuditStore {
 
     /// Persists a scan run and all detected payments idempotently inside a single transaction.
     /// Duplicate rows matching `(network, txid, pool, output_index)` are ignored without error.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_scan_run(
         &mut self,
@@ -241,6 +272,42 @@ impl AuditStore {
         transparent_gap_limit: u32,
         payments: &[DetectedPayment],
     ) -> Result<PersistCounts, StoreError> {
+        self.record_scan_run_with_state(
+            network,
+            endpoint,
+            start_height,
+            end_height,
+            end_block_hash,
+            transparent_gap_limit,
+            payments,
+            &[],
+            None,
+        )
+    }
+
+    /// Persists a scan run, detected payments, anchor block checkpoints, and transparent
+    /// high-water index atomically, clearing any `pending_rollback_height` upon commit.
+    /// Rejects invalid height ranges (`start_height > end_height`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scan_run_with_state(
+        &mut self,
+        network: &str,
+        endpoint: &str,
+        start_height: u64,
+        end_height: u64,
+        end_block_hash: &str,
+        transparent_gap_limit: u32,
+        payments: &[DetectedPayment],
+        block_checkpoints: &[(u64, String)],
+        max_used_transparent_index: Option<u32>,
+    ) -> Result<PersistCounts, StoreError> {
+        if start_height > end_height {
+            return Err(StoreError::InvalidHeightRange {
+                start_height,
+                end_height,
+            });
+        }
+
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| StoreError::TimeError)?
@@ -341,6 +408,37 @@ impl AuditStore {
             }
         }
 
+        {
+            let mut cp_stmt = tx.prepare(
+                "INSERT INTO block_checkpoints (network, height, block_hash)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(network, height) DO UPDATE SET block_hash = excluded.block_hash",
+            )?;
+            for (height, hash) in block_checkpoints {
+                if !hash.is_empty() {
+                    cp_stmt.execute(params![network, *height as i64, hash])?;
+                }
+            }
+            if !end_block_hash.is_empty() {
+                cp_stmt.execute(params![network, end_height as i64, end_block_hash])?;
+            }
+        }
+
+        let max_tidx_i64 = max_used_transparent_index.map(i64::from);
+        tx.execute(
+            "INSERT INTO network_state (network, pending_rollback_height, max_used_transparent_index)
+             VALUES (?1, NULL, ?2)
+             ON CONFLICT(network) DO UPDATE SET
+                 pending_rollback_height = NULL,
+                 max_used_transparent_index = CASE
+                     WHEN excluded.max_used_transparent_index IS NULL THEN network_state.max_used_transparent_index
+                     WHEN network_state.max_used_transparent_index IS NULL THEN excluded.max_used_transparent_index
+                     WHEN excluded.max_used_transparent_index > network_state.max_used_transparent_index THEN excluded.max_used_transparent_index
+                     ELSE network_state.max_used_transparent_index
+                 END",
+            params![network, max_tidx_i64],
+        )?;
+
         tx.execute(
             "UPDATE scan_runs
              SET newly_inserted = ?1, already_recorded = ?2
@@ -356,9 +454,105 @@ impl AuditStore {
         })
     }
 
-    /// Atomically rolls back donations and scan runs at or above `rollback_height` for `network`.
-    /// Scan runs that still own finalized donations below `rollback_height` have their watermark
-    /// truncated to `rollback_height - 1` (clearing `end_block_hash`) to preserve FK integrity.
+    /// Returns the persisted per-network rollback recovery and transparent gap state.
+    pub fn get_network_state(&self, network: &str) -> Result<NetworkState, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pending_rollback_height, max_used_transparent_index
+             FROM network_state
+             WHERE network = ?1",
+        )?;
+        let mut rows = stmt.query(params![network])?;
+        let Some(row) = rows.next()? else {
+            return Ok(NetworkState::default());
+        };
+        let pending: Option<i64> = row.get(0)?;
+        let max_tidx: Option<i64> = row.get(1)?;
+        Ok(NetworkState {
+            pending_rollback_height: pending.map(|h| h as u64),
+            max_used_transparent_index: max_tidx.map(|i| i as u32),
+        })
+    }
+
+    /// Returns the stored block hash for `(network, height)` from `block_checkpoints` or `scan_runs`.
+    pub fn stored_block_hash_at(
+        &self,
+        network: &str,
+        height: u64,
+    ) -> Result<Option<String>, StoreError> {
+        let mut cp_stmt = self.conn.prepare(
+            "SELECT block_hash FROM block_checkpoints
+             WHERE network = ?1 AND height = ?2 AND block_hash != ''",
+        )?;
+        let mut cp_rows = cp_stmt.query(params![network, height as i64])?;
+        if let Some(row) = cp_rows.next()? {
+            let hash: String = row.get(0)?;
+            return Ok(Some(hash));
+        }
+
+        let mut run_stmt = self.conn.prepare(
+            "SELECT end_block_hash FROM scan_runs
+             WHERE network = ?1 AND end_height = ?2 AND end_block_hash != ''
+             ORDER BY id DESC
+             LIMIT 1",
+        )?;
+        let mut run_rows = run_stmt.query(params![network, height as i64])?;
+        if let Some(row) = run_rows.next()? {
+            let hash: String = row.get(0)?;
+            return Ok(Some(hash));
+        }
+
+        Ok(None)
+    }
+
+    /// Returns the highest stored checkpoint `(height, block_hash)` at or below `max_height`.
+    pub fn latest_block_checkpoint_at_or_below(
+        &self,
+        network: &str,
+        max_height: u64,
+    ) -> Result<Option<(u64, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT height, block_hash FROM (
+                 SELECT height, block_hash FROM block_checkpoints
+                 WHERE network = ?1 AND height <= ?2 AND block_hash != ''
+                 UNION ALL
+                 SELECT end_height AS height, end_block_hash AS block_hash FROM scan_runs
+                 WHERE network = ?1 AND end_height <= ?2 AND end_block_hash != ''
+             )
+             ORDER BY height DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![network, max_height as i64])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let height: i64 = row.get(0)?;
+        let hash: String = row.get(1)?;
+        Ok(Some((height as u64, hash)))
+    }
+
+    /// Returns the cumulative `(MIN(start_height), MAX(end_height))` across all valid scan runs
+    /// recorded for `network`.
+    pub fn cumulative_height_range_for_network(
+        &self,
+        network: &str,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        let (min_start, max_end): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT MIN(start_height), MAX(end_height)
+             FROM scan_runs
+             WHERE network = ?1 AND start_height <= end_height",
+            params![network],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        match (min_start, max_end) {
+            (Some(s), Some(e)) => Ok(Some((s as u64, e as u64))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Atomically marks `pending_rollback_height` and rolls back donations, checkpoints, and
+    /// scan runs at or above `rollback_height` for `network`.
+    /// `pending_rollback_height` remains set until a subsequent `record_scan_run_with_state`
+    /// succeeds and commits a fresh canonical `end_block_hash`.
     pub fn rollback_from_height(
         &mut self,
         network: &str,
@@ -366,8 +560,25 @@ impl AuditStore {
     ) -> Result<RollbackCounts, StoreError> {
         let tx = self.conn.transaction()?;
 
+        tx.execute(
+            "INSERT INTO network_state (network, pending_rollback_height, max_used_transparent_index)
+             VALUES (?1, ?2, NULL)
+             ON CONFLICT(network) DO UPDATE SET
+                 pending_rollback_height = CASE
+                     WHEN network_state.pending_rollback_height IS NULL THEN excluded.pending_rollback_height
+                     WHEN excluded.pending_rollback_height < network_state.pending_rollback_height THEN excluded.pending_rollback_height
+                     ELSE network_state.pending_rollback_height
+                 END",
+            params![network, rollback_height as i64],
+        )?;
+
         let deleted_donations = tx.execute(
             "DELETE FROM donations WHERE network = ?1 AND block_height >= ?2",
+            params![network, rollback_height as i64],
+        )?;
+
+        tx.execute(
+            "DELETE FROM block_checkpoints WHERE network = ?1 AND height >= ?2",
             params![network, rollback_height as i64],
         )?;
 

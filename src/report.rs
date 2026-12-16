@@ -9,6 +9,7 @@ use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::scanner::{
     CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPool, MemoStatus,
@@ -130,21 +131,39 @@ pub struct ExportResult {
     pub payments_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PublicKeyExportResult {
+    pub public_key_path: String,
+    pub algorithm: &'static str,
+    pub public_key_hex: String,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VerifyOptions<'a> {
+    pub csv_override: Option<&'a Path>,
+    pub json_only: bool,
+    pub expected_pubkey: Option<&'a str>,
+}
+
 #[derive(Debug)]
 pub enum ReportError {
     Store(StoreError),
     NoScanRunsFound,
+    SigningKeyNotFound(String),
     KeyIoFailed,
     InvalidSigningKey,
     OutDirCreateFailed(String),
     WriteReportFailed(String),
     ReadReportFailed(String),
     ReadCsvFailed(String),
+    CsvFileMissing(String),
     InvalidReportJson(String),
     UnsupportedAlgorithm(String),
     HashMismatch,
     CsvHashMismatch,
     InvalidPublicKey,
+    InvalidExpectedPublicKey,
+    PublicKeyMismatch { expected: String, actual: String },
     InvalidSignatureEncoding,
     SignatureVerificationFailed,
     CsvEncodeFailed(String),
@@ -168,6 +187,9 @@ impl fmt::Display for ReportError {
                     "no scan runs found in database; run 'zecaudit scan' before exporting a report"
                 )
             }
+            ReportError::SigningKeyNotFound(path) => {
+                write!(f, "Ed25519 signing key file not found at '{path}'")
+            }
             ReportError::KeyIoFailed => {
                 write!(f, "failed to read or write Ed25519 signing key file")
             }
@@ -188,6 +210,12 @@ impl fmt::Display for ReportError {
             }
             ReportError::ReadCsvFailed(msg) => {
                 write!(f, "failed to read CSV report file: {msg}")
+            }
+            ReportError::CsvFileMissing(path) => {
+                write!(
+                    f,
+                    "signed report includes csv_sha256, but companion CSV file was not found at '{path}' (pass --csv <PATH> or --json-only explicitly)"
+                )
             }
             ReportError::InvalidReportJson(msg) => {
                 write!(f, "invalid audit report JSON: {msg}")
@@ -210,6 +238,18 @@ impl fmt::Display for ReportError {
             ReportError::InvalidPublicKey => {
                 write!(f, "invalid Ed25519 public key encoding in report")
             }
+            ReportError::InvalidExpectedPublicKey => {
+                write!(
+                    f,
+                    "invalid --expected-pubkey value (expected 64-char Ed25519 hex string or path to a file containing one)"
+                )
+            }
+            ReportError::PublicKeyMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "Ed25519 public key mismatch: expected '{expected}', but report was signed by '{actual}'"
+                )
+            }
             ReportError::InvalidSignatureEncoding => {
                 write!(f, "invalid Ed25519 signature encoding in report")
             }
@@ -227,16 +267,31 @@ impl fmt::Display for ReportError {
     }
 }
 
+/// Loads an existing Ed25519 signing key from `key_file`, zeroizing intermediate secret buffers.
+/// Never prints or includes raw private key bytes in errors or logs.
+pub fn load_existing_signing_key(key_file: &Path) -> Result<SigningKey, ReportError> {
+    if !key_file.exists() {
+        return Err(ReportError::SigningKeyNotFound(
+            key_file.display().to_string(),
+        ));
+    }
+    let raw = Zeroizing::new(fs::read_to_string(key_file).map_err(|_| ReportError::KeyIoFailed)?);
+    let decoded =
+        Zeroizing::new(hex::decode(raw.trim()).map_err(|_| ReportError::InvalidSigningKey)?);
+    if decoded.len() != 32 {
+        return Err(ReportError::InvalidSigningKey);
+    }
+    let mut key_bytes = Zeroizing::new([0u8; 32]);
+    key_bytes.copy_from_slice(&decoded);
+    Ok(SigningKey::from_bytes(&key_bytes))
+}
+
 /// Loads an existing Ed25519 signing key or generates a new one with 0600 permissions on Unix.
+/// All intermediate private key material is wrapped in `Zeroizing` and cleared on drop.
 /// Never prints or includes raw private key bytes in errors or logs.
 pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool), ReportError> {
     if key_file.exists() {
-        let raw = fs::read_to_string(key_file).map_err(|_| ReportError::KeyIoFailed)?;
-        let decoded = hex::decode(raw.trim()).map_err(|_| ReportError::InvalidSigningKey)?;
-        let key_bytes: [u8; 32] = decoded
-            .try_into()
-            .map_err(|_| ReportError::InvalidSigningKey)?;
-        return Ok((SigningKey::from_bytes(&key_bytes), false));
+        return Ok((load_existing_signing_key(key_file)?, false));
     }
 
     if let Some(parent) = key_file.parent()
@@ -251,7 +306,7 @@ pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool
     }
 
     let signing_key = SigningKey::generate(&mut OsRng);
-    let key_hex = format!("{}\n", hex::encode(signing_key.to_bytes()));
+    let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -274,6 +329,32 @@ pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool
     }
 
     Ok((signing_key, true))
+}
+
+/// Extracts the Ed25519 public key (hex) from `key_file` and writes it to `out_path` for
+/// independent out-of-band distribution and `--expected-pubkey` verification pinning.
+pub fn export_public_key(
+    key_file: &Path,
+    out_path: &Path,
+) -> Result<PublicKeyExportResult, ReportError> {
+    let signing_key = load_existing_signing_key(key_file)?;
+    let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+    }
+
+    let content = format!("{public_key_hex}\n");
+    fs::write(out_path, content.as_bytes())
+        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+
+    Ok(PublicKeyExportResult {
+        public_key_path: out_path.display().to_string(),
+        algorithm: SIGNATURE_ALGORITHM,
+        public_key_hex,
+    })
 }
 
 /// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as an RFC 3339 UTC string.
@@ -536,15 +617,18 @@ pub fn build_signed_report(
         .map_err(|_| ReportError::TimeError)?
         .as_secs();
 
-    let scanned_height_range = format!("{}..={}", latest_run.start_height, latest_run.end_height);
+    let (cum_start, cum_end) = store
+        .cumulative_height_range_for_network(&latest_run.network)?
+        .unwrap_or((latest_run.start_height, latest_run.end_height));
+    let scanned_height_range = format!("{cum_start}..={cum_end}");
     let metadata = ReportMetadata {
         tool_name: env!("CARGO_PKG_NAME").to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
         issuer: normalize_issuer(issuer),
         network: latest_run.network,
-        start_height: latest_run.start_height,
-        end_height: latest_run.end_height,
+        start_height: cum_start,
+        end_height: cum_end,
         scanned_height_range,
         end_block_hash: latest_run.end_block_hash,
         transparent_gap_limit: latest_run.transparent_gap_limit,
@@ -693,26 +777,65 @@ pub fn verify_report_json(json_text: &str) -> Result<SignedAuditReport, ReportEr
     Ok(report)
 }
 
-/// Reads and verifies a signed JSON audit report from disk, and verifies `csv_sha256`
-/// against `csv_override` (if supplied) or a sibling `audit_report.csv` (if present).
+fn resolve_expected_pubkey(spec: &str) -> Result<String, ReportError> {
+    let raw = if Path::new(spec).is_file() {
+        fs::read_to_string(spec).map_err(|_| ReportError::InvalidExpectedPublicKey)?
+    } else {
+        spec.to_string()
+    };
+    let trimmed = raw.trim();
+    let pk_vec = hex::decode(trimmed).map_err(|_| ReportError::InvalidExpectedPublicKey)?;
+    let pk_bytes: [u8; 32] = pk_vec
+        .try_into()
+        .map_err(|_| ReportError::InvalidExpectedPublicKey)?;
+    VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ReportError::InvalidExpectedPublicKey)?;
+    Ok(hex::encode(pk_bytes))
+}
+
+/// Reads and verifies a signed JSON audit report from disk.
+/// - If `options.expected_pubkey` is supplied (as hex or file path), pins `public_key_hex`
+///   and rejects mismatches with `ReportError::PublicKeyMismatch`. Otherwise emits a warning
+///   on `stderr` noting that verification relied on the embedded key.
+/// - Whenever `csv_sha256` is non-empty, requires verifying either `options.csv_override` or
+///   the sibling `audit_report.csv`, failing with `ReportError::CsvFileMissing` if absent
+///   unless `options.json_only` is explicitly `true`.
 pub fn verify_report_file(
     report_path: &Path,
-    csv_override: Option<&Path>,
-) -> Result<(), ReportError> {
+    options: VerifyOptions<'_>,
+) -> Result<SignedAuditReport, ReportError> {
     let json_text = fs::read_to_string(report_path)
         .map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
     let report = verify_report_json(&json_text)?;
 
-    let csv_to_verify: Option<PathBuf> = match csv_override {
-        Some(path) => Some(path.to_path_buf()),
-        None => {
-            let sibling = report_path.with_file_name("audit_report.csv");
-            if sibling.exists() {
-                Some(sibling)
-            } else {
-                None
+    match options.expected_pubkey {
+        Some(spec) => {
+            let expected_hex = resolve_expected_pubkey(spec)?;
+            let actual_hex = report.signature.public_key_hex.to_ascii_lowercase();
+            if expected_hex != actual_hex {
+                return Err(ReportError::PublicKeyMismatch {
+                    expected: expected_hex,
+                    actual: report.signature.public_key_hex,
+                });
             }
         }
+        None => {
+            eprintln!(
+                "warning: --expected-pubkey not supplied; verified signature against the public key embedded inside the report itself ({}). Pass --expected-pubkey <HEX_OR_FILE> to pin the issuer's official public key.",
+                report.signature.public_key_hex
+            );
+        }
+    }
+
+    let csv_to_verify: Option<PathBuf> = if let Some(path) = options.csv_override {
+        Some(path.to_path_buf())
+    } else if options.json_only || report.csv_sha256.is_empty() {
+        None
+    } else {
+        let sibling = report_path.with_file_name("audit_report.csv");
+        if !sibling.exists() {
+            return Err(ReportError::CsvFileMissing(sibling.display().to_string()));
+        }
+        Some(sibling)
     };
 
     if let Some(csv_path) = csv_to_verify {
@@ -724,7 +847,7 @@ pub fn verify_report_file(
         }
     }
 
-    Ok(())
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------

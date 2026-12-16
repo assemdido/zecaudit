@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use orchard::note_encryption::{
     CompactAction, IronwoodDomain, IronwoodVersion, NoteEncryptionDomain, OrchardDomain,
@@ -23,11 +25,14 @@ use zcash_transparent::address::TransparentAddress;
 
 use crate::keys::{KeyError, derive_transparent_address_batch};
 use crate::network::CliNetwork;
-use crate::store::{AuditStore, RollbackCounts, StoreError, StoredScanRun};
+use crate::store::{AuditStore, RollbackCounts, StoreError};
 
 pub const DEFAULT_TRANSPARENT_GAP_LIMIT: u32 = 20;
 pub const DEFAULT_REORG_WINDOW: u64 = 10;
 pub const TESTNET_SAPLING_ACTIVATION_HEIGHT: u64 = 280_000;
+pub const GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+pub const GRPC_CONNECT_TIMEOUT_SECS: u64 = 15;
+pub const GRPC_REQUEST_TIMEOUT_SECS: u64 = 60;
 
 pub const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
 pub const CLASSIFICATION_NO_RISK_INDICATORS: &str =
@@ -180,6 +185,10 @@ pub struct ScanOutput {
     pub reorg_rollback_height: Option<u64>,
     pub payments: Vec<DetectedPayment>,
     pub summary: ScanSummary,
+    #[serde(skip)]
+    pub block_checkpoints: Vec<(u64, String)>,
+    #[serde(skip)]
+    pub max_used_transparent_index: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -193,6 +202,14 @@ pub enum ScanError {
     ChainMismatch {
         expected: &'static str,
         actual: String,
+    },
+    StartHeightExceedsTip {
+        start_height: u64,
+        tip_height: u64,
+    },
+    ScanRangeGap {
+        prior_end_height: u64,
+        requested_start_height: u64,
     },
     GrpcFailed(String),
     InvalidBlockHeight(u64),
@@ -241,6 +258,27 @@ impl fmt::Display for ScanError {
                 write!(
                     f,
                     "server network mismatch: expected '{expected}', but Zaino/Lightwalletd reported chain_name '{actual}'"
+                )
+            }
+            ScanError::StartHeightExceedsTip {
+                start_height,
+                tip_height,
+            } => {
+                write!(
+                    f,
+                    "requested --start-height ({start_height}) exceeds current chain tip height ({tip_height})"
+                )
+            }
+            ScanError::ScanRangeGap {
+                prior_end_height,
+                requested_start_height,
+            } => {
+                write!(
+                    f,
+                    "scan height gap detected: previous scan ended at height {prior_end_height}, but --start-height is {requested_start_height} (blocks {}..={} would be skipped); set --start-height <= {} or pass --allow-gap explicitly",
+                    prior_end_height.saturating_add(1),
+                    requested_start_height.saturating_sub(1),
+                    prior_end_height.saturating_add(1),
                 )
             }
             ScanError::GrpcFailed(msg) => write!(f, "Zaino gRPC request failed: {msg}"),
@@ -332,49 +370,144 @@ pub fn compute_reorg_rollback_height(prior_end_height: u64, reorg_window: u64) -
     prior_end_height.saturating_sub(reorg_window).max(1)
 }
 
-/// Checks whether the chain block hash at `prior.end_height` diverges from the stored
-/// `prior.end_block_hash`. If a reorg is detected, atomically rolls back donations and
-/// scan runs within `reorg_window` and returns `Some((rollback_height, counts))`.
-pub fn reconcile_reorg_checkpoint(
+/// Checks whether the prior scan watermark diverged, whether a previous rollback was interrupted
+/// (`pending_rollback_height` or empty `end_block_hash`), or whether the chain tip is shorter
+/// than the stored `end_height`.
+///
+/// When a reorg is deeper than `reorg_window`, walks backwards verifying stored ancestor block
+/// checkpoints until a matching common ancestor is found (or height `1`), then atomically marks
+/// `pending_rollback_height` and rolls back `>= rollback_height`.
+pub async fn resolve_reorg_and_recovery<F, Fut>(
     store: &mut AuditStore,
     network: &str,
+    chain_tip: u64,
     reorg_window: u64,
-    prior: &StoredScanRun,
-    chain_block_hash_at_prior_end: Option<&str>,
-) -> Result<Option<(u64, RollbackCounts)>, ScanError> {
-    if prior.end_block_hash.is_empty() {
-        return Ok(None);
+    mut fetch_chain_hash: F,
+) -> Result<Option<(u64, RollbackCounts)>, ScanError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<Option<String>, ScanError>>,
+{
+    let net_state = store.get_network_state(network)?;
+    let prior_run = store.latest_scan_run_for_network(network)?;
+
+    let mut candidate_rollback: Option<u64> = None;
+
+    // 1. Recover from an interrupted rollback (`pending_rollback_height` set or truncated `end_block_hash`).
+    if let Some(pending_h) = net_state.pending_rollback_height {
+        candidate_rollback = Some(pending_h.max(1).min(chain_tip.max(1)));
+    } else if let Some(prior) = &prior_run {
+        if prior.end_block_hash.is_empty() {
+            let resume_h = prior.end_height.saturating_add(1).max(1);
+            candidate_rollback = Some(resume_h.min(chain_tip.max(1)));
+        } else if prior.end_height > chain_tip {
+            // Chain tip is shorter than stored watermark (chain reset or deep reorg).
+            let base = chain_tip.max(1);
+            candidate_rollback = Some(compute_reorg_rollback_height(base, reorg_window));
+        } else {
+            let chain_hash = fetch_chain_hash(prior.end_height).await?;
+            if chain_hash.as_deref() != Some(prior.end_block_hash.as_str()) {
+                candidate_rollback = Some(compute_reorg_rollback_height(
+                    prior.end_height,
+                    reorg_window,
+                ));
+            }
+        }
     }
 
-    if chain_block_hash_at_prior_end == Some(prior.end_block_hash.as_str()) {
+    let Some(mut rollback_height) = candidate_rollback else {
         return Ok(None);
+    };
+
+    // 2. Walk backwards while ancestor checkpoints below `rollback_height` still diverge,
+    // handling reorgs deeper than `reorg_window` down to the true common ancestor (or height 1).
+    let step = reorg_window.max(1);
+    while rollback_height > 1 {
+        let anchor = rollback_height - 1;
+        if let Some(stored_anchor_hash) = store.stored_block_hash_at(network, anchor)? {
+            let chain_anchor_hash = fetch_chain_hash(anchor).await?;
+            if chain_anchor_hash.as_deref() == Some(stored_anchor_hash.as_str()) {
+                break;
+            }
+            rollback_height = anchor.saturating_sub(step).max(1);
+        } else if let Some((cp_height, cp_hash)) =
+            store.latest_block_checkpoint_at_or_below(network, anchor)?
+        {
+            let chain_cp_hash = fetch_chain_hash(cp_height).await?;
+            if chain_cp_hash.as_deref() == Some(cp_hash.as_str()) {
+                rollback_height = cp_height.saturating_add(1).min(rollback_height);
+                break;
+            }
+            if cp_height <= 1 {
+                rollback_height = 1;
+                break;
+            }
+            rollback_height = cp_height.saturating_sub(step).max(1);
+        } else {
+            break;
+        }
     }
 
-    let rollback_height = compute_reorg_rollback_height(prior.end_height, reorg_window);
+    rollback_height = rollback_height.max(1).min(chain_tip.max(1));
     let counts = store.rollback_from_height(network, rollback_height)?;
     Ok(Some((rollback_height, counts)))
 }
 
-/// Drives dynamic gap-limit batch expansion: invokes `scan_batch(batch_start, gap_limit)`
-/// repeatedly as long as each batch observes at least one transaction (`had_activity == true`),
-/// stopping only after a full consecutive batch of `gap_limit` addresses has zero activity.
-/// Returns the total number of transparent addresses scanned across all batches.
+/// Validates that `requested_start_height` does not leave an unscanned gap after `prior_end_height`
+/// unless `allow_gap` is explicitly enabled.
+pub fn validate_no_scan_gap(
+    prior_end_height: Option<u64>,
+    requested_start_height: u64,
+    allow_gap: bool,
+) -> Result<(), ScanError> {
+    if allow_gap {
+        return Ok(());
+    }
+    if let Some(prior_end) = prior_end_height
+        && requested_start_height > prior_end.saturating_add(1)
+    {
+        return Err(ScanError::ScanRangeGap {
+            prior_end_height: prior_end,
+            requested_start_height,
+        });
+    }
+    Ok(())
+}
+
+/// Drives dynamic gap-limit batch expansion with an optional high-water floor
+/// (`prior_max_used_index`) so incremental scans never stop before covering
+/// `prior_max_used_index + 1 + gap_limit` and advance whenever full-history activity is observed.
 #[cfg(test)]
-pub fn run_dynamic_gap_batches<F, E>(gap_limit: u32, mut scan_batch: F) -> Result<u32, E>
+pub fn run_dynamic_gap_batches_with_floor<F, E>(
+    gap_limit: u32,
+    prior_max_used_index: Option<u32>,
+    mut scan_batch: F,
+) -> Result<u32, E>
 where
     F: FnMut(u32, u32) -> Result<(u32, bool), E>,
 {
+    let min_required_end =
+        prior_max_used_index.map_or(0, |idx| idx.saturating_add(1).saturating_add(gap_limit));
     let mut batch_start = 0u32;
     let mut total_scanned = 0u32;
     loop {
         let (scanned_in_batch, had_activity) = scan_batch(batch_start, gap_limit)?;
         total_scanned = total_scanned.saturating_add(scanned_in_batch);
-        if scanned_in_batch == 0 || !had_activity {
+        let next_start = batch_start.saturating_add(gap_limit);
+        if scanned_in_batch == 0 || (!had_activity && next_start >= min_required_end) {
             break;
         }
-        batch_start = batch_start.saturating_add(gap_limit);
+        batch_start = next_start;
     }
     Ok(total_scanned)
+}
+
+#[cfg(test)]
+pub fn run_dynamic_gap_batches<F, E>(gap_limit: u32, scan_batch: F) -> Result<u32, E>
+where
+    F: FnMut(u32, u32) -> Result<(u32, bool), E>,
+{
+    run_dynamic_gap_batches_with_floor(gap_limit, None, scan_batch)
 }
 
 /// Returns `true` if `host` refers to a loopback, link-local, RFC 1918 / ULA private address,
@@ -444,7 +577,9 @@ pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError
     };
 
     let mut grpc_endpoint = Endpoint::from_shared(endpoint.to_string())
-        .map_err(|e| ScanError::InvalidEndpoint(e.to_string()))?;
+        .map_err(|e| ScanError::InvalidEndpoint(e.to_string()))?
+        .connect_timeout(Duration::from_secs(GRPC_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS));
 
     if uses_tls {
         let tls_config = ClientTlsConfig::new().with_webpki_roots();
@@ -519,13 +654,15 @@ pub fn validate_lightd_info(
     })
 }
 
-/// Connects to the Zaino / Lightwalletd gRPC endpoint (with automatic WebPKI TLS for `https://`),
-/// warns on `stderr` for non-local plaintext `http://` on Testnet/Mainnet, and immediately verifies
-/// `GetLightdInfo` before any database access or chain queries occur.
+/// Connects to the Zaino / Lightwalletd gRPC endpoint (with automatic WebPKI TLS for `https://`,
+/// 64 MiB decoding limit, and connect/request timeouts), warns on `stderr` for non-local
+/// plaintext `http://` on Testnet/Mainnet, verifies `GetLightdInfo`, and validates that
+/// `start_height <= chain_tip_height` before any database access occurs.
 pub async fn connect_and_validate_zaino(
     endpoint: &str,
     network: CliNetwork,
-) -> Result<CompactTxStreamerClient<Channel>, ScanError> {
+    start_height: u64,
+) -> Result<(CompactTxStreamerClient<Channel>, u64), ScanError> {
     let (grpc_endpoint, uses_tls) = build_grpc_endpoint(endpoint)?;
 
     if !uses_tls && is_insecure_remote_endpoint(endpoint, network) {
@@ -540,7 +677,8 @@ pub async fn connect_and_validate_zaino(
         .await
         .map_err(|e| ScanError::ConnectFailed(e.to_string()))?;
 
-    let mut client = CompactTxStreamerClient::new(channel);
+    let mut client = CompactTxStreamerClient::new(channel)
+        .max_decoding_message_size(GRPC_MAX_DECODING_MESSAGE_SIZE);
     let info = client
         .get_lightd_info(Empty {})
         .await
@@ -548,7 +686,20 @@ pub async fn connect_and_validate_zaino(
         .into_inner();
     validate_lightd_info(network, &info.chain_name, info.sapling_activation_height)?;
 
-    Ok(client)
+    let latest_block = client
+        .get_latest_block(ChainSpec {})
+        .await
+        .map_err(|e| ScanError::GrpcFailed(format!("GetLatestBlock: {}", e.message())))?
+        .into_inner();
+    let tip_height = latest_block.height;
+    if start_height > tip_height {
+        return Err(ScanError::StartHeightExceedsTip {
+            start_height,
+            tip_height,
+        });
+    }
+
+    Ok((client, tip_height))
 }
 
 async fn fetch_block_hash_hex(
@@ -581,72 +732,70 @@ pub async fn scan_zaino(
     network: CliNetwork,
     endpoint: &str,
     start_height: u64,
+    end_height: u64,
     gap_limit: u32,
     reorg_window: u64,
     fetch_memos: bool,
+    allow_gap: bool,
 ) -> Result<ScanOutput, ScanError> {
     if gap_limit < DEFAULT_TRANSPARENT_GAP_LIMIT {
         return Err(ScanError::InvalidGapLimit(gap_limit));
     }
+    if start_height > end_height {
+        return Err(ScanError::StartHeightExceedsTip {
+            start_height,
+            tip_height: end_height,
+        });
+    }
 
-    let latest_block = client
-        .get_latest_block(ChainSpec {})
-        .await
-        .map_err(|e| ScanError::GrpcFailed(format!("GetLatestBlock: {}", e.message())))?
-        .into_inner();
-    let end_height = latest_block.height;
     let end_block_hash = fetch_block_hash_hex(client, end_height).await?;
 
-    // 0. Pre-scan checkpoint verification: detect chain reorgs at the prior scan's end_height
-    // and atomically roll back the configurable reorg window if the block hash diverged.
+    // 0. Pre-scan checkpoint verification: detect shallow or deep reorgs, interrupted rollbacks
+    // (`pending_rollback_height`), or shorter chain tips, and roll back atomically to the common ancestor.
     let mut reorg_detected = false;
     let mut reorg_rollback_height = None;
     let mut effective_start_height = start_height;
 
-    if let Some(prior_run) = store.latest_scan_run_for_network(network.as_str())?
-        && !prior_run.end_block_hash.is_empty()
-    {
-        let chain_hash_at_prior_end = if prior_run.end_height <= end_height {
-            Some(fetch_block_hash_hex(client, prior_run.end_height).await?)
-        } else {
-            None
-        };
+    let prior_end_before_reorg = store
+        .latest_scan_run_for_network(network.as_str())?
+        .map(|r| r.end_height);
 
-        if let Some((rollback_height, _)) = reconcile_reorg_checkpoint(
+    let reorg_outcome = {
+        let rpc_client = client.clone();
+        resolve_reorg_and_recovery(
             store,
             network.as_str(),
+            end_height,
             reorg_window,
-            &prior_run,
-            chain_hash_at_prior_end.as_deref(),
-        )? {
-            reorg_detected = true;
-            reorg_rollback_height = Some(rollback_height);
-            effective_start_height = effective_start_height.min(rollback_height);
-        }
+            move |height| {
+                let mut c = rpc_client.clone();
+                async move {
+                    if height > end_height {
+                        Ok(None)
+                    } else {
+                        fetch_block_hash_hex(&mut c, height).await.map(Some)
+                    }
+                }
+            },
+        )
+        .await?
+    };
+
+    if let Some((rollback_height, _)) = reorg_outcome {
+        reorg_detected = true;
+        reorg_rollback_height = Some(rollback_height);
+        effective_start_height = effective_start_height.min(rollback_height);
+    } else {
+        validate_no_scan_gap(prior_end_before_reorg, effective_start_height, allow_gap)?;
     }
 
-    if effective_start_height > end_height {
-        let payments = Vec::new();
-        let summary = summarize_payments(&payments);
-        return Ok(ScanOutput {
-            network: network.as_str(),
-            endpoint: endpoint.to_string(),
-            db_path: String::new(),
-            start_height: effective_start_height,
-            end_height,
-            end_block_hash,
-            transparent_gap_limit: gap_limit,
-            transparent_addresses_scanned: 0,
-            fetch_memos,
-            reorg_detected,
-            reorg_rollback_height,
-            payments,
-            summary,
-        });
-    }
+    let prior_max_used_tidx = store
+        .get_network_state(network.as_str())?
+        .max_used_transparent_index;
 
     let mut payments = Vec::new();
     let mut shielded_memo_targets: Vec<(usize, [u8; 32])> = Vec::new();
+    let mut block_checkpoints: Vec<(u64, String)> = Vec::new();
 
     // 1. Shielded pools (Sapling, Orchard, Ironwood) via local trial decryption over compact blocks.
     let prepared_sapling = uivk.sapling().as_ref().map(|ivk| ivk.prepare());
@@ -684,6 +833,7 @@ pub async fn scan_zaino(
                 .map_err(|_| ScanError::InvalidBlockHeight(block_height))?;
             let consensus_height = BlockHeight::from_u32(height_u32);
             let zip212 = zip212_enforcement(&network, consensus_height);
+            let payments_before_block = payments.len();
 
             for tx in &block.vtx {
                 let Ok(raw_txid): Result<[u8; 32], _> = tx.txid.as_slice().try_into() else {
@@ -803,6 +953,15 @@ pub async fn scan_zaino(
                     }
                 }
             }
+
+            let keep_checkpoint = block_height == effective_start_height
+                || block_height == end_height
+                || block_height.saturating_add(128) >= end_height
+                || block_height.is_multiple_of(100)
+                || payments.len() > payments_before_block;
+            if keep_checkpoint && (block.hash.len() == 32 || !block.header.is_empty()) {
+                block_checkpoints.push((block_height, block.hash().to_string()));
+            }
         }
     }
 
@@ -871,14 +1030,17 @@ pub async fn scan_zaino(
     }
 
     // 2. Transparent pool via Dynamic Gap Limit batches of external p2pkh addresses
-    // (`m/44'/133'/account'/0/i`) queried on Zaino. Expands automatically by `gap_limit`
-    // whenever any address in the current batch has on-chain activity, stopping only after
-    // a full consecutive batch of `gap_limit` addresses has zero transactions.
+    // (`m/44'/133'/account'/0/i`) queried on Zaino. Activity checks span the full history
+    // (`1..=end_height`) and also respect the SQLite high-water mark (`prior_max_used_tidx`)
+    // so incremental scans never stop early at batch 0 and never miss receipts at index >= 20.
     let mut watched_taddrs: HashMap<TransparentAddress, String> = HashMap::new();
     let mut seen_transparent_outputs: HashSet<(String, usize)> = HashSet::new();
     let mut transparent_addresses_scanned = 0u32;
+    let mut max_used_transparent_index: Option<u32> = prior_max_used_tidx;
 
     if uivk.has_transparent() {
+        let min_required_end =
+            prior_max_used_tidx.map_or(0, |idx| idx.saturating_add(1).saturating_add(gap_limit));
         let mut batch_start = 0u32;
         loop {
             let batch = derive_transparent_address_batch(uivk, network, batch_start, gap_limit)?;
@@ -893,12 +1055,13 @@ pub async fn scan_zaino(
 
             let mut batch_had_activity = false;
 
-            for derived in &batch {
+            for (offset, derived) in batch.iter().enumerate() {
+                let child_index = batch_start.saturating_add(offset as u32);
                 let filter = TransparentAddressBlockFilter {
                     address: derived.encoded.clone(),
                     range: Some(BlockRange {
                         start: Some(BlockId {
-                            height: effective_start_height,
+                            height: 1,
                             hash: Vec::new(),
                         }),
                         end: Some(BlockId {
@@ -933,14 +1096,22 @@ pub async fn scan_zaino(
                     ))
                 })? {
                     // Skip mempool (height 0) or non-mainchain fork sentinel (u64::MAX).
-                    if raw_tx.height == 0 || raw_tx.height == u64::MAX {
-                        continue;
-                    }
-                    if raw_tx.height < effective_start_height || raw_tx.height > end_height {
+                    if raw_tx.height == 0 || raw_tx.height == u64::MAX || raw_tx.height > end_height
+                    {
                         continue;
                     }
 
+                    // Record full-history activity for gap-limit expansion even when the tx predates
+                    // `effective_start_height`, so incremental scans continue past earlier used batches.
                     batch_had_activity = true;
+                    max_used_transparent_index = Some(
+                        max_used_transparent_index
+                            .map_or(child_index, |prev| prev.max(child_index)),
+                    );
+
+                    if raw_tx.height < effective_start_height {
+                        continue;
+                    }
 
                     let height_u32 = u32::try_from(raw_tx.height)
                         .map_err(|_| ScanError::InvalidBlockHeight(raw_tx.height))?;
@@ -1030,10 +1201,11 @@ pub async fn scan_zaino(
                 }
             }
 
-            if !batch_had_activity {
+            let next_start = batch_start.saturating_add(gap_limit);
+            if !batch_had_activity && next_start >= min_required_end {
                 break;
             }
-            batch_start = batch_start.saturating_add(gap_limit);
+            batch_start = next_start;
         }
     }
 
@@ -1062,6 +1234,8 @@ pub async fn scan_zaino(
         reorg_rollback_height,
         payments,
         summary,
+        block_checkpoints,
+        max_used_transparent_index,
     })
 }
 
