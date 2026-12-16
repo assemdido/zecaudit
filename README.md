@@ -24,8 +24,8 @@ Organizations accepting Zcash donations across Transparent, Sapling, Orchard, an
 
 ZecAudit enforces the following security invariants by design:
 
-- **Zero Spending Authority Required:** ZecAudit never requests, reads, or accepts seed phrases, mnemonic words, or spending keys (`USK`). It operates exclusively with read-only Unified Incoming Viewing Keys (`UIVK`, ZIP-316).
-- **Local-Only Key Handling & Memory Zeroization:** UIVK and Ed25519 private key files are read strictly in local memory inside `zeroize::Zeroizing` buffers (with `ed25519-dalek`'s `zeroize` feature enabled) so secret material is wiped on drop. Viewing keys are never transmitted over gRPC or HTTP, never written to stdout/stderr/logs, never stored in SQLite, and never embedded in exported JSON or PDF reports.
+- **Zero Spending Authority & UIVK-Only Least Privilege:** ZecAudit never requests, reads, or accepts seed phrases, mnemonic words, or spending keys (`USK`). Its core engine deliberately operates exclusively on read-only Unified Incoming Viewing Keys (`UIVK`, ZIP-316) under Least Privilege -- proving confirmed incoming receipts without requiring or exposing outgoing spend history (`UFVK` is intentionally excluded from the core audit engine).
+- **Local-Only Key Handling & Honest Memory Zeroization Boundaries:** Raw UIVK file buffers (`Zeroizing<String>`) and Ed25519 private signing key buffers (`Zeroizing<[u8; 32]>` plus `ed25519-dalek`'s `zeroize` feature) are explicitly wiped on `Drop`. Note transparently that the decoded `UnifiedIncomingViewingKey` struct from `zcash_keys` remains in process memory for the duration of a `scan` invocation and does not implement `ZeroizeOnDrop` on all internal fields. Viewing keys are never transmitted over gRPC or HTTP, never written to stdout/stderr/logs, never stored in SQLite, and never embedded in exported JSON or PDF reports.
 - **Sanitized Error Paths:** Key decoding errors are mapped to static, sanitized messages so malformed inputs cannot echo raw key bytes to terminal logs.
 - **Strict File Permissions for Signing Keys:** When `export-report` generates a new Ed25519 signing keypair, the parent directory is configured with mode `0700` and the private signing key file is created with mode `0600` (`chmod 600`) on Unix systems.
 - **Honest Risk & Attribution Classifications:** Every detected payment separates verifiable facts from unverifiable shielded provenance using four explicit classifications:
@@ -83,7 +83,8 @@ flowchart LR
 - Persists `scan_runs` (including `end_height` and `end_block_hash`, with automatic backward-compatible schema migration for existing databases) and `donations` inside atomic SQLite transactions with a `UNIQUE(network, txid, pool, output_index)` constraint.
 - Re-scanning overlapping block ranges is strictly idempotent: existing payments are counted under `already_recorded` and never duplicated.
 - **Reorg Detection, Deep Common-Ancestor Walk & Crash Recovery:** Before scanning, ZecAudit verifies the canonical chain hash at the previous scan's `end_height` via Zaino (`GetBlock`). If the block hash diverges or the chain tip is shorter than the stored watermark, ZecAudit walks backwards verifying stored ancestor `block_checkpoints` until the true common ancestor is confirmed (handling reorgs deeper than `--reorg-window`), persists `pending_rollback_height` atomically in `network_state`, rolls back stale records, and clears `pending_rollback_height` only after the post-reorg rescan commits a fresh canonical `end_block_hash`. Interrupted rollbacks recover automatically on the next run.
-- **Scan Contiguity & Cumulative Coverage:** `--start-height > chain_tip` is rejected before opening SQLite, and gaps (`--start-height > prior_end_height + 1`) are rejected unless `--allow-gap` is explicitly passed. Exported reports compute cumulative `scanned_height_range` (`min(start_height)..=max(end_height)`) across all valid runs for the network.
+- **Scan Contiguity, Disjoint Ranges & Coverage Gaps:** `--start-height > chain_tip` is rejected before opening SQLite, and gaps (`--start-height > prior_end_height + 1`) are rejected unless `--allow-gap` is explicitly passed. Exported reports merge contiguous or overlapping runs into sorted disjoint intervals (`scanned_ranges`), compute any missing intervals (`unscanned_gaps`), and set `coverage_complete` (`true` only when `unscanned_gaps` is empty). When gaps exist, `scanned_height_range` displays them explicitly (e.g., `"100..=200, 500..=600 (GAPS: 201..=499)"`) alongside prominent warnings in `data_completeness` and the `audit_report.pdf` header.
+- **Dynamic Gap Limit Performance & Request Budget (`grpc_requests`):** `ScanSummary` reports `grpc_requests` for full network observability. On incremental scans (`effective_start_height > 1`), already-proven active child indices (`<= max_used_transparent_index` in `network_state`) query only `effective_start_height..=end_height` instead of re-fetching full historical transactions, while indices beyond the high-water mark query `1..=end_height`. In the local gRPC benchmark simulating 200 active transparent addresses (10 active batches + 1 empty gap = 220 addresses), ZecAudit completes in strictly 1 transparent RPC per derived address (`224` total gRPC requests on pass 1; `225` on incremental pass 2 with `200` redundant historical scans eliminated).
 
 ### Cryptographic Report Integrity vs. Data Completeness, CSV Ledger, and Pure-Rust PDF
 
@@ -130,14 +131,16 @@ Download prebuilt release archives and SHA-256 checksums directly from the [GitH
 ```bash
 cargo test
 cargo build --release
+# Optional live Mainnet TLS GetLightdInfo integration test (requires internet):
+cargo test -- --ignored
 ```
 
-All 19 unit and integration tests verify:
-- Zero key leakage in `inspect-key` outputs and error messages, plus `zeroize` buffer handling for UIVK and Ed25519 keys.
-- `https://` WebPKI TLS endpoint configuration (with 64 MiB decoding limit and connect/request timeouts), local `http://` handling, invalid scheme rejection, and non-local plaintext `http://` detection on Testnet/Mainnet.
+All 22 automated tests (21 default + 1 `#[ignore]` live Mainnet TLS test) verify:
+- Zero key leakage in `inspect-key` outputs and error messages, plus `zeroize` buffer handling for raw UIVK and Ed25519 keys.
+- `https://` WebPKI TLS endpoint configuration (with 64 MiB decoding limit and connect/request timeouts), local `http://` handling, invalid scheme rejection, non-local plaintext `http://` detection on Testnet/Mainnet, and live Mainnet TLS `GetLightdInfo` (`#[ignore]`).
 - `GetLightdInfo` `chain_name` validation across `mainnet`, `testnet`, and `regtest`, rejecting cross-network mismatches before database access.
-- Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches (including incremental scans with prior SQLite high-water state), and fixed-point ZEC formatting.
-- Scan JSON summary contract (`transparent_addresses_scanned`, `fetch_memos`, `reorg_detected`, pool summaries), cumulative `scanned_height_range`, and `--allow-gap` gap protection.
+- Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches (including incremental scans with prior SQLite high-water state), 200-address local gRPC benchmark & `grpc_requests` budget verification, and fixed-point ZEC formatting.
+- Scan JSON summary contract (`transparent_addresses_scanned`, `fetch_memos`, `reorg_detected`, `grpc_requests`, pool summaries), disjoint `scanned_ranges` / `unscanned_gaps` / `coverage_complete` reporting in JSON and PDF, and `--allow-gap` gap protection.
 - SQLite rescan idempotency (zero duplicate rows across repeated scans) and rejection of inverted height ranges (`start_height > end_height`).
 - Shallow and deep (> `--reorg-window`) reorg common-ancestor resolution, interrupted rollback recovery (`pending_rollback_height`), shorter chain tip handling, and legacy schema migration.
 - ZIP-302 memo parsing across `Memo::Empty`, `Memo::Text` (with control-character sanitization), `Memo::Arbitrary`, and invalid UTF-8 (`binary_or_non_utf8`).
@@ -268,7 +271,7 @@ Re-running the exact same `scan` command produces `"newly_inserted": 0, "already
 When scanning live **Testnet** or **Mainnet** endpoints over `https://`, **always pass `--start-height` set to your Wallet Birthday Height** (the block height at or shortly before the wallet was created). Scanning from `--start-height 1` on Mainnet or Testnet forces unnecessary compact-block scanning across millions of historical blocks before your wallet existed.
 
 ```bash
-# Testnet: inspect key and scan over HTTPS TLS from wallet birthday height
+# Testnet: inspect key, scan over HTTPS TLS from wallet birthday height, export & verify
 zecaudit inspect-key \
   --uivk-file .secrets/testnet_campaign.uivk \
   --network testnet
@@ -277,11 +280,25 @@ zecaudit scan \
   --uivk-file .secrets/testnet_campaign.uivk \
   --network testnet \
   --endpoint https://testnet.zec.rocks:443 \
-  --start-height 3100000 \
+  --start-height 4753350 \
   --fetch-memos \
   --db testnet_audit.db
 
-# Mainnet: inspect key and scan over HTTPS TLS from wallet birthday height
+zecaudit export-report \
+  --db testnet_audit.db \
+  --key-file .secrets/signing.key \
+  --out-dir ./reports_testnet \
+  --issuer "ZecAudit Testnet Campaign"
+
+zecaudit export-pubkey \
+  --key-file .secrets/signing.key \
+  --out ./testnet_issuer.pub
+
+zecaudit verify-report \
+  --report ./reports_testnet/audit_report.json \
+  --expected-pubkey ./testnet_issuer.pub
+
+# Mainnet: inspect key, scan over HTTPS TLS from wallet birthday height, export & verify
 zecaudit inspect-key \
   --uivk-file .secrets/mainnet_campaign.uivk \
   --network mainnet
@@ -289,10 +306,24 @@ zecaudit inspect-key \
 zecaudit scan \
   --uivk-file .secrets/mainnet_campaign.uivk \
   --network mainnet \
-  --endpoint https://mainnet.lightwalletd.com:9067 \
+  --endpoint https://zec.rocks:443 \
   --start-height 2720000 \
   --fetch-memos \
   --db mainnet_audit.db
+
+zecaudit export-report \
+  --db mainnet_audit.db \
+  --key-file .secrets/signing.key \
+  --out-dir ./reports_mainnet \
+  --issuer "Zcash Community Relief Fund"
+
+zecaudit export-pubkey \
+  --key-file .secrets/signing.key \
+  --out ./mainnet_issuer.pub
+
+zecaudit verify-report \
+  --report ./reports_mainnet/audit_report.json \
+  --expected-pubkey ./mainnet_issuer.pub
 ```
 
 ZecAudit automatically verifies `GetLightdInfo.chain_name` before touching the SQLite database so pointing a `--network mainnet` scan at a Testnet server (or vice versa) fails immediately and safely.
@@ -394,7 +425,7 @@ INVALID: Ed25519 public key mismatch: expected '...', but report was signed by '
 
 ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
-1. **Incoming-Only Visibility (UIVK):** A Unified Incoming Viewing Key detects incoming shielded notes and derived external transparent receipts, but cannot detect outgoing spends, internal change notes, or current net spendable balance. (Full spend/balance accounting requires a Unified Full Viewing Key, planned for a future milestone.)
+1. **Incoming-Only Visibility (UIVK Least Privilege):** A Unified Incoming Viewing Key detects incoming shielded notes and derived external transparent receipts, but intentionally cannot view outgoing spends, internal change notes, or treasury disbursements. UFVK (`uview...`) is intentionally excluded from the core engine to uphold Least Privilege.
 2. **Shielded Sender Unverifiability:** Sapling, Orchard, and Ironwood hide sender addresses and input provenance by design. ZecAudit will never fabricate sender attribution or claim risk clearance for shielded origins.
 3. **Self-Declared Memo Semantics:** Decrypted shielded memos (fetched opt-in via `--fetch-memos`) are free-form text written by the sender and are NOT cryptographic proof of sender identity or source of funds. Memos are redacted by default during `export-report` unless `--include-memos` is explicitly passed.
 4. **Dynamic Gap Limit Scope:** External transparent discovery scans consecutive batches of `gap_limit` (`m/44'/133'/account'/0/i`, default `20`) until a full consecutive batch has zero activity. If a wallet intentionally skips more than `gap_limit` consecutive unused transparent indices before receiving funds, increase `--gap-limit`.
@@ -404,14 +435,14 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
 ## Roadmap
 
-- **Current Release (v0.1.1):**
-  - **Mainnet, Testnet, and Regtest Support:** Pure-Rust WebPKI TLS (`https://` via `tonic` `tls-ring` + `tls-webpki-roots`), 64 MiB gRPC decoding limit with connect/request timeouts, remote plaintext warnings on `stderr`, and pre-scan `GetLightdInfo` + chain-tip height validation before database access.
-  - Local ZIP-316 UIVK inspection with `zeroize` secret memory clearing and full-history + high-water Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`).
+- **Current Release (v0.1.2):**
+  - **Mainnet, Testnet, and Regtest Support:** Pure-Rust WebPKI TLS (`https://` via `tonic` `tls-ring` + `tls-webpki-roots`), 64 MiB gRPC decoding limit with connect/request timeouts, remote plaintext warnings on `stderr`, and pre-scan `GetLightdInfo` + chain-tip height validation before database access (verified live on Regtest, Testnet, and Mainnet).
+  - Local ZIP-316 UIVK inspection (UIVK-only Least Privilege core with documented `zeroize` buffer boundaries) and incremental high-water Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`, `grpc_requests`, 200-address benchmarked).
   - Zaino / Lightwalletd gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3) with opt-in local encrypted memo decryption (`--fetch-memos`) and scan-gap protection (`--allow-gap`).
-  - Idempotent local SQLite storage (`donations`, `scan_runs`, `block_checkpoints`, `network_state`) with zero key persistence, deep common-ancestor reorg rollback, crash-safe `pending_rollback_height` recovery, and cumulative `scanned_height_range` reporting.
-  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with mandatory `csv_sha256` verification unless `--json-only`), standalone `export-pubkey` and `--expected-pubkey` pinning, and pure-Rust PDF audit reports with optional signed `--issuer` metadata and selective memo disclosure (`--include-memos`).
+  - Idempotent local SQLite storage (`donations`, `scan_runs`, `block_checkpoints`, `network_state`) with zero key persistence, deep common-ancestor reorg rollback, crash-safe `pending_rollback_height` recovery, and disjoint `scanned_ranges` / `unscanned_gaps` / `coverage_complete` tracking.
+  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with mandatory `csv_sha256` verification unless `--json-only`), standalone `export-pubkey` and `--expected-pubkey` pinning, and pure-Rust PDF audit reports with optional signed `--issuer` metadata, explicit incomplete-coverage warnings, and selective memo disclosure (`--include-memos`).
 - **Next Technical Milestones:**
-  - **UFVK Support:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation and net balance verification.
+  - **Chunked Checkpoint Scanning:** Periodic SQLite commit checkpoints during very large Mainnet ranges with automatic retry/backoff for transient gRPC interruptions.
   - **Pluggable Local Screening:** Local-only screening list hooks for observable transparent inputs with zero external API telemetry, plus reproducible release binaries for Linux, macOS, and Windows.
 
 ---

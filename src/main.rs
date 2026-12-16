@@ -167,7 +167,7 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let (mut client, tip_height) =
+            let (mut client, tip_height, initial_grpc_requests) =
                 match connect_and_validate_zaino(&endpoint, network, start_height).await {
                     Ok(res) => res,
                     Err(err) => {
@@ -196,6 +196,7 @@ async fn main() -> ExitCode {
                 reorg_window,
                 fetch_memos,
                 allow_gap,
+                initial_grpc_requests,
             )
             .await
             {
@@ -1904,5 +1905,115 @@ mod tests {
         // and batch 2 (40..60, empty trailing gap).
         assert_eq!(batches_visited, vec![0, 20, 40]);
         assert_eq!(total_scanned, 60);
+    }
+
+    #[test]
+    fn disjoint_scan_ranges_detect_coverage_gaps_in_json_and_pdf() {
+        let dir = temp_test_dir("disjoint_coverage_gaps");
+        let db_path = dir.join("gaps.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+        let out_dir = dir.join("reports_out");
+
+        let mut store = AuditStore::open(&db_path).expect("open gaps db");
+        // Scan run 1: blocks 100..=200
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                100,
+                200,
+                &"aa".repeat(32),
+                20,
+                &[],
+            )
+            .expect("record run 1");
+        // Scan run 2: disjoint range 500..=600 (leaving 201..=499 unscanned!)
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                500,
+                600,
+                &"bb".repeat(32),
+                20,
+                &[],
+            )
+            .expect("record run 2");
+        drop(store);
+
+        let exported = export_reports(&db_path, &key_path, &out_dir, false, Some("Gap Test Org"))
+            .expect("export gap report");
+
+        let json_path = out_dir.join("audit_report.json");
+        let pdf_path = out_dir.join("audit_report.pdf");
+        verify_report_file(
+            &json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&exported.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("gap report must verify VALID");
+
+        let json_text = fs::read_to_string(&json_path).expect("read json");
+        let pdf_bytes = fs::read(&pdf_path).expect("read pdf");
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("parse json");
+
+        assert_eq!(parsed["metadata"]["coverage_complete"], false);
+        assert_eq!(
+            parsed["metadata"]["scanned_ranges"],
+            serde_json::json!(["100..=200", "500..=600"])
+        );
+        assert_eq!(
+            parsed["metadata"]["unscanned_gaps"],
+            serde_json::json!(["201..=499"])
+        );
+        assert_eq!(
+            parsed["metadata"]["scanned_height_range"],
+            "100..=200, 500..=600 (GAPS: 201..=499)"
+        );
+        let completeness = parsed["methodology_and_limitations"]["data_completeness"]
+            .as_str()
+            .expect("data_completeness");
+        assert!(completeness.contains("INCOMPLETE COVERAGE"));
+        assert!(completeness.contains("201..=499"));
+
+        let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_lossy.contains("100..=200, 500..=600 (GAPS: 201..=499)"));
+        assert!(pdf_lossy.contains("INCOMPLETE COVERAGE"));
+        assert!(pdf_lossy.contains("201..=499"));
+
+        // Verify contiguous merging produces coverage_complete: true and empty unscanned_gaps.
+        let mut store2 = AuditStore::open_in_memory().expect("in-memory db");
+        store2
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                100,
+                &"aa".repeat(32),
+                20,
+                &[],
+            )
+            .unwrap();
+        store2
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                101,
+                200,
+                &"bb".repeat(32),
+                20,
+                &[],
+            )
+            .unwrap();
+        let (sk, _) = load_or_generate_signing_key(&key_path).unwrap();
+        let (contiguous_report, _) = build_signed_report(&store2, &sk, false, None).unwrap();
+        assert_eq!(contiguous_report.metadata.coverage_complete, Some(true));
+        assert_eq!(contiguous_report.metadata.scanned_ranges, vec!["1..=200"]);
+        assert_eq!(contiguous_report.metadata.unscanned_gaps, Some(Vec::new()));
+        assert_eq!(contiguous_report.metadata.scanned_height_range, "1..=200");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

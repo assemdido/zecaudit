@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use orchard::note_encryption::{
@@ -168,6 +170,7 @@ pub struct ScanSummary {
     pub total: PoolSummary,
     pub newly_inserted: usize,
     pub already_recorded: usize,
+    pub grpc_requests: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -362,6 +365,7 @@ pub fn summarize_payments(payments: &[DetectedPayment]) -> ScanSummary {
         total: make((total_count, total_zat)),
         newly_inserted: 0,
         already_recorded: 0,
+        grpc_requests: 0,
     }
 }
 
@@ -654,15 +658,34 @@ pub fn validate_lightd_info(
     })
 }
 
+/// Computes the starting block height for a transparent address query during Dynamic Gap Limit
+/// scanning. For child indices already known to be active from prior scans (`<= prior_max_used_tidx`),
+/// incremental scans (`effective_start_height > 1`) query only `effective_start_height..=end_height`
+/// to avoid re-fetching historical transactions, while indices beyond the high-water mark query
+/// `1..=end_height` to discover newly active batches.
+pub fn transparent_query_start_height(
+    effective_start_height: u64,
+    child_index: u32,
+    prior_max_used_tidx: Option<u32>,
+) -> u64 {
+    match prior_max_used_tidx {
+        Some(max_idx) if child_index <= max_idx && effective_start_height > 1 => {
+            effective_start_height
+        }
+        _ => 1,
+    }
+}
+
 /// Connects to the Zaino / Lightwalletd gRPC endpoint (with automatic WebPKI TLS for `https://`,
 /// 64 MiB decoding limit, and connect/request timeouts), warns on `stderr` for non-local
 /// plaintext `http://` on Testnet/Mainnet, verifies `GetLightdInfo`, and validates that
 /// `start_height <= chain_tip_height` before any database access occurs.
+/// Returns `(client, tip_height, grpc_requests_made)`.
 pub async fn connect_and_validate_zaino(
     endpoint: &str,
     network: CliNetwork,
     start_height: u64,
-) -> Result<(CompactTxStreamerClient<Channel>, u64), ScanError> {
+) -> Result<(CompactTxStreamerClient<Channel>, u64, u64), ScanError> {
     let (grpc_endpoint, uses_tls) = build_grpc_endpoint(endpoint)?;
 
     if !uses_tls && is_insecure_remote_endpoint(endpoint, network) {
@@ -699,7 +722,7 @@ pub async fn connect_and_validate_zaino(
         });
     }
 
-    Ok((client, tip_height))
+    Ok((client, tip_height, 2))
 }
 
 async fn fetch_block_hash_hex(
@@ -737,6 +760,7 @@ pub async fn scan_zaino(
     reorg_window: u64,
     fetch_memos: bool,
     allow_gap: bool,
+    initial_grpc_requests: u64,
 ) -> Result<ScanOutput, ScanError> {
     if gap_limit < DEFAULT_TRANSPARENT_GAP_LIMIT {
         return Err(ScanError::InvalidGapLimit(gap_limit));
@@ -748,6 +772,9 @@ pub async fn scan_zaino(
         });
     }
 
+    let grpc_counter = Arc::new(AtomicU64::new(initial_grpc_requests));
+
+    grpc_counter.fetch_add(1, Ordering::Relaxed);
     let end_block_hash = fetch_block_hash_hex(client, end_height).await?;
 
     // 0. Pre-scan checkpoint verification: detect shallow or deep reorgs, interrupted rollbacks
@@ -762,6 +789,7 @@ pub async fn scan_zaino(
 
     let reorg_outcome = {
         let rpc_client = client.clone();
+        let rpc_counter = Arc::clone(&grpc_counter);
         resolve_reorg_and_recovery(
             store,
             network.as_str(),
@@ -769,10 +797,12 @@ pub async fn scan_zaino(
             reorg_window,
             move |height| {
                 let mut c = rpc_client.clone();
+                let counter = Arc::clone(&rpc_counter);
                 async move {
                     if height > end_height {
                         Ok(None)
                     } else {
+                        counter.fetch_add(1, Ordering::Relaxed);
                         fetch_block_hash_hex(&mut c, height).await.map(Some)
                     }
                 }
@@ -817,6 +847,7 @@ pub async fn scan_zaino(
             pool_types: Vec::new(),
         };
 
+        grpc_counter.fetch_add(1, Ordering::Relaxed);
         let mut stream = client
             .get_block_range(range_req)
             .await
@@ -977,6 +1008,7 @@ pub async fn scan_zaino(
             let consensus_height = BlockHeight::from_u32(height_u32);
 
             if let std::collections::hash_map::Entry::Vacant(entry) = fetched_txs.entry(raw_txid) {
+                grpc_counter.fetch_add(1, Ordering::Relaxed);
                 let raw_tx = client
                     .get_transaction(TxFilter {
                         block: None,
@@ -1057,11 +1089,16 @@ pub async fn scan_zaino(
 
             for (offset, derived) in batch.iter().enumerate() {
                 let child_index = batch_start.saturating_add(offset as u32);
+                let query_start_height = transparent_query_start_height(
+                    effective_start_height,
+                    child_index,
+                    prior_max_used_tidx,
+                );
                 let filter = TransparentAddressBlockFilter {
                     address: derived.encoded.clone(),
                     range: Some(BlockRange {
                         start: Some(BlockId {
-                            height: 1,
+                            height: query_start_height,
                             hash: Vec::new(),
                         }),
                         end: Some(BlockId {
@@ -1072,15 +1109,19 @@ pub async fn scan_zaino(
                     }),
                 };
 
+                grpc_counter.fetch_add(1, Ordering::Relaxed);
                 let mut tx_stream = match client.get_taddress_transactions(filter.clone()).await {
                     Ok(resp) => resp.into_inner(),
-                    Err(status) if status.code() == Code::Unimplemented => client
-                        .get_taddress_txids(filter)
-                        .await
-                        .map_err(|e| {
-                            ScanError::GrpcFailed(format!("GetTaddressTxids: {}", e.message()))
-                        })?
-                        .into_inner(),
+                    Err(status) if status.code() == Code::Unimplemented => {
+                        grpc_counter.fetch_add(1, Ordering::Relaxed);
+                        client
+                            .get_taddress_txids(filter)
+                            .await
+                            .map_err(|e| {
+                                ScanError::GrpcFailed(format!("GetTaddressTxids: {}", e.message()))
+                            })?
+                            .into_inner()
+                    }
                     Err(status) => {
                         return Err(ScanError::GrpcFailed(format!(
                             "GetTaddressTransactions: {}",
@@ -1218,7 +1259,8 @@ pub async fn scan_zaino(
             .then_with(|| a.amount_zat.cmp(&b.amount_zat))
     });
 
-    let summary = summarize_payments(&payments);
+    let mut summary = summarize_payments(&payments);
+    summary.grpc_requests = grpc_counter.load(Ordering::Relaxed);
 
     Ok(ScanOutput {
         network: network.as_str(),
@@ -1241,4 +1283,402 @@ pub async fn scan_zaino(
 
 pub fn scan_output_to_json(output: &ScanOutput) -> Result<String, ScanError> {
     serde_json::to_string_pretty(output).map_err(|_| ScanError::SerializeFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll};
+    use std::time::Instant;
+
+    use tokio::net::TcpListener;
+    use tonic::body::Body as TonicBody;
+    use tonic::codegen::{Service, http, tokio_stream};
+    use tonic::server::{Grpc, NamedService, ServerStreamingService, UnaryService};
+    use tonic::{Request, Response, Status};
+    use zcash_client_backend::proto::compact_formats::CompactBlock;
+    use zcash_client_backend::proto::service::{
+        BlockId, BlockRange, ChainSpec, Empty, LightdInfo, RawTransaction,
+        TransparentAddressBlockFilter,
+    };
+    use zcash_keys::keys::UnifiedIncomingViewingKey;
+    use zcash_primitives::transaction::{TransactionData, TxVersion};
+    use zcash_protocol::consensus::{BlockHeight, BranchId};
+
+    use super::{
+        build_grpc_endpoint, connect_and_validate_zaino, scan_zaino,
+        transparent_query_start_height, validate_lightd_info,
+    };
+    use crate::keys::derive_transparent_address_batch;
+    use crate::network::CliNetwork;
+    use crate::store::AuditStore;
+
+    /// Public ZIP-316 documentation example UIVK (not a real wallet secret).
+    const EXAMPLE_MAINNET_UIVK: &str = "uivk1djetqg3fws7y7qu5tekynvcdhz69gsyq07ewvppmzxdqhpfzdgmx8urnkqzv7ylz78ez43ux266pqjhecd59fzhn7wpe6zarnzh804hjtkyad25ryqla5pnc8p5wdl3phj9fczhz64zprun3ux7y9jc08567xryumuz59rjmg4uuflpjqwnq0j0tzce0x74t4tv3gfjq7nczkawxy6y7hse733ae3vw7qfjd0ss0pytvezxp42p6rrpzeh6t2zrz7zpjk0xhngcm6gwdppxs58jkx56gsfflugehf5vjlmu7vj3393gj6u37wenavtqyhdvcdeaj86s6jczl4zq";
+
+    #[derive(Clone)]
+    struct MockStreamerState {
+        tip_height: Arc<AtomicU64>,
+        active_addresses: Arc<HashSet<String>>,
+        dummy_tx_bytes: Arc<Vec<u8>>,
+        taddr_requests_total: Arc<AtomicU64>,
+        taddr_historical_requests: Arc<AtomicU64>,
+        taddr_incremental_requests: Arc<AtomicU64>,
+    }
+
+    impl NamedService for MockStreamerState {
+        const NAME: &'static str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
+    }
+
+    struct GetLightdInfoSvc(MockStreamerState);
+    impl UnaryService<Empty> for GetLightdInfoSvc {
+        type Response = LightdInfo;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
+        fn call(&mut self, _req: Request<Empty>) -> Self::Future {
+            let tip = self.0.tip_height.load(Ordering::Relaxed);
+            Box::pin(async move {
+                Ok(Response::new(LightdInfo {
+                    chain_name: "regtest".to_string(),
+                    sapling_activation_height: 1,
+                    block_height: tip,
+                    ..Default::default()
+                }))
+            })
+        }
+    }
+
+    struct GetLatestBlockSvc(MockStreamerState);
+    impl UnaryService<ChainSpec> for GetLatestBlockSvc {
+        type Response = BlockId;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
+        fn call(&mut self, _req: Request<ChainSpec>) -> Self::Future {
+            let tip = self.0.tip_height.load(Ordering::Relaxed);
+            Box::pin(async move {
+                Ok(Response::new(BlockId {
+                    height: tip,
+                    hash: vec![0xAB; 32],
+                }))
+            })
+        }
+    }
+
+    struct GetBlockSvc;
+    impl UnaryService<BlockId> for GetBlockSvc {
+        type Response = CompactBlock;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
+        fn call(&mut self, req: Request<BlockId>) -> Self::Future {
+            let height = req.into_inner().height;
+            Box::pin(async move {
+                let mut hash = [0u8; 32];
+                hash[0..8].copy_from_slice(&height.to_le_bytes());
+                Ok(Response::new(CompactBlock {
+                    height,
+                    hash: hash.to_vec(),
+                    ..Default::default()
+                }))
+            })
+        }
+    }
+
+    struct GetBlockRangeSvc;
+    impl ServerStreamingService<BlockRange> for GetBlockRangeSvc {
+        type Response = CompactBlock;
+        type ResponseStream =
+            Pin<Box<dyn tokio_stream::Stream<Item = Result<CompactBlock, Status>> + Send>>;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Self::ResponseStream>, Status>> + Send>>;
+        fn call(&mut self, req: Request<BlockRange>) -> Self::Future {
+            let range = req.into_inner();
+            let start = range.start.map_or(1, |b| b.height);
+            let end = range.end.map_or(start, |b| b.height);
+            Box::pin(async move {
+                let blocks: Vec<Result<CompactBlock, Status>> = (start..=end)
+                    .map(|h| {
+                        let mut hash = [0u8; 32];
+                        hash[0..8].copy_from_slice(&h.to_le_bytes());
+                        Ok(CompactBlock {
+                            height: h,
+                            hash: hash.to_vec(),
+                            ..Default::default()
+                        })
+                    })
+                    .collect();
+                let stream: Self::ResponseStream = Box::pin(tokio_stream::iter(blocks));
+                Ok(Response::new(stream))
+            })
+        }
+    }
+
+    struct GetTaddrTxsSvc(MockStreamerState);
+    impl ServerStreamingService<TransparentAddressBlockFilter> for GetTaddrTxsSvc {
+        type Response = RawTransaction;
+        type ResponseStream =
+            Pin<Box<dyn tokio_stream::Stream<Item = Result<RawTransaction, Status>> + Send>>;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Self::ResponseStream>, Status>> + Send>>;
+        fn call(&mut self, req: Request<TransparentAddressBlockFilter>) -> Self::Future {
+            let state = self.0.clone();
+            let filter = req.into_inner();
+            Box::pin(async move {
+                state.taddr_requests_total.fetch_add(1, Ordering::Relaxed);
+                let start_h = filter
+                    .range
+                    .as_ref()
+                    .and_then(|r| r.start.as_ref())
+                    .map_or(1, |b| b.height);
+                if start_h <= 1 {
+                    state
+                        .taddr_historical_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    state
+                        .taddr_incremental_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+
+                // Every active address has a historical tx at block height 50.
+                let txs = if state.active_addresses.contains(&filter.address) && start_h <= 50 {
+                    vec![Ok(RawTransaction {
+                        data: (*state.dummy_tx_bytes).clone(),
+                        height: 50,
+                    })]
+                } else {
+                    Vec::new()
+                };
+                let stream: Self::ResponseStream = Box::pin(tokio_stream::iter(txs));
+                Ok(Response::new(stream))
+            })
+        }
+    }
+
+    impl Service<http::Request<TonicBody>> for MockStreamerState {
+        type Response = http::Response<TonicBody>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+            let state = self.clone();
+            match req.uri().path() {
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo" => Box::pin(async move {
+                    let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(GetLightdInfoSvc(state), req).await)
+                }),
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock" => Box::pin(async move {
+                    let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(GetLatestBlockSvc(state), req).await)
+                }),
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock" => Box::pin(async move {
+                    let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(GetBlockSvc, req).await)
+                }),
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange" => Box::pin(async move {
+                    let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.server_streaming(GetBlockRangeSvc, req).await)
+                }),
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTransactions" => {
+                    Box::pin(async move {
+                        let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
+                        Ok(grpc.server_streaming(GetTaddrTxsSvc(state), req).await)
+                    })
+                }
+                _ => Box::pin(async move {
+                    Ok(Status::unimplemented("unimplemented mock RPC").into_http())
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_gap_limit_benchmark_and_grpc_request_budget() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+        assert!(uivk.has_transparent());
+
+        // Derive 200 active transparent addresses (10 consecutive batches of gap_limit = 20).
+        let active_derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 200)
+            .expect("derive 200 transparent addresses");
+        let active_addresses: HashSet<String> =
+            active_derived.into_iter().map(|d| d.encoded).collect();
+        assert_eq!(active_addresses.len(), 200);
+
+        // Build a valid minimal v5 Zcash transaction for Transaction::read during the initial scan.
+        let tx_data = TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::for_height(&CliNetwork::Regtest, BlockHeight::from_u32(50)),
+            0,
+            BlockHeight::from_u32(0),
+            None,
+            None,
+            None,
+            None,
+        );
+        let tx = tx_data.freeze().expect("freeze minimal v5 tx");
+        let mut dummy_tx_bytes = Vec::new();
+        tx.write(&mut dummy_tx_bytes)
+            .expect("serialize minimal v5 tx");
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            active_addresses: Arc::new(active_addresses),
+            dummy_tx_bytes: Arc::new(dummy_tx_bytes),
+            taddr_requests_total: Arc::new(AtomicU64::new(0)),
+            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
+            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock gRPC port");
+        let addr = listener.local_addr().expect("mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+
+        // Pass 1: initial full scan (1..=100) discovering all 200 active addresses + 20 empty trailing gap.
+        let t0 = Instant::now();
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+                .await
+                .expect("connect to local mock gRPC");
+        let output1 = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            20,
+            10,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("initial 200-address scan must succeed");
+        let elapsed1 = t0.elapsed();
+
+        assert_eq!(output1.transparent_addresses_scanned, 220);
+        assert_eq!(output1.max_used_transparent_index, Some(199));
+        // Budget: 2 (LightdInfo + LatestBlock) + 1 (GetBlock tip) + 1 (GetBlockRange) + 220 (taddrs) = 224.
+        assert_eq!(output1.summary.grpc_requests, 224);
+        assert_eq!(state.taddr_requests_total.load(Ordering::Relaxed), 220);
+
+        store
+            .record_scan_run_with_state(
+                output1.network,
+                &output1.endpoint,
+                output1.start_height,
+                output1.end_height,
+                &output1.end_block_hash,
+                output1.transparent_gap_limit,
+                &output1.payments,
+                &output1.block_checkpoints,
+                output1.max_used_transparent_index,
+            )
+            .expect("persist pass 1");
+
+        // Pass 2: incremental scan (101..=105) reusing `max_used_transparent_index = 199`.
+        // Indices 0..=199 must use incremental range (101..=105), avoiding 200 redundant historical queries!
+        state.tip_height.store(105, Ordering::Relaxed);
+        state.taddr_requests_total.store(0, Ordering::Relaxed);
+        state.taddr_historical_requests.store(0, Ordering::Relaxed);
+        state.taddr_incremental_requests.store(0, Ordering::Relaxed);
+
+        let t1 = Instant::now();
+        let (mut client2, tip2, init_rpcs2) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 101)
+                .await
+                .expect("reconnect to mock gRPC");
+        let output2 = scan_zaino(
+            &mut store,
+            &mut client2,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            101,
+            tip2,
+            20,
+            10,
+            false,
+            false,
+            init_rpcs2,
+        )
+        .await
+        .expect("incremental 200-address scan must succeed");
+        let elapsed2 = t1.elapsed();
+
+        assert_eq!(output2.transparent_addresses_scanned, 220);
+        // Budget: 2 + 1 (tip hash) + 1 (reorg checkpoint hash at 100) + 1 (GetBlockRange) + 220 = 225.
+        assert_eq!(output2.summary.grpc_requests, 225);
+        assert_eq!(
+            state.taddr_incremental_requests.load(Ordering::Relaxed),
+            200
+        );
+        assert_eq!(state.taddr_historical_requests.load(Ordering::Relaxed), 20);
+        assert_eq!(transparent_query_start_height(101, 0, Some(199)), 101);
+        assert_eq!(transparent_query_start_height(101, 199, Some(199)), 101);
+        assert_eq!(transparent_query_start_height(101, 200, Some(199)), 1);
+
+        eprintln!(
+            "[benchmark] 200 active taddrs (10 batches + 1 empty gap = 220 scanned): pass1={}ms ({} gRPC reqs), pass2_incremental={}ms ({} gRPC reqs, 200 historical queries avoided)",
+            elapsed1.as_millis(),
+            output1.summary.grpc_requests,
+            elapsed2.as_millis(),
+            output2.summary.grpc_requests
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live network access to public Zcash Mainnet TLS endpoint"]
+    async fn mainnet_tls_lightd_info_live_check() {
+        let endpoint = std::env::var("ZECAUDIT_MAINNET_ENDPOINT")
+            .unwrap_or_else(|_| "https://zec.rocks:443".to_string());
+        let (grpc_ep, uses_tls) =
+            build_grpc_endpoint(&endpoint).expect("build Mainnet TLS endpoint");
+        assert!(uses_tls);
+
+        let channel = grpc_ep
+            .connect()
+            .await
+            .expect("connect over WebPKI TLS to Mainnet");
+        let mut client = zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient::new(channel)
+            .max_decoding_message_size(super::GRPC_MAX_DECODING_MESSAGE_SIZE);
+        let info = client
+            .get_lightd_info(Empty {})
+            .await
+            .expect("GetLightdInfo on Mainnet")
+            .into_inner();
+
+        assert_eq!(info.chain_name, "main");
+        assert!(info.block_height > 2_500_000);
+        validate_lightd_info(
+            CliNetwork::Mainnet,
+            &info.chain_name,
+            info.sapling_activation_height,
+        )
+        .expect("Mainnet GetLightdInfo validation must succeed");
+    }
 }

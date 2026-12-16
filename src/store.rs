@@ -27,6 +27,59 @@ pub struct NetworkState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanCoverage {
+    pub min_start_height: u64,
+    pub max_end_height: u64,
+    pub scanned_ranges: Vec<(u64, u64)>,
+    pub unscanned_gaps: Vec<(u64, u64)>,
+    pub coverage_complete: bool,
+}
+
+/// Merges overlapping or contiguous `(start_height, end_height)` intervals into sorted
+/// disjoint scanned ranges and computes any unscanned gaps between them.
+pub fn merge_scan_ranges(ranges: Vec<(u64, u64)>) -> Option<ScanCoverage> {
+    let mut valid: Vec<(u64, u64)> = ranges.into_iter().filter(|(s, e)| s <= e).collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_unstable();
+
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in valid {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+
+    let mut gaps: Vec<(u64, u64)> = Vec::new();
+    for window in merged.windows(2) {
+        let gap_start = window[0].1.saturating_add(1);
+        let gap_end = window[1].0.saturating_sub(1);
+        if gap_start <= gap_end {
+            gaps.push((gap_start, gap_end));
+        }
+    }
+
+    let min_start_height = merged.first().map(|r| r.0).unwrap_or(0);
+    let max_end_height = merged.last().map(|r| r.1).unwrap_or(0);
+    let coverage_complete = gaps.is_empty();
+
+    Some(ScanCoverage {
+        min_start_height,
+        max_end_height,
+        scanned_ranges: merged,
+        unscanned_gaps: gaps,
+        coverage_complete,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredScanRun {
     pub id: i64,
     pub network: String,
@@ -530,23 +583,26 @@ impl AuditStore {
         Ok(Some((height as u64, hash)))
     }
 
-    /// Returns the cumulative `(MIN(start_height), MAX(end_height))` across all valid scan runs
-    /// recorded for `network`.
-    pub fn cumulative_height_range_for_network(
+    /// Computes merged contiguous scan ranges and any disjoint unscanned gaps across all valid
+    /// scan runs recorded for `network`.
+    pub fn scan_coverage_for_network(
         &self,
         network: &str,
-    ) -> Result<Option<(u64, u64)>, StoreError> {
-        let (min_start, max_end): (Option<i64>, Option<i64>) = self.conn.query_row(
-            "SELECT MIN(start_height), MAX(end_height)
+    ) -> Result<Option<ScanCoverage>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT start_height, end_height
              FROM scan_runs
-             WHERE network = ?1 AND start_height <= end_height",
-            params![network],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+             WHERE network = ?1 AND start_height <= end_height
+             ORDER BY start_height ASC, end_height ASC",
         )?;
-        match (min_start, max_end) {
-            (Some(s), Some(e)) => Ok(Some((s as u64, e as u64))),
-            _ => Ok(None),
+        let mut rows = stmt.query(params![network])?;
+        let mut ranges = Vec::new();
+        while let Some(row) = rows.next()? {
+            let start = row.get::<_, i64>(0)? as u64;
+            let end = row.get::<_, i64>(1)? as u64;
+            ranges.push((start, end));
         }
+        Ok(merge_scan_ranges(ranges))
     }
 
     /// Atomically marks `pending_rollback_height` and rolls back donations, checkpoints, and

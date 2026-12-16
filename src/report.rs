@@ -32,6 +32,12 @@ pub struct ReportMetadata {
     pub start_height: u64,
     pub end_height: u64,
     pub scanned_height_range: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scanned_ranges: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unscanned_gaps: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_complete: Option<bool>,
     pub end_block_hash: String,
     pub transparent_gap_limit: u32,
     pub latest_scan_run_id: i64,
@@ -380,11 +386,19 @@ pub fn format_unix_utc(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn default_methodology() -> MethodologyAndLimitations {
+fn default_methodology(unscanned_gaps: &[String]) -> MethodologyAndLimitations {
+    let data_completeness = if unscanned_gaps.is_empty() {
+        "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches.".to_string()
+    } else {
+        format!(
+            "Data Completeness: WARNING -- INCOMPLETE COVERAGE DETECTED. This database contains disjoint scanned block ranges with unscanned gaps ({}). Any donations confirmed inside those unscanned block heights are NOT included in this report. Furthermore, completeness always depends on scanning from the true wallet creation (birthday) height through the target end height using a trustworthy, fully synced Zaino indexer.",
+            unscanned_gaps.join(", ")
+        )
+    };
     MethodologyAndLimitations {
         verification_scope: "All shielded notes across Sapling, Orchard, and Ironwood (NU6.3) were detected locally via trial decryption using a read-only Unified Incoming Viewing Key (UIVK). Transparent external p2pkh receiving addresses (m/44'/133'/account'/0/i) were derived locally in consecutive dynamic gap-limit batches and queried against the local Zaino gRPC indexer until a full empty batch was observed. No seed phrase or spending key was ever requested, and no viewing key material was logged, persisted in SQLite, or transmitted over any network.".to_string(),
         cryptographic_integrity: "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.".to_string(),
-        data_completeness: "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches.".to_string(),
+        data_completeness,
         shielded_pool_limitations: "Zcash shielded pools (Sapling, Orchard, and Ironwood) cryptographically conceal sender addresses and funding provenance on-chain. An Incoming Viewing Key proves receipt of confirmed funds and exact amounts, but cannot cryptographically identify the sender or source pool for shielded transactions or shielded-to-transparent deshielding outputs. Such transactions are explicitly labeled as 'Insufficient information / Unverifiable' with sender_identified set to false. Any decrypted memo text is self-declared free text from the sender (not cryptographic proof of identity) and is redacted by default unless --include-memos is explicitly enabled.".to_string(),
         classification_definitions: vec![
             ClassificationDefinition {
@@ -617,10 +631,48 @@ pub fn build_signed_report(
         .map_err(|_| ReportError::TimeError)?
         .as_secs();
 
-    let (cum_start, cum_end) = store
-        .cumulative_height_range_for_network(&latest_run.network)?
-        .unwrap_or((latest_run.start_height, latest_run.end_height));
-    let scanned_height_range = format!("{cum_start}..={cum_end}");
+    let (cum_start, cum_end, scanned_ranges, unscanned_gaps, coverage_complete) =
+        match store.scan_coverage_for_network(&latest_run.network)? {
+            Some(cov) => {
+                let ranges: Vec<String> = cov
+                    .scanned_ranges
+                    .into_iter()
+                    .map(|(s, e)| format!("{s}..={e}"))
+                    .collect();
+                let gaps: Vec<String> = cov
+                    .unscanned_gaps
+                    .into_iter()
+                    .map(|(s, e)| format!("{s}..={e}"))
+                    .collect();
+                (
+                    cov.min_start_height,
+                    cov.max_end_height,
+                    ranges,
+                    gaps,
+                    cov.coverage_complete,
+                )
+            }
+            None => (
+                latest_run.start_height,
+                latest_run.end_height,
+                vec![format!(
+                    "{}..={}",
+                    latest_run.start_height, latest_run.end_height
+                )],
+                Vec::new(),
+                true,
+            ),
+        };
+    let scanned_height_range = if coverage_complete {
+        format!("{cum_start}..={cum_end}")
+    } else {
+        format!(
+            "{} (GAPS: {})",
+            scanned_ranges.join(", "),
+            unscanned_gaps.join(", ")
+        )
+    };
+    let methodology_and_limitations = default_methodology(&unscanned_gaps);
     let metadata = ReportMetadata {
         tool_name: env!("CARGO_PKG_NAME").to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -630,6 +682,9 @@ pub fn build_signed_report(
         start_height: cum_start,
         end_height: cum_end,
         scanned_height_range,
+        scanned_ranges,
+        unscanned_gaps: Some(unscanned_gaps),
+        coverage_complete: Some(coverage_complete),
         end_block_hash: latest_run.end_block_hash,
         transparent_gap_limit: latest_run.transparent_gap_limit,
         latest_scan_run_id: latest_run.id,
@@ -639,7 +694,6 @@ pub fn build_signed_report(
         generated_at_utc: format_unix_utc(now_unix),
     };
 
-    let methodology_and_limitations = default_methodology();
     let mut payments: Vec<ReportPayment> = stored_donations
         .into_iter()
         .map(|d| to_report_payment(d, include_memos))
@@ -1145,11 +1199,52 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         false,
     );
     layout.add_labeled_value("Network:", &report.metadata.network, false);
-    layout.add_labeled_value(
-        "Scanned Height Range:",
-        &format!("{} (inclusive)", report.metadata.scanned_height_range),
-        false,
-    );
+    let range_display = format!("{} (inclusive)", report.metadata.scanned_height_range);
+    for (idx, line) in wrap_words(&range_display, 68).iter().enumerate() {
+        let label = if idx == 0 {
+            "Scanned Height Range:"
+        } else {
+            ""
+        };
+        layout.add_labeled_value(label, line, false);
+    }
+    if report.metadata.coverage_complete == Some(false) {
+        let gaps_str = report
+            .metadata
+            .unscanned_gaps
+            .as_deref()
+            .unwrap_or(&[])
+            .join(", ");
+        let warning = format!("WARNING - INCOMPLETE COVERAGE (unscanned gaps: {gaps_str})");
+        for (idx, line) in wrap_words(&warning, 66).iter().enumerate() {
+            layout.ensure_space(15.0);
+            if idx == 0 {
+                layout.draw_text_at(
+                    MARGIN_X,
+                    layout.y,
+                    PdfFont::Bold,
+                    9.5,
+                    "Coverage Status:",
+                    (0.68, 0.12, 0.12),
+                );
+            }
+            layout.draw_text_at(
+                MARGIN_X + 145.0,
+                layout.y,
+                PdfFont::Bold,
+                9.0,
+                line,
+                (0.68, 0.12, 0.12),
+            );
+            layout.y -= 14.0;
+        }
+    } else if report.metadata.coverage_complete == Some(true) {
+        layout.add_labeled_value(
+            "Coverage Status:",
+            "Complete (contiguous scanned range)",
+            false,
+        );
+    }
     if !report.metadata.end_block_hash.is_empty() {
         layout.add_labeled_value("End Block Hash:", &report.metadata.end_block_hash, true);
     }
