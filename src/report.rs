@@ -25,6 +25,8 @@ pub struct ReportMetadata {
     pub tool_name: String,
     pub tool_version: String,
     pub report_schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
     pub network: String,
     pub start_height: u64,
     pub end_height: u64,
@@ -119,6 +121,8 @@ pub struct ExportResult {
     pub pdf_report_path: String,
     pub signing_key_generated: bool,
     pub memos_included: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
     pub algorithm: &'static str,
     pub public_key_hex: String,
     pub payload_sha256: String,
@@ -506,12 +510,20 @@ pub fn render_audit_report_csv(
         .map_err(|e| ReportError::CsvEncodeFailed(e.to_string()))
 }
 
+fn normalize_issuer(issuer: Option<&str>) -> Option<String> {
+    issuer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 /// Builds and signs an audit report directly from an open `AuditStore`, returning
 /// both the signed report structure and the exact deterministic CSV bytes.
 pub fn build_signed_report(
     store: &AuditStore,
     signing_key: &SigningKey,
     include_memos: bool,
+    issuer: Option<&str>,
 ) -> Result<(SignedAuditReport, Vec<u8>), ReportError> {
     let latest_run = store
         .latest_scan_run()?
@@ -529,6 +541,7 @@ pub fn build_signed_report(
         tool_name: env!("CARGO_PKG_NAME").to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        issuer: normalize_issuer(issuer),
         network: latest_run.network,
         start_height: latest_run.start_height,
         end_height: latest_run.end_height,
@@ -595,10 +608,11 @@ pub fn export_reports(
     key_file: &Path,
     out_dir: &Path,
     include_memos: bool,
+    issuer: Option<&str>,
 ) -> Result<ExportResult, ReportError> {
     let store = AuditStore::open_existing(db_path)?;
     let (signing_key, signing_key_generated) = load_or_generate_signing_key(key_file)?;
-    let (report, csv_bytes) = build_signed_report(&store, &signing_key, include_memos)?;
+    let (report, csv_bytes) = build_signed_report(&store, &signing_key, include_memos, issuer)?;
 
     fs::create_dir_all(out_dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
 
@@ -624,6 +638,7 @@ pub fn export_reports(
         pdf_report_path: pdf_path.display().to_string(),
         signing_key_generated,
         memos_included: include_memos,
+        issuer: report.metadata.issuer,
         algorithm: SIGNATURE_ALGORITHM,
         public_key_hex: report.signature.public_key_hex,
         payload_sha256: report.signature.payload_sha256,
@@ -988,6 +1003,14 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
 
     // Section 1: Metadata
     layout.add_section_heading("1. Audit Metadata");
+    if let Some(issuer) = &report.metadata.issuer {
+        let safe_issuer = sanitize_pdf_ascii(issuer);
+        let wrapped = wrap_words(&safe_issuer, 68);
+        for (idx, line) in wrapped.iter().enumerate() {
+            let label = if idx == 0 { "Issuer:" } else { "" };
+            layout.add_labeled_value(label, line, false);
+        }
+    }
     layout.add_labeled_value(
         "Tool & Schema:",
         &format!(

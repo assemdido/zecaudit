@@ -41,32 +41,21 @@ ZecAudit enforces the following security invariants by design:
 
 ZecAudit is built on the stable `librustzcash` NU6.3 / Ironwood crate stack (`zcash_keys 0.16`, `zcash_protocol 0.10`, `zcash_address 0.13`, `zcash_client_backend 0.24`, `zcash_primitives 0.30`, `orchard 0.15`, `sapling-crypto 0.7`, `zcash_transparent 0.10`):
 
-```text
-+-----------------------+      local read       +----------------------+
-| .secrets/campaign.uivk| --------------------> |     zecaudit CLI     |
-| (read-only UIVK, 600) |                       |  (100% local memory) |
-+-----------------------+                       +----------+-----------+
-                                                           |
-               gRPC CompactBlock stream &                  | local SQLite
-               transparent tx queries ONLY                 | UNIQUE(network, txid,
-               (never calls wallet RPC)                    |        pool, output_index)
-                                                           v
-+-----------------------+                       +----------+-----------+
-|  Zaino gRPC Indexer   | <-------------------- |     zecaudit.db      |
-| (CompactTxStreamer)   |                       | (donations,          |
-+-----------------------+                       |  scan_runs; NO UIVK) |
-                                                +----------+-----------+
-                                                           |
-                                                           | Ed25519 sign +
-                                                           | RFC 4180 CSV +
-                                                           | pure-Rust PDF
-                                                           v
-                                                +----------+-----------+
-                                                | reports_out/         |
-                                                | - audit_report.json  |
-                                                | - audit_report.csv   |
-                                                | - audit_report.pdf   |
-                                                +----------------------+
+```mermaid
+flowchart LR
+    UIVK[".secrets/campaign.uivk\n(Read-Only UIVK, chmod 600)"]
+    SKEY[".secrets/signing.key\n(Ed25519 Key, chmod 600)"]
+    CLI["zecaudit CLI\n(100% Local Memory Decryption)"]
+    ZAINO["Zaino gRPC Indexer\n(CompactTxStreamer Only)"]
+    DB[("zecaudit.db\n(SQLite: donations & scan_runs;\nNO Viewing Key Stored)")]
+    OUT["reports_out/\n- audit_report.json (Ed25519 Signed)\n- audit_report.csv (RFC 4180 + SHA-256)\n- audit_report.pdf (Pure-Rust PDF)"]
+
+    UIVK -->|"Local read only\n(never transmitted)"| CLI
+    CLI <-->|"GetBlockRange, GetTaddressTransactions,\noptional GetTransaction (--fetch-memos)"| ZAINO
+    CLI -->|"Idempotent writes &\nreorg checkpoint rollback"| DB
+    DB -->|"export-report\n(optional --issuer, --include-memos)"| CLI
+    SKEY -->|"Local Ed25519 signing"| CLI
+    CLI -->|"Tamper-evident artifacts"| OUT
 ```
 
 ### Supported Pools
@@ -88,9 +77,33 @@ ZecAudit is built on the stable `librustzcash` NU6.3 / Ironwood crate stack (`zc
 ### Cryptographic Report Integrity vs. Data Completeness, CSV Ledger, and Pure-Rust PDF
 
 - **Cryptographic Integrity vs. Data Completeness:** Every exported JSON and PDF report explicitly distinguishes between **Cryptographic Integrity** (Ed25519 + SHA-256 prove that `audit_report.json` and `audit_report.csv` have not been modified since signing) and **Data Completeness** (completeness depends on scanning from the true wallet birthday/creation height through the target tip, recorded in `metadata.scanned_height_range`, against a trustworthy Zaino indexer).
-- **JSON Report (`audit_report.json`):** Contains `metadata` (including `scanned_height_range` and `end_block_hash`), `methodology_and_limitations`, `summary`, `payments`, `csv_sha256`, and `signature` (`Ed25519`, `public_key_hex`, `payload_sha256`, `signature_hex`). Verification enforces `#[serde(deny_unknown_fields)]`, recomputes `SHA-256` over the canonical unsigned payload (including `csv_sha256`), and verifies the Ed25519 signature strictly (`verify_strict`).
+- **JSON Report (`audit_report.json`):** Contains `metadata` (including optional `issuer`, `scanned_height_range`, `end_block_hash`, and `memos_included`), `methodology_and_limitations`, `summary`, `payments`, `csv_sha256`, and `signature` (`Ed25519`, `public_key_hex`, `payload_sha256`, `signature_hex`). Verification enforces `#[serde(deny_unknown_fields)]`, recomputes `SHA-256` over the canonical unsigned payload (including `issuer` and `csv_sha256`), and verifies the Ed25519 signature strictly (`verify_strict`).
 - **CSV Accounting Ledger (`audit_report.csv`):** Generated with the `csv` crate (RFC 4180 compliant) in deterministic order (`block_height ASC, txid ASC, pool ASC, output_index ASC`) with fixed-point `amount_zec` formatting and CSV formula injection protection (`=`, `+`, `-`, `@`). Its `SHA-256` digest is embedded in `audit_report.json` prior to Ed25519 signing and verified automatically by `verify-report`.
-- **PDF Report (`audit_report.pdf`):** Rendered in pure Rust via `pdf-writer` using standard built-in PDF Type1 fonts (`Helvetica`, `Helvetica-Bold`, `Courier`) with zero external `.ttf` files or native system libraries.
+- **PDF Report (`audit_report.pdf`):** Rendered in pure Rust via `pdf-writer` using standard built-in PDF Type1 fonts (`Helvetica`, `Helvetica-Bold`, `Courier`) with zero external `.ttf` files or native system libraries, displaying optional sanitized `Issuer:` metadata in the report header.
+
+---
+
+## Installation
+
+### Install from Source (Cargo)
+
+Requires a Rust toolchain (`rustc` / `cargo`, edition 2024; verified on `rustc 1.100.1`):
+
+```bash
+git clone https://github.com/assemdido/zecaudit.git
+cd zecaudit
+cargo install --path .
+```
+
+Verify the installation:
+
+```bash
+zecaudit --version
+```
+
+### Prebuilt Binaries (GitHub Releases)
+
+Download prebuilt release archives and SHA-256 checksums directly from the [GitHub Releases](https://github.com/assemdido/zecaudit/releases) page, verify the archive checksum, and place the `zecaudit` binary on your `PATH`.
 
 ---
 
@@ -105,10 +118,10 @@ ZecAudit is built on the stable `librustzcash` NU6.3 / Ironwood crate stack (`zc
 
 ```bash
 cargo test
-cargo build
+cargo build --release
 ```
 
-All 10 unit and integration tests verify:
+All 11 unit and integration tests verify:
 - Zero key leakage in `inspect-key` outputs and error messages.
 - Transparent gap-limit derivation (`0..20`), Dynamic Gap Limit expansion across multiple consecutive batches, and fixed-point ZEC formatting.
 - Scan JSON summary contract (`transparent_addresses_scanned`, `fetch_memos`, `reorg_detected`, pool summaries).
@@ -116,6 +129,7 @@ All 10 unit and integration tests verify:
 - Reorg detection (`end_block_hash` mismatch), legacy schema migration, atomic `--reorg-window` rollback preserving finalized donations, and duplicate-free post-reorg rescan.
 - ZIP-302 memo parsing across `Memo::Empty`, `Memo::Text` (with control-character sanitization), `Memo::Arbitrary`, and invalid UTF-8 (`binary_or_non_utf8`).
 - Selective memo disclosure (`--include-memos` redacted by default vs. opt-in disclosure across JSON, CSV, and PDF) with formula-injection neutralization and WinAnsi-safe PDF rendering.
+- Optional report `--issuer` metadata inclusion in signed JSON and PDF header (Type1-safe sanitization), backward compatibility when omitted, and tamper detection when modified or removed.
 - Ed25519 key generation (`chmod 600`), deterministic JSON/CSV/PDF export, Cryptographic Integrity vs. Data Completeness disclosures, updated risk classification text, valid signature verification, and tamper detection across JSON amounts, text fields, signatures, injected fields, and CSV cells.
 - CSV formula injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
@@ -177,6 +191,7 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transpa
   "end_block_hash": "<canonical-hex-block-hash-at-110>",
   "transparent_gap_limit": 20,
   "transparent_addresses_scanned": 40,
+  "fetch_memos": true,
   "reorg_detected": false,
   "reorg_rollback_height": null,
   "payments": [
@@ -190,7 +205,9 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transpa
       "detected": true,
       "sender_identified": false,
       "classification": "Insufficient information / Unverifiable",
-      "limitations": "Ironwood (NU6.3) shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key."
+      "limitations": "Ironwood (NU6.3) shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key. Decrypted memo is self-declared free text from the sender and is not cryptographic proof of sender identity.",
+      "memo_status": "text",
+      "memo_text": "Q4 Emergency Relief Grant"
     },
     {
       "network": "regtest",
@@ -202,7 +219,8 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transpa
       "detected": true,
       "sender_identified": false,
       "classification": "Insufficient information / Unverifiable",
-      "limitations": "Sapling shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key."
+      "limitations": "Sapling shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key.",
+      "memo_status": "empty"
     },
     {
       "network": "regtest",
@@ -214,7 +232,8 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transpa
       "detected": true,
       "sender_identified": false,
       "classification": "Insufficient information / Unverifiable",
-      "limitations": "Transparent output funded from a shielded pool (no transparent inputs): sender address and origin are cryptographically hidden on-chain and cannot be verified."
+      "limitations": "Transparent output funded from a shielded pool (no transparent inputs): sender address and origin are cryptographically hidden on-chain and cannot be verified.",
+      "memo_status": "not_applicable"
     }
   ],
   "summary": {
@@ -233,24 +252,29 @@ Re-running the exact same `scan` command produces `"newly_inserted": 0, "already
 
 ### 3. Export Signed JSON, CSV, and PDF Reports (`export-report`)
 
-Generates `.secrets/signing.key` (mode `0600`) if absent, reads confirmed donations from SQLite, and writes `audit_report.json`, deterministic `audit_report.csv` (with its SHA-256 digest signed inside the JSON report), and `audit_report.pdf`. By default, decrypted memo text is **redacted** (only `memo_status` is exported); pass `--include-memos` to explicitly opt in to disclosing memo text across JSON, CSV (formula-injection protected), and PDF (WinAnsi-safe):
+Generates `.secrets/signing.key` (mode `0600`) if absent, reads confirmed donations from SQLite, and writes `audit_report.json`, deterministic `audit_report.csv` (with its SHA-256 digest signed inside the JSON report), and `audit_report.pdf`.
+
+- Pass `--issuer <NAME>` to embed the issuing organization or campaign name in signed `metadata.issuer` and the PDF metadata header (any post-signing edit to `issuer` is rejected by `verify-report`).
+- By default, decrypted memo text is **redacted** (only `memo_status` is exported); pass `--include-memos` to explicitly opt in to disclosing memo text across JSON, CSV (formula-injection protected), and PDF (WinAnsi-safe):
 
 ```bash
-# Default (memos redacted for donor privacy):
-zecaudit export-report \
-  --db zecaudit.db \
-  --key-file .secrets/signing.key \
-  --out-dir ./reports_out
-
-# Opt-in selective disclosure of decrypted memos:
+# Default (memos redacted for donor privacy, with signed issuer metadata):
 zecaudit export-report \
   --db zecaudit.db \
   --key-file .secrets/signing.key \
   --out-dir ./reports_out \
+  --issuer "Zcash Community Relief Fund"
+
+# Opt-in selective disclosure of decrypted memos with signed issuer metadata:
+zecaudit export-report \
+  --db zecaudit.db \
+  --key-file .secrets/signing.key \
+  --out-dir ./reports_out \
+  --issuer "Zcash Community Relief Fund" \
   --include-memos
 ```
 
-Example output:
+Example output (with `--issuer` and `--include-memos`):
 
 ```json
 {
@@ -258,7 +282,8 @@ Example output:
   "csv_report_path": "./reports_out/audit_report.csv",
   "pdf_report_path": "./reports_out/audit_report.pdf",
   "signing_key_generated": false,
-  "memos_included": false,
+  "memos_included": true,
+  "issuer": "Zcash Community Relief Fund",
   "algorithm": "Ed25519",
   "public_key_hex": "b519b97dc6a3c0301f7a5162a19eb52fd06a4707aa98579610ea32c234fab0e6",
   "payload_sha256": "aa868c0dc4f69427bcfde7b55712a23ad3da4bca10e27883fa7979d7834fa2ef",
@@ -313,7 +338,7 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
   - Local ZIP-316 UIVK inspection and Dynamic Gap Limit transparent `p2pkh` derivation (`transparent_addresses_scanned`).
   - Zaino gRPC scanning across Transparent, Sapling, Orchard, and Ironwood (NU6.3) with opt-in local encrypted memo decryption (`--fetch-memos`) for detected shielded transactions.
   - Idempotent local SQLite storage (`donations`, `scan_runs`) with zero key persistence, backward-compatible migrations, and automatic reorg checkpoint detection & atomic rollback (`--reorg-window`).
-  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with selective memo disclosure (`--include-memos`) and explicit Cryptographic Integrity vs. Data Completeness disclosures.
+  - Ed25519-signed English JSON, deterministic RFC 4180 CSV accounting exports (with `csv_sha256` integrity binding and formula injection protection), and pure-Rust PDF audit reports with optional signed `--issuer` metadata, selective memo disclosure (`--include-memos`), and explicit Cryptographic Integrity vs. Data Completeness disclosures.
 - **Next Technical Milestones:**
   - **Mainnet and Testnet Support:** End-to-end validation and sync checkpointing against live Z3 (`zebra` + `zaino`) nodes on Mainnet and Testnet.
   - **UFVK Support:** Optional Unified Full Viewing Key (UFVK) support for outgoing spend/change reconciliation and net balance verification.

@@ -90,6 +90,10 @@ enum Commands {
         /// Explicitly disclose decrypted memo text in exported JSON, CSV, and PDF reports (redacted by default).
         #[arg(long, default_value_t = false)]
         include_memos: bool,
+
+        /// Optional issuing organization or campaign name embedded in signed report metadata and PDF header.
+        #[arg(long, value_name = "NAME")]
+        issuer: Option<String>,
     },
 
     /// Verify the SHA-256 digest, Ed25519 signature, and optional CSV digest of an audit report.
@@ -201,7 +205,8 @@ async fn main() -> ExitCode {
             key_file,
             out_dir,
             include_memos,
-        } => match export_reports(&db, &key_file, &out_dir, include_memos) {
+            issuer,
+        } => match export_reports(&db, &key_file, &out_dir, include_memos, issuer.as_deref()) {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
                     println!("{json}");
@@ -524,9 +529,11 @@ mod tests {
         drop(store);
 
         // Export generates Ed25519 key with 0600 permissions, signed JSON, and pure-Rust PDF.
-        let export1 = export_reports(&db_path, &key_path, &out_dir, false).expect("export reports");
+        let export1 =
+            export_reports(&db_path, &key_path, &out_dir, false, None).expect("export reports");
         assert!(export1.signing_key_generated);
         assert!(!export1.memos_included);
+        assert!(export1.issuer.is_none());
         assert_eq!(export1.algorithm, "Ed25519");
         assert_eq!(export1.payments_count, 3);
 
@@ -543,7 +550,7 @@ mod tests {
 
         // Second export reuses the existing key and yields the exact same public key.
         let export2 =
-            export_reports(&db_path, &key_path, &out_dir, false).expect("re-export reports");
+            export_reports(&db_path, &key_path, &out_dir, false, None).expect("re-export reports");
         assert!(!export2.signing_key_generated);
         assert_eq!(export2.public_key_hex, export1.public_key_hex);
 
@@ -993,8 +1000,8 @@ mod tests {
         drop(store);
 
         // Mode A: default (--include-memos = false) -> memo text strictly redacted everywhere.
-        let exp_redacted =
-            export_reports(&db_path, &key_path, &out_redacted, false).expect("export redacted");
+        let exp_redacted = export_reports(&db_path, &key_path, &out_redacted, false, None)
+            .expect("export redacted");
         assert!(!exp_redacted.memos_included);
 
         let redacted_json_path = out_redacted.join("audit_report.json");
@@ -1024,8 +1031,8 @@ mod tests {
         assert!(parsed_redacted["payments"][1]["memo"].is_null());
 
         // Mode B: opt-in (--include-memos = true) -> memo disclosed, CSV neutralized, PDF WinAnsi-safe.
-        let exp_disclosed =
-            export_reports(&db_path, &key_path, &out_disclosed, true).expect("export disclosed");
+        let exp_disclosed = export_reports(&db_path, &key_path, &out_disclosed, true, None)
+            .expect("export disclosed");
         assert!(exp_disclosed.memos_included);
         assert_ne!(exp_disclosed.csv_sha256, exp_redacted.csv_sha256);
 
@@ -1083,6 +1090,93 @@ mod tests {
             verify_report_file(&disclosed_json_path, None),
             Err(ReportError::CsvHashMismatch)
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_issuer_metadata_is_signed_rendered_and_tamper_evident() {
+        let dir = temp_test_dir("report_issuer");
+        let db_path = dir.join("issuer_test.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+        let out_with_issuer = dir.join("out_with_issuer");
+        let out_without_issuer = dir.join("out_without_issuer");
+
+        let mut store = AuditStore::open(&db_path).expect("open issuer db");
+        let end_hash = "ff".repeat(32);
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &end_hash,
+                20,
+                &sample_payments(),
+            )
+            .expect("record sample scan");
+        drop(store);
+
+        // Includes a Unicode em-dash (\u{2014}) to verify safe PDF Type1 sanitization.
+        let issuer_name = "Zcash Community Relief Fund \u{2014} 2026";
+        let export_with = export_reports(
+            &db_path,
+            &key_path,
+            &out_with_issuer,
+            false,
+            Some(issuer_name),
+        )
+        .expect("export with issuer");
+        assert_eq!(export_with.issuer.as_deref(), Some(issuer_name));
+
+        let json_path = out_with_issuer.join("audit_report.json");
+        let pdf_path = out_with_issuer.join("audit_report.pdf");
+        verify_report_file(&json_path, None).expect("report with issuer must verify VALID");
+
+        let json_text = fs::read_to_string(&json_path).expect("read json");
+        let pdf_bytes = fs::read(&pdf_path).expect("read pdf");
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("parse json");
+        assert_eq!(parsed["metadata"]["issuer"], issuer_name);
+
+        let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_bytes.starts_with(b"%PDF-1."));
+        assert!(pdf_lossy.contains("Issuer:"));
+        assert!(
+            pdf_lossy.contains("Zcash Community Relief Fund - 2026"),
+            "PDF header must render sanitized Type1-safe issuer name"
+        );
+
+        // Tamper 1: modifying the issuer name must break SHA-256 / Ed25519 verification.
+        let tampered_issuer =
+            json_text.replacen("Zcash Community Relief Fund", "Imposter Relief Fund", 1);
+        assert!(matches!(
+            verify_report_json(&tampered_issuer),
+            Err(ReportError::HashMismatch)
+        ));
+
+        // Tamper 2: stripping the issuer field from signed JSON must also fail verification.
+        let mut stripped = parsed.clone();
+        stripped["metadata"]
+            .as_object_mut()
+            .expect("metadata object")
+            .remove("issuer");
+        let stripped_json = serde_json::to_string_pretty(&stripped).expect("reserialize");
+        assert!(matches!(
+            verify_report_json(&stripped_json),
+            Err(ReportError::HashMismatch)
+        ));
+
+        // Backward compatibility: omitting --issuer omits the JSON key and still verifies VALID.
+        let export_without = export_reports(&db_path, &key_path, &out_without_issuer, false, None)
+            .expect("export without issuer");
+        assert!(export_without.issuer.is_none());
+        let no_issuer_json_path = out_without_issuer.join("audit_report.json");
+        let no_issuer_json = fs::read_to_string(&no_issuer_json_path).expect("read json");
+        let parsed_no_issuer: serde_json::Value =
+            serde_json::from_str(&no_issuer_json).expect("parse json");
+        assert!(parsed_no_issuer["metadata"].get("issuer").is_none());
+        verify_report_file(&no_issuer_json_path, None)
+            .expect("report without issuer must verify VALID");
 
         let _ = fs::remove_dir_all(&dir);
     }
