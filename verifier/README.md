@@ -1,0 +1,48 @@
+# ZecAudit Offline Browser Verifier
+
+A standalone, single-file, zero-dependency HTML verifier (`verifier.html`) for independently verifying ZecAudit signed donation audit reports (`audit_report.json` and `audit_report.csv`) completely offline in any modern web browser.
+
+---
+
+## Quick Start (100% Offline)
+
+1. Open `verifier.html` directly from your local filesystem (`file:///.../verifier/verifier.html`) in Firefox, Chrome, Brave, Edge, or Safari -- no web server, no build step, and no internet connection required.
+2. Drop or select `audit_report.json` (required).
+3. Drop or select `audit_report.csv` (required by default whenever `csv_sha256` is present in the JSON report).
+4. Paste the issuer's out-of-band Ed25519 public key (64 hex characters) or upload their `pub.hex` file (exported via `zecaudit export-pubkey`) to pin the issuer identity.
+5. Click **Verify Report**.
+6. Click **Clear / Reset** when finished to clear all loaded files and rendered fields from browser memory.
+
+---
+
+## How Verification Works (Parity with `zecaudit verify-report`)
+
+`verifier.html` reproduces the exact cryptographic verification contract implemented in `src/report.rs`:
+
+1. **Strict JSON Parsing & Schema Validation:** Reads `audit_report.json` as raw UTF-8 bytes using a BigInt-exact JSON parser (preserving full `u64`/`i64` precision, including values up to and beyond `2100000000000000 zat`), rejects duplicate keys and unknown fields (`deny_unknown_fields`), and preserves backward compatibility with legacy `v0.1.x` reports that omit optional `v0.1.2`/`v0.2.x` fields.
+2. **Canonical Payload Re-Serialization & `payload_sha256`:** Reconstructs the exact compact JSON byte sequence produced by Rust `serde_json::to_vec(&CanonicalPayloadRef)` (preserving exact struct field order, `skip_serializing_if` omission rules, and `serde_json` string escaping) and checks `SHA-256(canonical_bytes) == signature.payload_sha256`.
+3. **Strict Ed25519 Verification:** Verifies the 64-byte Ed25519 signature directly over `canonical_bytes` (matching `ed25519-dalek::VerifyingKey::verify_strict`: canonical curve point encodings, `S < L`, and rejection of small-order public keys and `R` points). Uses native browser `crypto.subtle` (`WebCrypto`) when supported, and automatically falls back to an audited, self-contained Pure-JS RFC 8032 strict Ed25519 + SHA-256/SHA-512 implementation in older browsers or restricted `file://` contexts.
+4. **Signing Key Fingerprint Check:** Computes `SHA-256(public_key_32_bytes)[0..16]` (hex) and confirms it matches `metadata.signing_key_fingerprint` when present.
+5. **Expected Issuer Public Key Pinning:** When provided, validates the 32-byte Ed25519 expected public key and enforces an exact match against `signature.public_key_hex`.
+6. **Raw-Byte `csv_sha256` Verification:** Reads `audit_report.csv` via `File.arrayBuffer()` without altering line endings (`\r\n` vs `\n`) and checks `SHA-256(csv_raw_bytes) == csv_sha256`.
+
+---
+
+## Understanding the Four Verdict States
+
+| Verdict State | Meaning |
+|---|---|
+| **VALID (Pinned Key Match)** | All cryptographic checks passed (`payload_sha256`, `csv_sha256`, strict `Ed25519` signature, `signing_key_fingerprint`) **and** the signing key matched the expected issuer public key you supplied. |
+| **VALID SIGNATURE (Unpinned Key)** | The report and CSV are internally consistent with the public key embedded inside `audit_report.json`, **but no expected issuer public key was supplied**. Without out-of-band key pinning, an attacker could replace both the report and its embedded key together. |
+| **VALID (JSON-Only -- CSV Skipped)** | You explicitly checked `Skip CSV verification (JSON-only)` (matching `--json-only`). The JSON checks passed (labeled with `Pinned Key Match` or `Unpinned Key`), but any companion `audit_report.csv` was **not** verified. |
+| **INVALID** | At least one check failed (schema error, tampered JSON payload, tampered or missing CSV, invalid/forged Ed25519 signature, fingerprint mismatch, or expected public key mismatch). Inspect the Verification Check Matrix for the exact failing check(s). |
+
+---
+
+## Security, Privacy & Verification Boundaries
+
+- **Zero Network & Strict CSP:** Enforces `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none';">`. No CDN scripts, no remote fonts, and no outbound requests are ever made.
+- **Zero Persistence:** Never uses `localStorage`, `sessionStorage`, `IndexedDB`, or cookies.
+- **XSS Hardening:** Never uses `innerHTML` on report values, memos, or filenames; all DOM elements are created exclusively via `document.createElement` and `textContent`.
+- **Untrusted Memo Handling:** When a report was exported with `--include-memos`, decrypted memos are collapsed by default behind an explicit disclaimer stating that memos are self-declared sender text and not cryptographic proof of sender identity.
+- **What `VALID` Does NOT Prove:** A `VALID` verdict proves tamper-evidence of the exported files since the issuer signed them. It is **not** an independent blockchain attestation, does not guarantee that scanning started from the wallet's true birthday height (check `scanned_height_range` and `coverage_complete`), and is **not** an AML/KYC compliance clearance.

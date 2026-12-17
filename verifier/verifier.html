@@ -1,0 +1,2381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none';">
+  <title>ZecAudit Offline Report Verifier</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --surface: #ffffff;
+      --surface-alt: #f0f4f9;
+      --border: #d5dde8;
+      --border-strong: #9fb0c7;
+      --text: #152232;
+      --muted: #4b5d73;
+      --accent: #1b4d89;
+      --accent-hover: #143b69;
+      --pass-bg: #e7f6ed;
+      --pass-border: #2e8b57;
+      --pass-text: #145232;
+      --warn-bg: #fff6e0;
+      --warn-border: #c98200;
+      --warn-text: #6e4500;
+      --fail-bg: #fdeceb;
+      --fail-border: #c6362b;
+      --fail-text: #7a1b14;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1722;
+        --surface: #162130;
+        --surface-alt: #1d2b3e;
+        --border: #2c3e55;
+        --border-strong: #4a6382;
+        --text: #e8eef6;
+        --muted: #9fb2c8;
+        --accent: #68a4ec;
+        --accent-hover: #8cbaf0;
+        --pass-bg: #112d1e;
+        --pass-border: #39a96b;
+        --pass-text: #9be4b8;
+        --warn-bg: #322408;
+        --warn-border: #d89b26;
+        --warn-text: #ffd67d;
+        --fail-bg: #341412;
+        --fail-border: #e05a4f;
+        --fail-text: #ffb4ad;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }
+
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+    }
+
+    header.app-header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin-bottom: 18px;
+    }
+
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.45rem;
+      letter-spacing: -0.01em;
+    }
+
+    .badge-offline {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border-strong);
+      color: var(--accent);
+    }
+
+    .subtitle {
+      margin: 8px 0 0;
+      color: var(--muted);
+      font-size: 0.93rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 22px;
+      margin-bottom: 16px;
+    }
+
+    h2 {
+      margin: 0 0 12px;
+      font-size: 1.08rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 6px;
+    }
+
+    h3 {
+      margin: 14px 0 8px;
+      font-size: 0.96rem;
+    }
+
+    .inputs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+    }
+
+    .dropzone {
+      border: 2px dashed var(--border-strong);
+      border-radius: 8px;
+      padding: 14px;
+      background: var(--surface-alt);
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: var(--surface);
+    }
+
+    .dropzone-label {
+      display: block;
+      font-weight: 600;
+      font-size: 0.92rem;
+      margin-bottom: 6px;
+    }
+
+    .dropzone-hint {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin: 0 0 10px;
+    }
+
+    .file-status {
+      margin-top: 8px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--muted);
+      word-break: break-all;
+    }
+
+    input[type="file"] {
+      width: 100%;
+      font-size: 0.84rem;
+      color: var(--text);
+    }
+
+    textarea.pubkey-input {
+      width: 100%;
+      min-height: 62px;
+      padding: 8px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      resize: vertical;
+    }
+
+    .pubkey-file-row {
+      margin-top: 8px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .options-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    button {
+      font-family: var(--sans);
+      font-size: 0.9rem;
+      font-weight: 600;
+      padding: 9px 16px;
+      border-radius: 7px;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    button.primary:hover {
+      background: var(--accent-hover);
+    }
+
+    button.secondary {
+      background: var(--surface-alt);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    button.secondary:hover {
+      border-color: var(--accent);
+    }
+
+    .banner {
+      border-radius: 9px;
+      padding: 16px 18px;
+      border: 2px solid var(--border);
+      margin-bottom: 16px;
+    }
+
+    .banner.pass {
+      background: var(--pass-bg);
+      border-color: var(--pass-border);
+      color: var(--pass-text);
+    }
+
+    .banner.warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+    }
+
+    .banner.fail {
+      background: var(--fail-bg);
+      border-color: var(--fail-border);
+      color: var(--fail-text);
+    }
+
+    .banner-title {
+      font-size: 1.15rem;
+      font-weight: 700;
+      margin: 0 0 6px;
+    }
+
+    .banner-body {
+      margin: 0;
+      font-size: 0.92rem;
+    }
+
+    .banner-warnings {
+      margin: 10px 0 0;
+      padding-left: 20px;
+      font-size: 0.88rem;
+    }
+
+    .scope-box {
+      background: var(--surface-alt);
+      border-left: 4px solid var(--accent);
+      border-radius: 6px;
+      padding: 12px 14px;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    .scope-box strong {
+      color: var(--text);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--surface-alt);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    td.mono, .mono {
+      font-family: var(--mono);
+      word-break: break-all;
+    }
+
+    td.num, th.num {
+      text-align: right;
+      font-family: var(--mono);
+      white-space: nowrap;
+    }
+
+    tr.total-row td {
+      font-weight: 700;
+      background: var(--surface-alt);
+      border-top: 2px solid var(--border-strong);
+    }
+
+    .pill {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .pill.pass {
+      background: var(--pass-bg);
+      color: var(--pass-text);
+      border-color: var(--pass-border);
+    }
+
+    .pill.warn {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border-color: var(--warn-border);
+    }
+
+    .pill.fail {
+      background: var(--fail-bg);
+      color: var(--fail-text);
+      border-color: var(--fail-border);
+    }
+
+    .pill.neutral {
+      background: var(--surface-alt);
+      color: var(--muted);
+      border-color: var(--border-strong);
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 10px 16px;
+    }
+
+    .meta-item {
+      padding: 8px 10px;
+      background: var(--surface-alt);
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+
+    .meta-key {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+
+    .meta-val {
+      font-size: 0.88rem;
+      word-break: break-word;
+    }
+
+    .payment-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      background: var(--surface-alt);
+    }
+
+    .payment-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 0.92rem;
+      padding-bottom: 8px;
+      margin-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .payment-fields {
+      display: grid;
+      grid-template-columns: 165px 1fr;
+      gap: 4px 12px;
+      font-size: 0.84rem;
+    }
+
+    .payment-fields .k {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    details.memo-box {
+      margin-top: 8px;
+      padding: 8px 10px;
+      background: var(--surface);
+      border: 1px solid var(--warn-border);
+      border-radius: 6px;
+    }
+
+    details.memo-box summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.84rem;
+      color: var(--warn-text);
+    }
+
+    .memo-warning {
+      margin: 6px 0;
+      font-size: 0.8rem;
+      color: var(--warn-text);
+    }
+
+    .memo-content {
+      margin: 6px 0 0;
+      padding: 8px;
+      border-radius: 4px;
+      background: var(--surface-alt);
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .hidden {
+      display: none;
+    }
+
+    footer {
+      margin-top: 24px;
+      text-align: center;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    @media (max-width: 640px) {
+      .payment-fields {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media print {
+      body {
+        background: #ffffff;
+        color: #000000;
+        padding: 0;
+      }
+      .no-print {
+        display: none !important;
+      }
+      .card, header.app-header, .banner, .payment-card {
+        break-inside: avoid;
+        box-shadow: none;
+        border-color: #999999;
+        background: #ffffff;
+        color: #000000;
+      }
+      details.memo-box {
+        border-color: #666666;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="app-header">
+      <div class="header-top">
+        <h1>ZecAudit Offline Report Verifier</h1>
+        <span class="badge-offline">100% Local / Zero Network / Ed25519 + SHA-256</span>
+      </div>
+      <p class="subtitle">
+        Independently verify ZecAudit signed JSON and CSV donation audit reports in your browser with zero external requests, zero cloud uploads, and zero browser storage.
+      </p>
+    </header>
+
+    <section class="card no-print" aria-label="Verification Inputs">
+      <h2>1. Select Report Files &amp; Optional Pinned Issuer Key</h2>
+      <div class="inputs-grid">
+        <div class="dropzone" id="drop-json">
+          <label class="dropzone-label" for="input-json">audit_report.json (Required)</label>
+          <p class="dropzone-hint">Drop audit_report.json here or pick from disk. Read as raw bytes.</p>
+          <input id="input-json" type="file" accept=".json,application/json">
+          <div class="file-status" id="status-json">No file selected</div>
+        </div>
+
+        <div class="dropzone" id="drop-csv">
+          <label class="dropzone-label" for="input-csv">audit_report.csv (Required unless JSON-only)</label>
+          <p class="dropzone-hint">Drop audit_report.csv here or pick from disk. Hashed byte-for-byte without line-ending conversion.</p>
+          <input id="input-csv" type="file" accept=".csv,text/csv">
+          <div class="file-status" id="status-csv">No file selected</div>
+        </div>
+
+        <div class="dropzone" id="drop-pubkey">
+          <label class="dropzone-label" for="input-pubkey-text">Expected Issuer Ed25519 Public Key (Recommended)</label>
+          <p class="dropzone-hint">Paste 64-char hex or drop/select an out-of-band pub.hex file to pin the issuer identity.</p>
+          <textarea id="input-pubkey-text" class="pubkey-input" placeholder="Optional 64-character hex Ed25519 public key..." spellcheck="false" autocomplete="off"></textarea>
+          <div class="pubkey-file-row">
+            <input id="input-pubkey-file" type="file" accept=".hex,.pub,.txt">
+            <div class="file-status" id="status-pubkey">Not pinned (embedded report key only)</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="options-bar">
+        <label class="checkbox-label">
+          <input id="input-json-only" type="checkbox">
+          <span>Skip CSV verification (JSON-only, equivalent to --json-only)</span>
+        </label>
+        <div class="btn-row">
+          <button id="btn-verify" type="button" class="primary">Verify Report</button>
+          <button id="btn-print" type="button" class="secondary hidden">Print Summary</button>
+          <button id="btn-clear" type="button" class="secondary">Clear / Reset</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="results-root" class="hidden" aria-live="polite">
+      <div id="verdict-banner" class="banner"></div>
+
+      <section class="card">
+        <h2>2. Verification Check Matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Check</th>
+                <th>Status</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="checks-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>3. Scope &amp; Trust Model Notice</h2>
+        <div class="scope-box" id="scope-notice"></div>
+      </section>
+
+      <section class="card" id="section-metadata">
+        <h2>4. Report Metadata &amp; Coverage</h2>
+        <div class="meta-grid" id="metadata-grid"></div>
+      </section>
+
+      <section class="card" id="section-summary">
+        <h2>5. Donation Summary by Pool</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Value Pool</th>
+                <th class="num">Payments</th>
+                <th class="num">Total (ZEC)</th>
+                <th class="num">Total (zatoshi)</th>
+              </tr>
+            </thead>
+            <tbody id="summary-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card" id="section-payments">
+        <h2>6. Verified Payment Entries</h2>
+        <div id="payments-container"></div>
+      </section>
+
+      <section class="card" id="section-methodology">
+        <h2>7. Methodology &amp; Cryptographic Limitations (From Report)</h2>
+        <div id="methodology-container"></div>
+      </section>
+    </div>
+
+    <footer>
+      ZecAudit Offline Browser Verifier -- Runs strictly inside your browser with CSP connect-src 'none'. No keys, reports, or memos leave your device.
+    </footer>
+  </div>
+
+  <script>
+  (function () {
+    "use strict";
+
+    // =========================================================================
+    // 1. Hex & Byte Helpers
+    // =========================================================================
+
+    function bytesToHex(bytes) {
+      var out = "";
+      for (var i = 0; i < bytes.length; i++) {
+        out += bytes[i].toString(16).padStart(2, "0");
+      }
+      return out;
+    }
+
+    function hexToBytes(hexStr) {
+      if (typeof hexStr !== "string" || (hexStr.length % 2) !== 0) {
+        return null;
+      }
+      if (!/^[0-9a-fA-F]*$/.test(hexStr)) {
+        return null;
+      }
+      var out = new Uint8Array(hexStr.length / 2);
+      for (var i = 0; i < out.length; i++) {
+        out[i] = parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    }
+
+    function concatBytes() {
+      var total = 0;
+      for (var i = 0; i < arguments.length; i++) {
+        total += arguments[i].length;
+      }
+      var out = new Uint8Array(total);
+      var offset = 0;
+      for (var j = 0; j < arguments.length; j++) {
+        out.set(arguments[j], offset);
+        offset += arguments[j].length;
+      }
+      return out;
+    }
+
+    function utf8Encode(str) {
+      return new TextEncoder().encode(str);
+    }
+
+    function utf8DecodeStrict(bytes) {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    }
+
+    // =========================================================================
+    // 2. Pure-JS SHA-256 (FIPS 180-4) & SHA-512 (FIPS 180-4, BigInt)
+    // =========================================================================
+
+    var SHA256_K = new Uint32Array([
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]);
+
+    function sha256PureJs(bytes) {
+      var len = bytes.length;
+      var bitLenHi = Math.floor(len / 0x20000000);
+      var bitLenLo = (len << 3) >>> 0;
+      var padLen = ((len + 9 + 63) & ~63);
+      var padded = new Uint8Array(padLen);
+      padded.set(bytes);
+      padded[len] = 0x80;
+      var dv = new DataView(padded.buffer);
+      dv.setUint32(padLen - 8, bitLenHi, false);
+      dv.setUint32(padLen - 4, bitLenLo, false);
+
+      var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+      var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+      var w = new Uint32Array(64);
+
+      for (var off = 0; off < padLen; off += 64) {
+        for (var i = 0; i < 16; i++) {
+          w[i] = dv.getUint32(off + i * 4, false);
+        }
+        for (var j = 16; j < 64; j++) {
+          var s0 = ((w[j - 15] >>> 7) | (w[j - 15] << 25)) ^ ((w[j - 15] >>> 18) | (w[j - 15] << 14)) ^ (w[j - 15] >>> 3);
+          var s1 = ((w[j - 2] >>> 17) | (w[j - 2] << 15)) ^ ((w[j - 2] >>> 19) | (w[j - 2] << 13)) ^ (w[j - 2] >>> 10);
+          w[j] = (w[j - 16] + s0 + w[j - 7] + s1) >>> 0;
+        }
+        var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+        for (var k = 0; k < 64; k++) {
+          var S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+          var ch = (e & f) ^ (~e & g);
+          var temp1 = (h + S1 + ch + SHA256_K[k] + w[k]) >>> 0;
+          var S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+          var maj = (a & b) ^ (a & c) ^ (b & c);
+          var temp2 = (S0 + maj) >>> 0;
+          h = g; g = f; f = e; e = (d + temp1) >>> 0;
+          d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+        }
+        h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+        h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+      }
+
+      var out = new Uint8Array(32);
+      var outDv = new DataView(out.buffer);
+      outDv.setUint32(0, h0, false); outDv.setUint32(4, h1, false);
+      outDv.setUint32(8, h2, false); outDv.setUint32(12, h3, false);
+      outDv.setUint32(16, h4, false); outDv.setUint32(20, h5, false);
+      outDv.setUint32(24, h6, false); outDv.setUint32(28, h7, false);
+      return out;
+    }
+
+    var MASK64 = 0xffffffffffffffffn;
+    var SHA512_K = [
+      0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+      0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+      0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+      0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+      0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+      0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+      0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+      0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+      0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+      0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+      0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+      0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+      0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+      0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+      0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+      0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+      0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+      0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+      0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+      0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n
+    ];
+
+    function rotr64(x, n) {
+      return ((x >> n) | ((x << (64n - n)) & MASK64)) & MASK64;
+    }
+
+    function sha512PureJs(bytes) {
+      var len = bytes.length;
+      var padLen = ((len + 17 + 127) & ~127);
+      var padded = new Uint8Array(padLen);
+      padded.set(bytes);
+      padded[len] = 0x80;
+      var bitLen = BigInt(len) * 8n;
+      for (var b = 0; b < 16; b++) {
+        padded[padLen - 1 - b] = Number((bitLen >> BigInt(b * 8)) & 0xffn);
+      }
+
+      var H = [
+        0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+        0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n
+      ];
+      var w = new Array(80);
+
+      for (var off = 0; off < padLen; off += 128) {
+        for (var i = 0; i < 16; i++) {
+          var v = 0n;
+          var base = off + i * 8;
+          for (var j = 0; j < 8; j++) {
+            v = (v << 8n) | BigInt(padded[base + j]);
+          }
+          w[i] = v;
+        }
+        for (var t = 16; t < 80; t++) {
+          var s0 = rotr64(w[t - 15], 1n) ^ rotr64(w[t - 15], 8n) ^ (w[t - 15] >> 7n);
+          var s1 = rotr64(w[t - 2], 19n) ^ rotr64(w[t - 2], 61n) ^ (w[t - 2] >> 6n);
+          w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & MASK64;
+        }
+        var a = H[0], b2 = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+        for (var k = 0; k < 80; k++) {
+          var S1 = rotr64(e, 14n) ^ rotr64(e, 18n) ^ rotr64(e, 41n);
+          var ch = (e & f) ^ ((~e & MASK64) & g);
+          var t1 = (h + S1 + ch + SHA512_K[k] + w[k]) & MASK64;
+          var S0 = rotr64(a, 28n) ^ rotr64(a, 34n) ^ rotr64(a, 39n);
+          var maj = (a & b2) ^ (a & c) ^ (b2 & c);
+          var t2 = (S0 + maj) & MASK64;
+          h = g; g = f; f = e; e = (d + t1) & MASK64;
+          d = c; c = b2; b2 = a; a = (t1 + t2) & MASK64;
+        }
+        H[0] = (H[0] + a) & MASK64; H[1] = (H[1] + b2) & MASK64;
+        H[2] = (H[2] + c) & MASK64; H[3] = (H[3] + d) & MASK64;
+        H[4] = (H[4] + e) & MASK64; H[5] = (H[5] + f) & MASK64;
+        H[6] = (H[6] + g) & MASK64; H[7] = (H[7] + h) & MASK64;
+      }
+
+      var out = new Uint8Array(64);
+      for (var m = 0; m < 8; m++) {
+        for (var n = 0; n < 8; n++) {
+          out[m * 8 + (7 - n)] = Number((H[m] >> BigInt(n * 8)) & 0xffn);
+        }
+      }
+      return out;
+    }
+
+    async function sha256(bytes) {
+      if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function") {
+        try {
+          var buf = await crypto.subtle.digest("SHA-256", bytes);
+          return { bytes: new Uint8Array(buf), backend: "WebCrypto (native)" };
+        } catch (_err) {
+          // Fall through to pure-JS SHA-256.
+        }
+      }
+      return { bytes: sha256PureJs(bytes), backend: "Pure-JS fallback" };
+    }
+
+    // =========================================================================
+    // 3. Pure-JS Strict Ed25519 Verifier (RFC 8032 + ed25519-dalek verify_strict)
+    // =========================================================================
+
+    var ED_P = (1n << 255n) - 19n;
+    var ED_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+    var ED_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+    var ED_SQRT_M1 = 19681161376707505956807079304988542015446066515923890162744021073123829784752n;
+    var ED_BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202n;
+    var ED_BY = 46316835694926478169428394003475163141307993866256225615783033603165251855960n;
+    var ED_ZERO = [0n, 1n, 1n, 0n];
+    var ED_BASE = [ED_BX, ED_BY, 1n, (ED_BX * ED_BY) % ED_P];
+
+    function modP(a) {
+      var r = a % ED_P;
+      return r >= 0n ? r : r + ED_P;
+    }
+
+    function powModP(base, exp) {
+      var res = 1n;
+      var b = modP(base);
+      var e = exp;
+      while (e > 0n) {
+        if ((e & 1n) === 1n) {
+          res = (res * b) % ED_P;
+        }
+        b = (b * b) % ED_P;
+        e >>= 1n;
+      }
+      return res;
+    }
+
+    function leBytesToBigInt(bytes) {
+      var v = 0n;
+      for (var i = bytes.length - 1; i >= 0; i--) {
+        v = (v << 8n) | BigInt(bytes[i]);
+      }
+      return v;
+    }
+
+    function edPointAdd(P1, P2) {
+      var X1 = P1[0], Y1 = P1[1], Z1 = P1[2], T1 = P1[3];
+      var X2 = P2[0], Y2 = P2[1], Z2 = P2[2], T2 = P2[3];
+      var A = modP((Y1 - X1) * (Y2 - X2));
+      var B = modP((Y1 + X1) * (Y2 + X2));
+      var C = modP(2n * ED_D * T1 * T2);
+      var D = modP(2n * Z1 * Z2);
+      var E = modP(B - A);
+      var F = modP(D - C);
+      var G = modP(D + C);
+      var H = modP(B + A);
+      return [
+        modP(E * F),
+        modP(G * H),
+        modP(F * G),
+        modP(E * H)
+      ];
+    }
+
+    function edPointDouble(P1) {
+      var X1 = P1[0], Y1 = P1[1], Z1 = P1[2];
+      var A = modP(X1 * X1);
+      var B = modP(Y1 * Y1);
+      var C = modP(2n * Z1 * Z1);
+      var H = modP(A + B);
+      var E = modP(H - modP((X1 + Y1) * (X1 + Y1)));
+      var G = modP(A - B);
+      var F = modP(C + G);
+      return [
+        modP(E * F),
+        modP(G * H),
+        modP(F * G),
+        modP(E * H)
+      ];
+    }
+
+    function edScalarMult(point, scalar) {
+      var acc = ED_ZERO;
+      var cur = point;
+      var s = scalar;
+      while (s > 0n) {
+        if ((s & 1n) === 1n) {
+          acc = edPointAdd(acc, cur);
+        }
+        cur = edPointDouble(cur);
+        s >>= 1n;
+      }
+      return acc;
+    }
+
+    function edPointsEqual(P1, P2) {
+      var lhsX = modP(P1[0] * P2[2]);
+      var rhsX = modP(P2[0] * P1[2]);
+      var lhsY = modP(P1[1] * P2[2]);
+      var rhsY = modP(P2[1] * P1[2]);
+      return lhsX === rhsX && lhsY === rhsY;
+    }
+
+    function edIsSmallOrder(P1) {
+      var P8 = edPointDouble(edPointDouble(edPointDouble(P1)));
+      return P8[0] === 0n;
+    }
+
+    function edDecompressStrict(bytes32) {
+      if (!(bytes32 instanceof Uint8Array) || bytes32.length !== 32) {
+        return null;
+      }
+      var sign = (bytes32[31] >> 7) & 1;
+      var y = leBytesToBigInt(bytes32) & ((1n << 255n) - 1n);
+      if (y >= ED_P) {
+        return null;
+      }
+      var y2 = (y * y) % ED_P;
+      var u = modP(y2 - 1n);
+      var v = modP(ED_D * y2 + 1n);
+      var v2 = (v * v) % ED_P;
+      var v3 = (v2 * v) % ED_P;
+      var uv3 = (u * v3) % ED_P;
+      var v7 = (v3 * v3 % ED_P) * v % ED_P;
+      var uv7 = (u * v7) % ED_P;
+      var x = (uv3 * powModP(uv7, (ED_P - 5n) / 8n)) % ED_P;
+      var vx2 = (v * ((x * x) % ED_P)) % ED_P;
+      if (vx2 !== u) {
+        if (vx2 === modP(-u)) {
+          x = (x * ED_SQRT_M1) % ED_P;
+        } else {
+          return null;
+        }
+      }
+      if (x === 0n && sign === 1) {
+        return null;
+      }
+      if ((x & 1n) !== BigInt(sign)) {
+        x = modP(-x);
+      }
+      return [x, y, 1n, (x * y) % ED_P];
+    }
+
+    function isValidEd25519PublicKeyStrict(pkBytes) {
+      var A = edDecompressStrict(pkBytes);
+      if (!A) {
+        return false;
+      }
+      return !edIsSmallOrder(A);
+    }
+
+    function verifyEd25519StrictPureJs(pkBytes, sigBytes, msgBytes) {
+      if (!(pkBytes instanceof Uint8Array) || pkBytes.length !== 32) {
+        return false;
+      }
+      if (!(sigBytes instanceof Uint8Array) || sigBytes.length !== 64) {
+        return false;
+      }
+      var A = edDecompressStrict(pkBytes);
+      if (!A || edIsSmallOrder(A)) {
+        return false;
+      }
+      var rBytes = sigBytes.slice(0, 32);
+      var sBytes = sigBytes.slice(32, 64);
+      var R = edDecompressStrict(rBytes);
+      if (!R || edIsSmallOrder(R)) {
+        return false;
+      }
+      var S = leBytesToBigInt(sBytes);
+      if (S >= ED_L) {
+        return false;
+      }
+      var hram = sha512PureJs(concatBytes(rBytes, pkBytes, msgBytes));
+      var k = leBytesToBigInt(hram) % ED_L;
+      var SB = edScalarMult(ED_BASE, S);
+      var kA = edScalarMult(A, k);
+      var RplusKA = edPointAdd(R, kA);
+      return edPointsEqual(SB, RplusKA);
+    }
+
+    async function verifyEd25519(pkBytes, sigBytes, msgBytes) {
+      // Always enforce ed25519-dalek verify_strict preconditions (canonical points, S < L, non-small-order).
+      var A = edDecompressStrict(pkBytes);
+      if (!A || edIsSmallOrder(A)) {
+        return { valid: false, backend: "Strict precondition check" };
+      }
+      var rBytes = sigBytes.slice(0, 32);
+      var sBytes = sigBytes.slice(32, 64);
+      var R = edDecompressStrict(rBytes);
+      if (!R || edIsSmallOrder(R)) {
+        return { valid: false, backend: "Strict precondition check" };
+      }
+      if (leBytesToBigInt(sBytes) >= ED_L) {
+        return { valid: false, backend: "Strict precondition check" };
+      }
+
+      if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.importKey === "function") {
+        try {
+          var key = await crypto.subtle.importKey("raw", pkBytes, { name: "Ed25519" }, false, ["verify"]);
+          var ok = await crypto.subtle.verify("Ed25519", key, sigBytes, msgBytes);
+          return { valid: Boolean(ok), backend: "WebCrypto (native Ed25519)" };
+        } catch (_err) {
+          // Fall back to pure-JS RFC 8032 strict Ed25519 verifier when WebCrypto lacks Ed25519.
+        }
+      }
+      return {
+        valid: verifyEd25519StrictPureJs(pkBytes, sigBytes, msgBytes),
+        backend: "Pure-JS RFC 8032 fallback"
+      };
+    }
+
+    // =========================================================================
+    // 4. BigInt-Exact Strict JSON Parser & serde_json Canonical Serializer
+    // =========================================================================
+
+    function JsonInt(value) {
+      this.value = value;
+    }
+
+    function parseStrictJson(text) {
+      var i = 0;
+      var len = text.length;
+
+      function skipWs() {
+        while (i < len) {
+          var c = text.charCodeAt(i);
+          if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+
+      function parseString() {
+        if (text.charCodeAt(i) !== 0x22) {
+          throw new Error("Expected '\"' at position " + i);
+        }
+        i++;
+        var out = "";
+        while (i < len) {
+          var ch = text.charCodeAt(i);
+          if (ch === 0x22) {
+            i++;
+            return out;
+          }
+          if (ch < 0x20) {
+            throw new Error("Unescaped control character in JSON string at position " + i);
+          }
+          if (ch === 0x5c) {
+            i++;
+            if (i >= len) {
+              throw new Error("Unterminated escape sequence in JSON string");
+            }
+            var esc = text.charAt(i++);
+            switch (esc) {
+              case "\"": out += "\""; break;
+              case "\\": out += "\\"; break;
+              case "/": out += "/"; break;
+              case "b": out += "\b"; break;
+              case "f": out += "\f"; break;
+              case "n": out += "\n"; break;
+              case "r": out += "\r"; break;
+              case "t": out += "\t"; break;
+              case "u": {
+                var hex = text.slice(i, i + 4);
+                if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+                  throw new Error("Invalid \\u escape at position " + i);
+                }
+                i += 4;
+                out += String.fromCharCode(parseInt(hex, 16));
+                break;
+              }
+              default:
+                throw new Error("Invalid escape '\\" + esc + "' at position " + (i - 1));
+            }
+          } else {
+            out += text.charAt(i++);
+          }
+        }
+        throw new Error("Unterminated JSON string");
+      }
+
+      function parseNumber() {
+        var start = i;
+        if (text.charCodeAt(i) === 0x2d) {
+          i++;
+        }
+        if (i >= len) {
+          throw new Error("Unexpected end of number at position " + start);
+        }
+        if (text.charCodeAt(i) === 0x30) {
+          i++;
+        } else if (text.charCodeAt(i) >= 0x31 && text.charCodeAt(i) <= 0x39) {
+          while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            i++;
+          }
+        } else {
+          throw new Error("Invalid number at position " + start);
+        }
+        var isFloat = false;
+        if (i < len && text.charCodeAt(i) === 0x2e) {
+          isFloat = true;
+          i++;
+          var fracStart = i;
+          while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            i++;
+          }
+          if (i === fracStart) {
+            throw new Error("Invalid fractional number at position " + start);
+          }
+        }
+        if (i < len && (text.charCodeAt(i) === 0x65 || text.charCodeAt(i) === 0x45)) {
+          isFloat = true;
+          i++;
+          if (i < len && (text.charCodeAt(i) === 0x2b || text.charCodeAt(i) === 0x2d)) {
+            i++;
+          }
+          var expStart = i;
+          while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            i++;
+          }
+          if (i === expStart) {
+            throw new Error("Invalid exponent at position " + start);
+          }
+        }
+        var raw = text.slice(start, i);
+        if (isFloat) {
+          return Number(raw);
+        }
+        return new JsonInt(BigInt(raw));
+      }
+
+      function parseArray() {
+        i++; // '['
+        skipWs();
+        var arr = [];
+        if (i < len && text.charCodeAt(i) === 0x5d) {
+          i++;
+          return arr;
+        }
+        while (i < len) {
+          arr.push(parseValue());
+          skipWs();
+          if (i < len && text.charCodeAt(i) === 0x2c) {
+            i++;
+            skipWs();
+          } else if (i < len && text.charCodeAt(i) === 0x5d) {
+            i++;
+            return arr;
+          } else {
+            throw new Error("Expected ',' or ']' in array at position " + i);
+          }
+        }
+        throw new Error("Unterminated JSON array");
+      }
+
+      function parseObject() {
+        i++; // '{'
+        skipWs();
+        var obj = Object.create(null);
+        if (i < len && text.charCodeAt(i) === 0x7d) {
+          i++;
+          return obj;
+        }
+        while (i < len) {
+          if (text.charCodeAt(i) !== 0x22) {
+            throw new Error("Expected object key string at position " + i);
+          }
+          var key = parseString();
+          if (Object.prototype.hasOwnProperty.call(obj, key)) {
+            throw new Error("Duplicate JSON key '" + key + "'");
+          }
+          skipWs();
+          if (i >= len || text.charCodeAt(i) !== 0x3a) {
+            throw new Error("Expected ':' after key '" + key + "' at position " + i);
+          }
+          i++;
+          skipWs();
+          obj[key] = parseValue();
+          skipWs();
+          if (i < len && text.charCodeAt(i) === 0x2c) {
+            i++;
+            skipWs();
+          } else if (i < len && text.charCodeAt(i) === 0x7d) {
+            i++;
+            return obj;
+          } else {
+            throw new Error("Expected ',' or '}' in object at position " + i);
+          }
+        }
+        throw new Error("Unterminated JSON object");
+      }
+
+      function parseValue() {
+        skipWs();
+        if (i >= len) {
+          throw new Error("Unexpected end of JSON input");
+        }
+        var ch = text.charCodeAt(i);
+        if (ch === 0x7b) return parseObject();
+        if (ch === 0x5b) return parseArray();
+        if (ch === 0x22) return parseString();
+        if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) return parseNumber();
+        if (text.startsWith("true", i)) { i += 4; return true; }
+        if (text.startsWith("false", i)) { i += 5; return false; }
+        if (text.startsWith("null", i)) { i += 4; return null; }
+        throw new Error("Unexpected token at position " + i);
+      }
+
+      var result = parseValue();
+      skipWs();
+      if (i !== len) {
+        throw new Error("Trailing characters after JSON value at position " + i);
+      }
+      return result;
+    }
+
+    // Matches Rust serde_json::to_vec string escaping exactly.
+    function serializeJsonString(str) {
+      var out = "\"";
+      for (var i = 0; i < str.length; i++) {
+        var c = str.charCodeAt(i);
+        if (c === 0x22) {
+          out += "\\\"";
+        } else if (c === 0x5c) {
+          out += "\\\\";
+        } else if (c === 0x08) {
+          out += "\\b";
+        } else if (c === 0x0c) {
+          out += "\\f";
+        } else if (c === 0x0a) {
+          out += "\\n";
+        } else if (c === 0x0d) {
+          out += "\\r";
+        } else if (c === 0x09) {
+          out += "\\t";
+        } else if (c < 0x20) {
+          out += "\\u00" + c.toString(16).padStart(2, "0");
+        } else {
+          out += str.charAt(i);
+        }
+      }
+      return out + "\"";
+    }
+
+    // =========================================================================
+    // 5. Strict Schema Validation & Rust Struct Canonical Re-Serialization
+    // =========================================================================
+
+    var U32_MAX = 4294967295n;
+    var U64_MAX = 18446744073709551615n;
+    var I64_MIN = -9223372036854775808n;
+    var I64_MAX = 9223372036854775807n;
+
+    var VALID_POOLS = { transparent: true, sapling: true, orchard: true, ironwood: true };
+    var VALID_MEMO_STATUSES = {
+      not_fetched: true,
+      empty: true,
+      text: true,
+      binary_or_non_utf8: true,
+      not_applicable: true
+    };
+
+    function isPlainObject(v) {
+      return v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof JsonInt);
+    }
+
+    function assertAllowedKeys(obj, allowedList, ctx) {
+      if (!isPlainObject(obj)) {
+        throw new Error(ctx + " must be a JSON object");
+      }
+      var allowed = Object.create(null);
+      for (var i = 0; i < allowedList.length; i++) {
+        allowed[allowedList[i]] = true;
+      }
+      var keys = Object.keys(obj);
+      for (var j = 0; j < keys.length; j++) {
+        if (!allowed[keys[j]]) {
+          throw new Error("Unknown field '" + keys[j] + "' in " + ctx);
+        }
+      }
+    }
+
+    function reqString(obj, key, ctx) {
+      if (!Object.prototype.hasOwnProperty.call(obj, key) || typeof obj[key] !== "string") {
+        throw new Error("Missing or non-string field '" + key + "' in " + ctx);
+      }
+      return obj[key];
+    }
+
+    function optString(obj, key, ctx) {
+      if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === null) {
+        return null;
+      }
+      if (typeof obj[key] !== "string") {
+        throw new Error("Field '" + key + "' in " + ctx + " must be string or null");
+      }
+      return obj[key];
+    }
+
+    function reqBool(obj, key, ctx) {
+      if (!Object.prototype.hasOwnProperty.call(obj, key) || typeof obj[key] !== "boolean") {
+        throw new Error("Missing or non-boolean field '" + key + "' in " + ctx);
+      }
+      return obj[key];
+    }
+
+    function optBool(obj, key, ctx) {
+      if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === null) {
+        return null;
+      }
+      if (typeof obj[key] !== "boolean") {
+        throw new Error("Field '" + key + "' in " + ctx + " must be boolean or null");
+      }
+      return obj[key];
+    }
+
+    function reqBigIntRange(obj, key, minVal, maxVal, ctx) {
+      if (!Object.prototype.hasOwnProperty.call(obj, key) || !(obj[key] instanceof JsonInt)) {
+        throw new Error("Missing or non-integer field '" + key + "' in " + ctx);
+      }
+      var v = obj[key].value;
+      if (v < minVal || v > maxVal) {
+        throw new Error("Integer field '" + key + "' out of range in " + ctx);
+      }
+      return v;
+    }
+
+    function optBigIntRange(obj, key, minVal, maxVal, ctx) {
+      if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === null) {
+        return null;
+      }
+      if (!(obj[key] instanceof JsonInt)) {
+        throw new Error("Field '" + key + "' in " + ctx + " must be integer or null");
+      }
+      var v = obj[key].value;
+      if (v < minVal || v > maxVal) {
+        throw new Error("Integer field '" + key + "' out of range in " + ctx);
+      }
+      return v;
+    }
+
+    function parseStringArray(val, ctx) {
+      if (!Array.isArray(val)) {
+        throw new Error(ctx + " must be an array of strings");
+      }
+      var out = [];
+      for (var i = 0; i < val.length; i++) {
+        if (typeof val[i] !== "string") {
+          throw new Error(ctx + "[" + i + "] must be a string");
+        }
+        out.push(val[i]);
+      }
+      return out;
+    }
+
+    function validatePoolSummary(raw, ctx) {
+      assertAllowedKeys(raw, ["count", "total_zat", "total_zec"], ctx);
+      return {
+        count: reqBigIntRange(raw, "count", 0n, U64_MAX, ctx),
+        total_zat: reqBigIntRange(raw, "total_zat", 0n, U64_MAX, ctx),
+        total_zec: reqString(raw, "total_zec", ctx)
+      };
+    }
+
+    function validateSignedReport(raw) {
+      assertAllowedKeys(
+        raw,
+        ["metadata", "methodology_and_limitations", "summary", "payments", "csv_sha256", "signature"],
+        "SignedAuditReport"
+      );
+
+      // metadata (exact ReportMetadata schema with v0.1.x optional fields)
+      var rawMeta = raw.metadata;
+      assertAllowedKeys(
+        rawMeta,
+        [
+          "tool_name", "tool_version", "report_schema_version",
+          "report_id", "signing_key_fingerprint", "issuer",
+          "network", "start_height", "end_height", "scanned_height_range",
+          "scanned_ranges", "unscanned_gaps", "coverage_complete",
+          "min_confirmations_applied", "excluded_unconfirmed_count",
+          "end_block_hash", "transparent_gap_limit", "latest_scan_run_id",
+          "latest_scan_at_utc", "total_scan_runs", "memos_included", "generated_at_utc"
+        ],
+        "metadata"
+      );
+
+      var scannedRanges = [];
+      if (Object.prototype.hasOwnProperty.call(rawMeta, "scanned_ranges") && rawMeta.scanned_ranges !== null) {
+        scannedRanges = parseStringArray(rawMeta.scanned_ranges, "metadata.scanned_ranges");
+      }
+
+      var unscannedGaps = null;
+      if (Object.prototype.hasOwnProperty.call(rawMeta, "unscanned_gaps") && rawMeta.unscanned_gaps !== null) {
+        unscannedGaps = parseStringArray(rawMeta.unscanned_gaps, "metadata.unscanned_gaps");
+      }
+
+      var metadata = {
+        tool_name: reqString(rawMeta, "tool_name", "metadata"),
+        tool_version: reqString(rawMeta, "tool_version", "metadata"),
+        report_schema_version: reqString(rawMeta, "report_schema_version", "metadata"),
+        report_id: optString(rawMeta, "report_id", "metadata"),
+        signing_key_fingerprint: optString(rawMeta, "signing_key_fingerprint", "metadata"),
+        issuer: optString(rawMeta, "issuer", "metadata"),
+        network: reqString(rawMeta, "network", "metadata"),
+        start_height: reqBigIntRange(rawMeta, "start_height", 0n, U64_MAX, "metadata"),
+        end_height: reqBigIntRange(rawMeta, "end_height", 0n, U64_MAX, "metadata"),
+        scanned_height_range: reqString(rawMeta, "scanned_height_range", "metadata"),
+        scanned_ranges: scannedRanges,
+        unscanned_gaps: unscannedGaps,
+        coverage_complete: optBool(rawMeta, "coverage_complete", "metadata"),
+        min_confirmations_applied: optBigIntRange(rawMeta, "min_confirmations_applied", 0n, U64_MAX, "metadata"),
+        excluded_unconfirmed_count: optBigIntRange(rawMeta, "excluded_unconfirmed_count", 0n, U64_MAX, "metadata"),
+        end_block_hash: reqString(rawMeta, "end_block_hash", "metadata"),
+        transparent_gap_limit: reqBigIntRange(rawMeta, "transparent_gap_limit", 0n, U32_MAX, "metadata"),
+        latest_scan_run_id: reqBigIntRange(rawMeta, "latest_scan_run_id", I64_MIN, I64_MAX, "metadata"),
+        latest_scan_at_utc: reqString(rawMeta, "latest_scan_at_utc", "metadata"),
+        total_scan_runs: reqBigIntRange(rawMeta, "total_scan_runs", 0n, U64_MAX, "metadata"),
+        memos_included: reqBool(rawMeta, "memos_included", "metadata"),
+        generated_at_utc: reqString(rawMeta, "generated_at_utc", "metadata")
+      };
+
+      // methodology_and_limitations
+      var rawMeth = raw.methodology_and_limitations;
+      assertAllowedKeys(
+        rawMeth,
+        [
+          "verification_scope", "cryptographic_integrity", "data_completeness",
+          "shielded_pool_limitations", "classification_definitions"
+        ],
+        "methodology_and_limitations"
+      );
+      if (!Array.isArray(rawMeth.classification_definitions)) {
+        throw new Error("methodology_and_limitations.classification_definitions must be an array");
+      }
+      var classDefs = [];
+      for (var c = 0; c < rawMeth.classification_definitions.length; c++) {
+        var cd = rawMeth.classification_definitions[c];
+        assertAllowedKeys(cd, ["label", "meaning"], "classification_definitions[" + c + "]");
+        classDefs.push({
+          label: reqString(cd, "label", "classification_definitions[" + c + "]"),
+          meaning: reqString(cd, "meaning", "classification_definitions[" + c + "]")
+        });
+      }
+      var methodology = {
+        verification_scope: reqString(rawMeth, "verification_scope", "methodology_and_limitations"),
+        cryptographic_integrity: reqString(rawMeth, "cryptographic_integrity", "methodology_and_limitations"),
+        data_completeness: reqString(rawMeth, "data_completeness", "methodology_and_limitations"),
+        shielded_pool_limitations: reqString(rawMeth, "shielded_pool_limitations", "methodology_and_limitations"),
+        classification_definitions: classDefs
+      };
+
+      // summary
+      var rawSum = raw.summary;
+      assertAllowedKeys(rawSum, ["transparent", "sapling", "orchard", "ironwood", "total"], "summary");
+      var summary = {
+        transparent: validatePoolSummary(rawSum.transparent, "summary.transparent"),
+        sapling: validatePoolSummary(rawSum.sapling, "summary.sapling"),
+        orchard: validatePoolSummary(rawSum.orchard, "summary.orchard"),
+        ironwood: validatePoolSummary(rawSum.ironwood, "summary.ironwood"),
+        total: validatePoolSummary(rawSum.total, "summary.total")
+      };
+
+      // payments
+      if (!Array.isArray(raw.payments)) {
+        throw new Error("payments must be an array");
+      }
+      var payments = [];
+      for (var p = 0; p < raw.payments.length; p++) {
+        var rp = raw.payments[p];
+        var pctx = "payments[" + p + "]";
+        assertAllowedKeys(
+          rp,
+          [
+            "network", "txid", "pool", "output_index", "amount_zat", "amount_zec",
+            "block_height", "confirmations", "detected", "sender_identified",
+            "verification_status", "risk_assessment", "classification",
+            "limitations", "memo_status", "memo"
+          ],
+          pctx
+        );
+        var pool = reqString(rp, "pool", pctx);
+        if (!VALID_POOLS[pool]) {
+          throw new Error("Invalid pool '" + pool + "' in " + pctx);
+        }
+        var memoStatus = reqString(rp, "memo_status", pctx);
+        if (!VALID_MEMO_STATUSES[memoStatus]) {
+          throw new Error("Invalid memo_status '" + memoStatus + "' in " + pctx);
+        }
+        if (!Object.prototype.hasOwnProperty.call(rp, "memo")) {
+          throw new Error("Missing field 'memo' in " + pctx);
+        }
+        payments.push({
+          network: reqString(rp, "network", pctx),
+          txid: reqString(rp, "txid", pctx),
+          pool: pool,
+          output_index: reqBigIntRange(rp, "output_index", 0n, U32_MAX, pctx),
+          amount_zat: reqBigIntRange(rp, "amount_zat", 0n, U64_MAX, pctx),
+          amount_zec: reqString(rp, "amount_zec", pctx),
+          block_height: reqBigIntRange(rp, "block_height", 0n, U64_MAX, pctx),
+          confirmations: optBigIntRange(rp, "confirmations", 0n, U64_MAX, pctx),
+          detected: reqBool(rp, "detected", pctx),
+          sender_identified: reqBool(rp, "sender_identified", pctx),
+          verification_status: optString(rp, "verification_status", pctx),
+          risk_assessment: optString(rp, "risk_assessment", pctx),
+          classification: reqString(rp, "classification", pctx),
+          limitations: reqString(rp, "limitations", pctx),
+          memo_status: memoStatus,
+          memo: optString(rp, "memo", pctx)
+        });
+      }
+
+      // csv_sha256
+      var csvSha256 = reqString(raw, "csv_sha256", "SignedAuditReport");
+
+      // signature
+      var rawSig = raw.signature;
+      assertAllowedKeys(rawSig, ["algorithm", "public_key_hex", "payload_sha256", "signature_hex"], "signature");
+      var signature = {
+        algorithm: reqString(rawSig, "algorithm", "signature"),
+        public_key_hex: reqString(rawSig, "public_key_hex", "signature"),
+        payload_sha256: reqString(rawSig, "payload_sha256", "signature"),
+        signature_hex: reqString(rawSig, "signature_hex", "signature")
+      };
+
+      return {
+        metadata: metadata,
+        methodology_and_limitations: methodology,
+        summary: summary,
+        payments: payments,
+        csv_sha256: csvSha256,
+        signature: signature
+      };
+    }
+
+    function serializeStringArray(arr) {
+      var parts = [];
+      for (var i = 0; i < arr.length; i++) {
+        parts.push(serializeJsonString(arr[i]));
+      }
+      return "[" + parts.join(",") + "]";
+    }
+
+    function serializePoolSummary(ps) {
+      return "{\"count\":" + ps.count.toString() +
+        ",\"total_zat\":" + ps.total_zat.toString() +
+        ",\"total_zec\":" + serializeJsonString(ps.total_zec) + "}";
+    }
+
+    function serializeMetadata(m) {
+      var fields = [];
+      fields.push("\"tool_name\":" + serializeJsonString(m.tool_name));
+      fields.push("\"tool_version\":" + serializeJsonString(m.tool_version));
+      fields.push("\"report_schema_version\":" + serializeJsonString(m.report_schema_version));
+      if (m.report_id !== null) {
+        fields.push("\"report_id\":" + serializeJsonString(m.report_id));
+      }
+      if (m.signing_key_fingerprint !== null) {
+        fields.push("\"signing_key_fingerprint\":" + serializeJsonString(m.signing_key_fingerprint));
+      }
+      if (m.issuer !== null) {
+        fields.push("\"issuer\":" + serializeJsonString(m.issuer));
+      }
+      fields.push("\"network\":" + serializeJsonString(m.network));
+      fields.push("\"start_height\":" + m.start_height.toString());
+      fields.push("\"end_height\":" + m.end_height.toString());
+      fields.push("\"scanned_height_range\":" + serializeJsonString(m.scanned_height_range));
+      if (m.scanned_ranges.length > 0) {
+        fields.push("\"scanned_ranges\":" + serializeStringArray(m.scanned_ranges));
+      }
+      if (m.unscanned_gaps !== null) {
+        fields.push("\"unscanned_gaps\":" + serializeStringArray(m.unscanned_gaps));
+      }
+      if (m.coverage_complete !== null) {
+        fields.push("\"coverage_complete\":" + (m.coverage_complete ? "true" : "false"));
+      }
+      if (m.min_confirmations_applied !== null) {
+        fields.push("\"min_confirmations_applied\":" + m.min_confirmations_applied.toString());
+      }
+      if (m.excluded_unconfirmed_count !== null) {
+        fields.push("\"excluded_unconfirmed_count\":" + m.excluded_unconfirmed_count.toString());
+      }
+      fields.push("\"end_block_hash\":" + serializeJsonString(m.end_block_hash));
+      fields.push("\"transparent_gap_limit\":" + m.transparent_gap_limit.toString());
+      fields.push("\"latest_scan_run_id\":" + m.latest_scan_run_id.toString());
+      fields.push("\"latest_scan_at_utc\":" + serializeJsonString(m.latest_scan_at_utc));
+      fields.push("\"total_scan_runs\":" + m.total_scan_runs.toString());
+      fields.push("\"memos_included\":" + (m.memos_included ? "true" : "false"));
+      fields.push("\"generated_at_utc\":" + serializeJsonString(m.generated_at_utc));
+      return "{" + fields.join(",") + "}";
+    }
+
+    function serializeMethodology(meth) {
+      var defs = [];
+      for (var i = 0; i < meth.classification_definitions.length; i++) {
+        var cd = meth.classification_definitions[i];
+        defs.push(
+          "{\"label\":" + serializeJsonString(cd.label) +
+          ",\"meaning\":" + serializeJsonString(cd.meaning) + "}"
+        );
+      }
+      return "{\"verification_scope\":" + serializeJsonString(meth.verification_scope) +
+        ",\"cryptographic_integrity\":" + serializeJsonString(meth.cryptographic_integrity) +
+        ",\"data_completeness\":" + serializeJsonString(meth.data_completeness) +
+        ",\"shielded_pool_limitations\":" + serializeJsonString(meth.shielded_pool_limitations) +
+        ",\"classification_definitions\":[" + defs.join(",") + "]}";
+    }
+
+    function serializeSummary(s) {
+      return "{\"transparent\":" + serializePoolSummary(s.transparent) +
+        ",\"sapling\":" + serializePoolSummary(s.sapling) +
+        ",\"orchard\":" + serializePoolSummary(s.orchard) +
+        ",\"ironwood\":" + serializePoolSummary(s.ironwood) +
+        ",\"total\":" + serializePoolSummary(s.total) + "}";
+    }
+
+    function serializePayment(p) {
+      var fields = [];
+      fields.push("\"network\":" + serializeJsonString(p.network));
+      fields.push("\"txid\":" + serializeJsonString(p.txid));
+      fields.push("\"pool\":" + serializeJsonString(p.pool));
+      fields.push("\"output_index\":" + p.output_index.toString());
+      fields.push("\"amount_zat\":" + p.amount_zat.toString());
+      fields.push("\"amount_zec\":" + serializeJsonString(p.amount_zec));
+      fields.push("\"block_height\":" + p.block_height.toString());
+      if (p.confirmations !== null) {
+        fields.push("\"confirmations\":" + p.confirmations.toString());
+      }
+      fields.push("\"detected\":" + (p.detected ? "true" : "false"));
+      fields.push("\"sender_identified\":" + (p.sender_identified ? "true" : "false"));
+      if (p.verification_status !== null) {
+        fields.push("\"verification_status\":" + serializeJsonString(p.verification_status));
+      }
+      if (p.risk_assessment !== null) {
+        fields.push("\"risk_assessment\":" + serializeJsonString(p.risk_assessment));
+      }
+      fields.push("\"classification\":" + serializeJsonString(p.classification));
+      fields.push("\"limitations\":" + serializeJsonString(p.limitations));
+      fields.push("\"memo_status\":" + serializeJsonString(p.memo_status));
+      fields.push("\"memo\":" + (p.memo === null ? "null" : serializeJsonString(p.memo)));
+      return "{" + fields.join(",") + "}";
+    }
+
+    function buildCanonicalPayloadBytes(report) {
+      var payParts = [];
+      for (var i = 0; i < report.payments.length; i++) {
+        payParts.push(serializePayment(report.payments[i]));
+      }
+      var canonicalStr =
+        "{\"metadata\":" + serializeMetadata(report.metadata) +
+        ",\"methodology_and_limitations\":" + serializeMethodology(report.methodology_and_limitations) +
+        ",\"summary\":" + serializeSummary(report.summary) +
+        ",\"payments\":[" + payParts.join(",") + "]" +
+        ",\"csv_sha256\":" + serializeJsonString(report.csv_sha256) + "}";
+      return utf8Encode(canonicalStr);
+    }
+
+    // =========================================================================
+    // 6. Core End-to-End Verification Engine
+    // =========================================================================
+
+    async function verifyAuditBundle(params) {
+      var jsonBytes = params.jsonBytes;
+      var csvBytes = params.csvBytes || null;
+      var expectedPubkeyRaw = (params.expectedPubkeyText || "").trim();
+      var jsonOnly = Boolean(params.jsonOnly);
+
+      var checks = [];
+      var warnings = [];
+      var allPassed = true;
+      var report = null;
+      var derivedFingerprint = null;
+      var pinnedKeyMatch = false;
+      var csvSkipped = false;
+
+      function addCheck(name, status, detail) {
+        checks.push({ name: name, status: status, detail: detail });
+        if (status === "FAIL") {
+          allPassed = false;
+        }
+      }
+
+      // 1. Parse & validate JSON schema
+      if (!(jsonBytes instanceof Uint8Array) || jsonBytes.length === 0) {
+        addCheck("JSON Structure & Schema", "FAIL", "No audit_report.json file provided or file is empty.");
+        return {
+          valid: false,
+          statusCode: "INVALID",
+          statusTitle: "INVALID",
+          statusLevel: "fail",
+          summaryMessage: "Provide a valid audit_report.json file to run verification.",
+          warnings: warnings,
+          checks: checks,
+          report: null,
+          derivedFingerprint: null
+        };
+      }
+
+      try {
+        var jsonText = utf8DecodeStrict(jsonBytes);
+        var parsedRaw = parseStrictJson(jsonText);
+        report = validateSignedReport(parsedRaw);
+        addCheck(
+          "JSON Structure & Schema",
+          "PASS",
+          "Valid SignedAuditReport schema (tool " + report.metadata.tool_name + " v" + report.metadata.tool_version + ", schema " + report.metadata.report_schema_version + ")."
+        );
+      } catch (err) {
+        addCheck("JSON Structure & Schema", "FAIL", "Invalid audit report JSON: " + err.message);
+        return {
+          valid: false,
+          statusCode: "INVALID",
+          statusTitle: "INVALID",
+          statusLevel: "fail",
+          summaryMessage: "Report JSON failed strict schema validation and cannot be verified.",
+          warnings: warnings,
+          checks: checks,
+          report: null,
+          derivedFingerprint: null
+        };
+      }
+
+      // 2. Algorithm check
+      if (report.signature.algorithm === "Ed25519") {
+        addCheck("Signature Algorithm", "PASS", "Ed25519");
+      } else {
+        addCheck(
+          "Signature Algorithm",
+          "FAIL",
+          "Unsupported signature algorithm: '" + report.signature.algorithm + "' (expected 'Ed25519')."
+        );
+      }
+
+      // 3. Canonical payload serialization & SHA-256 digest
+      var canonicalBytes = buildCanonicalPayloadBytes(report);
+      var payloadHashRes = await sha256(canonicalBytes);
+      var computedPayloadSha256 = bytesToHex(payloadHashRes.bytes);
+      if (computedPayloadSha256 === report.signature.payload_sha256) {
+        addCheck(
+          "Payload SHA-256 Digest",
+          "PASS",
+          computedPayloadSha256 + " (" + payloadHashRes.backend + ")"
+        );
+      } else {
+        addCheck(
+          "Payload SHA-256 Digest",
+          "FAIL",
+          "Digest mismatch -- report JSON was modified after signing. Expected " +
+            report.signature.payload_sha256 + ", computed " + computedPayloadSha256 + "."
+        );
+      }
+
+      // 4. Embedded Ed25519 public key & fingerprint derivation
+      var pkBytes = hexToBytes(report.signature.public_key_hex);
+      var pkValid = pkBytes !== null && pkBytes.length === 32 && isValidEd25519PublicKeyStrict(pkBytes);
+      if (pkValid) {
+        var fpHashRes = await sha256(pkBytes);
+        derivedFingerprint = bytesToHex(fpHashRes.bytes).slice(0, 16);
+        addCheck(
+          "Embedded Ed25519 Public Key",
+          "PASS",
+          report.signature.public_key_hex.toLowerCase() + " (valid canonical 32-byte key)"
+        );
+      } else {
+        addCheck(
+          "Embedded Ed25519 Public Key",
+          "FAIL",
+          "Invalid Ed25519 public key encoding or small-order key in report.signature.public_key_hex."
+        );
+      }
+
+      // 5. Signing key fingerprint match (metadata.signing_key_fingerprint vs SHA-256(pk)[..16])
+      if (report.metadata.signing_key_fingerprint !== null) {
+        if (derivedFingerprint !== null && report.metadata.signing_key_fingerprint === derivedFingerprint) {
+          addCheck(
+            "Signing Key Fingerprint",
+            "PASS",
+            derivedFingerprint + " (matches SHA-256(public_key_bytes)[0..16])"
+          );
+        } else {
+          addCheck(
+            "Signing Key Fingerprint",
+            "FAIL",
+            "Mismatch: metadata.signing_key_fingerprint is '" +
+              report.metadata.signing_key_fingerprint +
+              "', derived is '" + (derivedFingerprint || "unavailable") + "'."
+          );
+        }
+      } else {
+        addCheck(
+          "Signing Key Fingerprint",
+          "WARN",
+          "Omitted in legacy v0.1.x metadata; derived from embedded key: " + (derivedFingerprint || "unavailable")
+        );
+      }
+
+      // 6. Ed25519 strict signature verification over canonical payload bytes
+      var sigBytes = hexToBytes(report.signature.signature_hex);
+      if (!pkValid) {
+        addCheck("Ed25519 Signature", "FAIL", "Cannot verify signature because embedded public key is invalid.");
+      } else if (sigBytes === null || sigBytes.length !== 64) {
+        addCheck("Ed25519 Signature", "FAIL", "Invalid Ed25519 signature encoding (expected 128 hex characters).");
+      } else {
+        var sigRes = await verifyEd25519(pkBytes, sigBytes, canonicalBytes);
+        if (sigRes.valid) {
+          addCheck("Ed25519 Signature", "PASS", "Valid strict Ed25519 signature over canonical payload (" + sigRes.backend + ").");
+        } else {
+          addCheck("Ed25519 Signature", "FAIL", "Ed25519 signature verification failed (" + sigRes.backend + ").");
+        }
+      }
+
+      // 7. Expected Issuer Public Key pinning
+      if (expectedPubkeyRaw.length > 0) {
+        var expectedBytes = hexToBytes(expectedPubkeyRaw);
+        if (expectedBytes === null || expectedBytes.length !== 32 || !isValidEd25519PublicKeyStrict(expectedBytes)) {
+          addCheck(
+            "Expected Issuer Public Key",
+            "FAIL",
+            "Invalid expected public key format (must be a valid 64-character hex Ed25519 public key)."
+          );
+        } else {
+          var expectedHex = bytesToHex(expectedBytes);
+          var actualHex = report.signature.public_key_hex.toLowerCase();
+          if (expectedHex === actualHex) {
+            pinnedKeyMatch = true;
+            addCheck(
+              "Expected Issuer Public Key",
+              "PASS",
+              "Pinned issuer public key matches report signing key (" + expectedHex + ")."
+            );
+          } else {
+            addCheck(
+              "Expected Issuer Public Key",
+              "FAIL",
+              "Public key mismatch: expected '" + expectedHex + "', but report was signed by '" + actualHex + "'."
+            );
+          }
+        }
+      } else {
+        addCheck(
+          "Expected Issuer Public Key",
+          "WARN",
+          "Not supplied -- verified only against the public key embedded inside audit_report.json."
+        );
+        warnings.push(
+          "Unpinned public key: without comparing against an out-of-band issuer public key (pub.hex), an adversary could replace both the report and its embedded signing key together."
+        );
+      }
+
+      // 8. Companion CSV SHA-256 verification
+      if (report.csv_sha256.length === 0) {
+        addCheck("Companion CSV SHA-256", "WARN", "Report does not contain a csv_sha256 digest.");
+      } else if (jsonOnly) {
+        csvSkipped = true;
+        addCheck(
+          "Companion CSV SHA-256",
+          "SKIPPED",
+          "Skipped because 'Skip CSV verification (JSON-only)' was enabled. audit_report.csv integrity was NOT verified."
+        );
+        warnings.push(
+          "CSV verification was skipped (JSON-only mode). Do not trust any companion audit_report.csv file unless verified."
+        );
+      } else if (!(csvBytes instanceof Uint8Array)) {
+        addCheck(
+          "Companion CSV SHA-256",
+          "FAIL",
+          "Signed report requires companion audit_report.csv (csv_sha256 is present), but no CSV file was provided. Upload audit_report.csv or explicitly enable JSON-only mode."
+        );
+      } else {
+        var csvHashRes = await sha256(csvBytes);
+        var computedCsvSha256 = bytesToHex(csvHashRes.bytes);
+        if (computedCsvSha256 === report.csv_sha256) {
+          addCheck(
+            "Companion CSV SHA-256",
+            "PASS",
+            computedCsvSha256 + " (" + csvBytes.length + " raw bytes, " + csvHashRes.backend + ")"
+          );
+        } else {
+          addCheck(
+            "Companion CSV SHA-256",
+            "FAIL",
+            "CSV digest mismatch -- audit_report.csv was modified (including any byte or line-ending change). Expected " +
+              report.csv_sha256 + ", computed " + computedCsvSha256 + "."
+          );
+        }
+      }
+
+      // Coverage gap advisory warning (does not invalidate signature, but must be visible)
+      if (report.metadata.coverage_complete === false) {
+        var gapText = (report.metadata.unscanned_gaps && report.metadata.unscanned_gaps.length > 0)
+          ? report.metadata.unscanned_gaps.join(", ")
+          : "unspecified";
+        warnings.push(
+          "Incomplete block coverage reported in metadata: unscanned gaps detected (" + gapText + ")."
+        );
+      }
+
+      // Final verdict classification (4 clear states)
+      var statusCode;
+      var statusTitle;
+      var statusLevel;
+      var summaryMessage;
+
+      if (!allPassed) {
+        statusCode = "INVALID";
+        statusTitle = "INVALID";
+        statusLevel = "fail";
+        summaryMessage = "One or more cryptographic, schema, CSV, or pinned-key checks failed. Do not trust this report.";
+      } else if (csvSkipped && pinnedKeyMatch) {
+        statusCode = "VALID_JSON_ONLY_PINNED";
+        statusTitle = "VALID (JSON-Only -- CSV Skipped | Pinned Key Match)";
+        statusLevel = "warn";
+        summaryMessage = "JSON payload digest, Ed25519 signature, and pinned issuer key all match, but companion CSV verification was explicitly skipped.";
+      } else if (csvSkipped && !pinnedKeyMatch) {
+        statusCode = "VALID_JSON_ONLY_UNPINNED";
+        statusTitle = "VALID (JSON-Only -- CSV Skipped | Unpinned Key)";
+        statusLevel = "warn";
+        summaryMessage = "JSON signature matches its embedded key, but BOTH issuer key pinning and CSV verification were omitted.";
+      } else if (pinnedKeyMatch) {
+        statusCode = "VALID_PINNED";
+        statusTitle = "VALID (Pinned Key Match)";
+        statusLevel = "pass";
+        summaryMessage = "JSON payload digest, companion CSV raw bytes, Ed25519 strict signature, key fingerprint, and pinned issuer public key all verified cleanly.";
+      } else {
+        statusCode = "VALID_UNPINNED";
+        statusTitle = "VALID SIGNATURE (Unpinned Key)";
+        statusLevel = "warn";
+        summaryMessage = "JSON and CSV digests and Ed25519 signature are internally consistent with the embedded public key, but NO expected issuer public key was pinned.";
+      }
+
+      return {
+        valid: allPassed,
+        statusCode: statusCode,
+        statusTitle: statusTitle,
+        statusLevel: statusLevel,
+        summaryMessage: summaryMessage,
+        warnings: warnings,
+        checks: checks,
+        report: report,
+        derivedFingerprint: derivedFingerprint
+      };
+    }
+
+    // =========================================================================
+    // 7. Safe DOM Rendering (Strictly createElement + textContent only)
+    // =========================================================================
+
+    function clearElement(el) {
+      while (el.firstChild) {
+        el.removeChild(el.firstChild);
+      }
+    }
+
+    function createEl(tag, className, text) {
+      var el = document.createElement(tag);
+      if (className) {
+        el.className = className;
+      }
+      if (text !== undefined && text !== null) {
+        el.textContent = String(text);
+      }
+      return el;
+    }
+
+    function pillClassForStatus(status) {
+      if (status === "PASS") return "pill pass";
+      if (status === "FAIL") return "pill fail";
+      if (status === "WARN" || status === "SKIPPED") return "pill warn";
+      return "pill neutral";
+    }
+
+    function poolLabel(pool) {
+      if (pool === "transparent") return "Transparent (p2pkh)";
+      if (pool === "sapling") return "Sapling";
+      if (pool === "orchard") return "Orchard";
+      if (pool === "ironwood") return "Ironwood (NU6.3)";
+      return pool;
+    }
+
+    function renderResults(res) {
+      var root = document.getElementById("results-root");
+      root.classList.remove("hidden");
+
+      // Verdict banner
+      var banner = document.getElementById("verdict-banner");
+      clearElement(banner);
+      banner.className = "banner " + res.statusLevel;
+      banner.appendChild(createEl("div", "banner-title", res.statusTitle));
+      banner.appendChild(createEl("p", "banner-body", res.summaryMessage));
+      if (res.warnings.length > 0) {
+        var ul = createEl("ul", "banner-warnings");
+        for (var w = 0; w < res.warnings.length; w++) {
+          ul.appendChild(createEl("li", null, res.warnings[w]));
+        }
+        banner.appendChild(ul);
+      }
+
+      // Checks table
+      var checksTbody = document.getElementById("checks-tbody");
+      clearElement(checksTbody);
+      for (var i = 0; i < res.checks.length; i++) {
+        var c = res.checks[i];
+        var tr = document.createElement("tr");
+        tr.appendChild(createEl("td", null, c.name));
+        var tdStat = document.createElement("td");
+        tdStat.appendChild(createEl("span", pillClassForStatus(c.status), c.status));
+        tr.appendChild(tdStat);
+        tr.appendChild(createEl("td", "mono", c.detail));
+        checksTbody.appendChild(tr);
+      }
+
+      // Scope notice
+      var scopeBox = document.getElementById("scope-notice");
+      clearElement(scopeBox);
+      var s1 = createEl("strong", null, "What VALID proves: ");
+      scopeBox.appendChild(s1);
+      scopeBox.appendChild(document.createTextNode(
+        "The exported JSON (and CSV when verified) have not been modified since the holder of the Ed25519 signing key signed them. "
+      ));
+      var s2 = createEl("strong", null, "What VALID does NOT prove: ");
+      scopeBox.appendChild(s2);
+      scopeBox.appendChild(document.createTextNode(
+        "It is not an independent on-chain attestation, does not by itself guarantee that scanning started from the wallet's true birthday height, and is not an AML/KYC compliance clearance. Always verify the issuer's Ed25519 public key through an independent channel."
+      ));
+
+      var secMeta = document.getElementById("section-metadata");
+      var secSum = document.getElementById("section-summary");
+      var secPay = document.getElementById("section-payments");
+      var secMeth = document.getElementById("section-methodology");
+      var btnPrint = document.getElementById("btn-print");
+
+      if (!res.report) {
+        secMeta.classList.add("hidden");
+        secSum.classList.add("hidden");
+        secPay.classList.add("hidden");
+        secMeth.classList.add("hidden");
+        btnPrint.classList.add("hidden");
+        return;
+      }
+
+      secMeta.classList.remove("hidden");
+      secSum.classList.remove("hidden");
+      secPay.classList.remove("hidden");
+      secMeth.classList.remove("hidden");
+      btnPrint.classList.remove("hidden");
+
+      var r = res.report;
+      var m = r.metadata;
+
+      // Metadata grid
+      var metaGrid = document.getElementById("metadata-grid");
+      clearElement(metaGrid);
+      var metaEntries = [
+        ["Report ID", m.report_id !== null ? m.report_id : "(not present -- legacy v0.1.x)", true],
+        ["Signing Key Fingerprint", m.signing_key_fingerprint !== null ? m.signing_key_fingerprint : ("(not present; derived: " + (res.derivedFingerprint || "N/A") + ")"), true],
+        ["Issuer", m.issuer !== null ? m.issuer : "(not specified)", false],
+        ["Network", m.network, true],
+        ["Tool Version", m.tool_name + " v" + m.tool_version, true],
+        ["Report Schema Version", m.report_schema_version, true],
+        ["Scanned Height Range", m.scanned_height_range, true],
+        ["Coverage Complete", m.coverage_complete === null ? "(not specified -- legacy v0.1.x)" : (m.coverage_complete ? "true (contiguous)" : "false (GAPS DETECTED)"), false],
+        ["Unscanned Gaps", m.unscanned_gaps === null ? "(not specified)" : (m.unscanned_gaps.length === 0 ? "None" : m.unscanned_gaps.join(", ")), true],
+        ["Min Confirmations Applied", m.min_confirmations_applied !== null ? m.min_confirmations_applied.toString() : "(not specified)", true],
+        ["Excluded Unconfirmed Count", m.excluded_unconfirmed_count !== null ? m.excluded_unconfirmed_count.toString() : "(not specified)", true],
+        ["Memos Included", m.memos_included ? "true (opt-in disclosed)" : "false (redacted by default)", false],
+        ["Latest Scan Run / Total Runs", "#" + m.latest_scan_run_id.toString() + " (" + m.total_scan_runs.toString() + " total) at " + m.latest_scan_at_utc, true],
+        ["Generated At (UTC)", m.generated_at_utc, true],
+        ["End Block Hash", m.end_block_hash, true],
+        ["Embedded Public Key (Hex)", r.signature.public_key_hex, true]
+      ];
+      for (var k = 0; k < metaEntries.length; k++) {
+        var item = createEl("div", "meta-item");
+        item.appendChild(createEl("div", "meta-key", metaEntries[k][0]));
+        item.appendChild(createEl("div", metaEntries[k][2] ? "meta-val mono" : "meta-val", metaEntries[k][1]));
+        metaGrid.appendChild(item);
+      }
+
+      // Summary table
+      var sumTbody = document.getElementById("summary-tbody");
+      clearElement(sumTbody);
+      var poolRows = [
+        ["Transparent (p2pkh)", r.summary.transparent, false],
+        ["Sapling", r.summary.sapling, false],
+        ["Orchard", r.summary.orchard, false],
+        ["Ironwood (NU6.3)", r.summary.ironwood, false],
+        ["TOTAL", r.summary.total, true]
+      ];
+      for (var s = 0; s < poolRows.length; s++) {
+        var pr = poolRows[s];
+        var trS = document.createElement("tr");
+        if (pr[2]) {
+          trS.className = "total-row";
+        }
+        trS.appendChild(createEl("td", null, pr[0]));
+        trS.appendChild(createEl("td", "num", pr[1].count.toString()));
+        trS.appendChild(createEl("td", "num", pr[1].total_zec));
+        trS.appendChild(createEl("td", "num", pr[1].total_zat.toString()));
+        sumTbody.appendChild(trS);
+      }
+
+      // Payments list
+      var payRoot = document.getElementById("payments-container");
+      clearElement(payRoot);
+      if (r.payments.length === 0) {
+        var excl = m.excluded_unconfirmed_count !== null ? m.excluded_unconfirmed_count : 0n;
+        var emptyText = excl > 0n
+          ? "No payments met the --min-confirmations " + (m.min_confirmations_applied || 1n).toString() + " threshold (" + excl.toString() + " recorded payment(s) excluded)."
+          : "No confirmed payments were recorded in this report.";
+        payRoot.appendChild(createEl("p", null, emptyText));
+      } else {
+        for (var p = 0; p < r.payments.length; p++) {
+          var pay = r.payments[p];
+          var card = createEl("div", "payment-card");
+
+          var head = createEl("div", "payment-head");
+          var confStr = pay.confirmations !== null ? (" | Conf: " + pay.confirmations.toString()) : "";
+          head.appendChild(createEl(
+            "span",
+            null,
+            "#" + (p + 1) + " | Height " + pay.block_height.toString() + confStr + " | " + poolLabel(pay.pool) + " | Out #" + pay.output_index.toString()
+          ));
+          head.appendChild(createEl(
+            "span",
+            "mono",
+            pay.amount_zec + " ZEC (" + pay.amount_zat.toString() + " zat)"
+          ));
+          card.appendChild(head);
+
+          var grid = createEl("div", "payment-fields");
+          var fields = [
+            ["TXID", pay.txid, true],
+            ["Detected / Sender ID", "detected=" + String(pay.detected) + " | sender_identified=" + String(pay.sender_identified), true],
+            ["Verification Status", pay.verification_status !== null ? pay.verification_status : "(legacy v0.1.x -- see classification)", false],
+            ["Risk Assessment", pay.risk_assessment !== null ? pay.risk_assessment : "(legacy v0.1.x -- see classification)", false],
+            ["Classification", pay.classification, false],
+            ["Limitations", pay.limitations, false],
+            ["Memo Status", pay.memo_status, true]
+          ];
+          for (var f = 0; f < fields.length; f++) {
+            grid.appendChild(createEl("div", "k", fields[f][0]));
+            grid.appendChild(createEl("div", fields[f][2] ? "mono" : null, fields[f][1]));
+          }
+          card.appendChild(grid);
+
+          // Memos collapsed by default with explicit untrusted sender-text disclaimer
+          if (pay.memo !== null) {
+            var details = createEl("details", "memo-box");
+            details.appendChild(createEl("summary", null, "Show Disclosed Memo Text (Collapsed by Default -- Untrusted Sender Text)"));
+            details.appendChild(createEl(
+              "div",
+              "memo-warning",
+              "Notice: Decrypted memo content is self-declared free text written by the sender. It is NOT cryptographic proof of sender identity and is rendered strictly as plain text."
+            ));
+            details.appendChild(createEl("pre", "memo-content", pay.memo));
+            card.appendChild(details);
+          }
+
+          payRoot.appendChild(card);
+        }
+      }
+
+      // Methodology & limitations
+      var methRoot = document.getElementById("methodology-container");
+      clearElement(methRoot);
+      var meth = r.methodology_and_limitations;
+      var methBlocks = [
+        ["Verification Scope", meth.verification_scope],
+        ["Cryptographic Integrity", meth.cryptographic_integrity],
+        ["Data Completeness", meth.data_completeness],
+        ["Shielded Pool Limitations", meth.shielded_pool_limitations]
+      ];
+      for (var mb = 0; mb < methBlocks.length; mb++) {
+        methRoot.appendChild(createEl("h3", null, methBlocks[mb][0]));
+        methRoot.appendChild(createEl("p", null, methBlocks[mb][1]));
+      }
+      if (meth.classification_definitions.length > 0) {
+        methRoot.appendChild(createEl("h3", null, "Classification Definitions"));
+        var ulDef = document.createElement("ul");
+        for (var cd = 0; cd < meth.classification_definitions.length; cd++) {
+          var li = document.createElement("li");
+          li.appendChild(createEl("strong", null, meth.classification_definitions[cd].label + ": "));
+          li.appendChild(document.createTextNode(meth.classification_definitions[cd].meaning));
+          ulDef.appendChild(li);
+        }
+        methRoot.appendChild(ulDef);
+      }
+    }
+
+    // =========================================================================
+    // 8. Browser UI Wiring (No Storage, Raw ArrayBuffer Reads, Clear/Reset)
+    // =========================================================================
+
+    var state = {
+      jsonBytes: null,
+      jsonName: null,
+      csvBytes: null,
+      csvName: null
+    };
+
+    function bindUi() {
+      if (typeof document === "undefined") {
+        return;
+      }
+      var inputJson = document.getElementById("input-json");
+      var inputCsv = document.getElementById("input-csv");
+      var inputPubkeyText = document.getElementById("input-pubkey-text");
+      var inputPubkeyFile = document.getElementById("input-pubkey-file");
+      var inputJsonOnly = document.getElementById("input-json-only");
+      var statusJson = document.getElementById("status-json");
+      var statusCsv = document.getElementById("status-csv");
+      var statusPubkey = document.getElementById("status-pubkey");
+      var btnVerify = document.getElementById("btn-verify");
+      var btnPrint = document.getElementById("btn-print");
+      var btnClear = document.getElementById("btn-clear");
+
+      async function loadJsonFile(file) {
+        if (!file) return;
+        var buf = await file.arrayBuffer();
+        state.jsonBytes = new Uint8Array(buf);
+        state.jsonName = file.name;
+        statusJson.textContent = "Loaded: " + file.name + " (" + state.jsonBytes.length + " raw bytes)";
+      }
+
+      async function loadCsvFile(file) {
+        if (!file) return;
+        var buf = await file.arrayBuffer();
+        state.csvBytes = new Uint8Array(buf);
+        state.csvName = file.name;
+        statusCsv.textContent = "Loaded: " + file.name + " (" + state.csvBytes.length + " raw bytes)";
+      }
+
+      async function loadPubkeyFile(file) {
+        if (!file) return;
+        var buf = await file.arrayBuffer();
+        var text = new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(buf)).trim();
+        inputPubkeyText.value = text;
+        statusPubkey.textContent = "Loaded from file: " + file.name + " (" + text.length + " chars)";
+      }
+
+      function setupDropzone(elId, onFile) {
+        var dz = document.getElementById(elId);
+        dz.addEventListener("dragover", function (ev) {
+          ev.preventDefault();
+          dz.classList.add("dragover");
+        });
+        dz.addEventListener("dragleave", function () {
+          dz.classList.remove("dragover");
+        });
+        dz.addEventListener("drop", function (ev) {
+          ev.preventDefault();
+          dz.classList.remove("dragover");
+          if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length > 0) {
+            onFile(ev.dataTransfer.files[0]);
+          }
+        });
+      }
+
+      setupDropzone("drop-json", loadJsonFile);
+      setupDropzone("drop-csv", loadCsvFile);
+      setupDropzone("drop-pubkey", loadPubkeyFile);
+
+      inputJson.addEventListener("change", function () {
+        if (inputJson.files && inputJson.files.length > 0) {
+          loadJsonFile(inputJson.files[0]);
+        }
+      });
+
+      inputCsv.addEventListener("change", function () {
+        if (inputCsv.files && inputCsv.files.length > 0) {
+          loadCsvFile(inputCsv.files[0]);
+        }
+      });
+
+      inputPubkeyFile.addEventListener("change", function () {
+        if (inputPubkeyFile.files && inputPubkeyFile.files.length > 0) {
+          loadPubkeyFile(inputPubkeyFile.files[0]);
+        }
+      });
+
+      inputPubkeyText.addEventListener("input", function () {
+        var v = inputPubkeyText.value.trim();
+        statusPubkey.textContent = v.length > 0
+          ? ("Pinned key entered (" + v.length + " chars)")
+          : "Not pinned (embedded report key only)";
+      });
+
+      btnVerify.addEventListener("click", async function () {
+        var res = await verifyAuditBundle({
+          jsonBytes: state.jsonBytes,
+          csvBytes: state.csvBytes,
+          expectedPubkeyText: inputPubkeyText.value,
+          jsonOnly: inputJsonOnly.checked
+        });
+        renderResults(res);
+      });
+
+      btnPrint.addEventListener("click", function () {
+        window.print();
+      });
+
+      btnClear.addEventListener("click", function () {
+        state.jsonBytes = null;
+        state.jsonName = null;
+        state.csvBytes = null;
+        state.csvName = null;
+        inputJson.value = "";
+        inputCsv.value = "";
+        inputPubkeyText.value = "";
+        inputPubkeyFile.value = "";
+        inputJsonOnly.checked = false;
+        statusJson.textContent = "No file selected";
+        statusCsv.textContent = "No file selected";
+        statusPubkey.textContent = "Not pinned (embedded report key only)";
+        btnPrint.classList.add("hidden");
+        var root = document.getElementById("results-root");
+        root.classList.add("hidden");
+        clearElement(document.getElementById("verdict-banner"));
+        clearElement(document.getElementById("checks-tbody"));
+        clearElement(document.getElementById("metadata-grid"));
+        clearElement(document.getElementById("summary-tbody"));
+        clearElement(document.getElementById("payments-container"));
+        clearElement(document.getElementById("methodology-container"));
+      });
+    }
+
+    if (typeof window !== "undefined") {
+      window.ZecAuditVerifier = {
+        verifyAuditBundle: verifyAuditBundle,
+        parseStrictJson: parseStrictJson,
+        validateSignedReport: validateSignedReport,
+        buildCanonicalPayloadBytes: buildCanonicalPayloadBytes,
+        sha256PureJs: sha256PureJs,
+        sha512PureJs: sha512PureJs,
+        verifyEd25519StrictPureJs: verifyEd25519StrictPureJs,
+        verifyEd25519: verifyEd25519,
+        renderResults: renderResults
+      };
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", bindUi);
+      } else {
+        bindUi();
+      }
+    }
+  })();
+  </script>
+</body>
+</html>
