@@ -110,6 +110,7 @@ pub struct StoredDonation {
 pub enum StoreError {
     DatabaseNotFound(String),
     CreateParentDirFailed(String),
+    CreateDbFileFailed(String),
     Sqlite(rusqlite::Error),
     InvalidStoredPool(String),
     InvalidStoredMemoStatus(String),
@@ -132,6 +133,12 @@ impl fmt::Display for StoreError {
             }
             StoreError::CreateParentDirFailed(msg) => {
                 write!(f, "failed to create parent directory for database: {msg}")
+            }
+            StoreError::CreateDbFileFailed(msg) => {
+                write!(
+                    f,
+                    "failed to create database file with 0600 permissions: {msg}"
+                )
             }
             StoreError::Sqlite(err) => write!(f, "SQLite error: {err}"),
             StoreError::InvalidStoredPool(pool) => {
@@ -180,29 +187,69 @@ fn i64_to_usize(val: i64, field: &str) -> Result<usize, StoreError> {
     usize::try_from(val).map_err(|_| StoreError::IntegerOverflow(field.to_string()))
 }
 
+/// Percent-encodes a filesystem path for safe embedding inside a SQLite `file:<path>?...` URI.
+/// Encodes `%` (`%25`), `?` (`%3f`), `#` (`%23`), and any other URI-unsafe bytes while
+/// preserving `/` path separators.
+pub(crate) fn encode_sqlite_uri_path(path: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let raw = path.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = raw.as_bytes();
+
+    let mut encoded = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            #[cfg(windows)]
+            b'\\' => encoded.push('/'),
+            #[cfg(windows)]
+            b':' => encoded.push(':'),
+            b => {
+                let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("%{b:02x}"));
+            }
+        }
+    }
+    encoded
+}
+
 pub struct AuditStore {
     conn: Connection,
 }
 
 impl AuditStore {
     /// Opens (or creates) a local SQLite audit database at `path` and initializes schema.
-    /// Newly created database files are restricted to `0600` on Unix.
+    /// On Unix, newly created database files are pre-created atomically with `0600` permissions
+    /// before SQLite opens them so no umask exposure window exists.
     /// Viewing keys (UIVK/UFVK) are never stored in the database.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let existed = path.exists();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)
                 .map_err(|e| StoreError::CreateParentDirFailed(e.to_string()))?;
         }
-        let conn = Connection::open(path)?;
         #[cfg(unix)]
-        if !existed {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(_file) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(StoreError::CreateDbFileFailed(e.to_string())),
+            }
         }
-        let _ = existed;
+        let conn = Connection::open(path)?;
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -225,12 +272,12 @@ impl AuditStore {
                 if probe.is_ok() {
                     c
                 } else {
-                    let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+                    let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
                     Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
                 }
             }
             Err(_) => {
-                let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+                let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
                 Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
             }
         };
@@ -376,7 +423,7 @@ impl AuditStore {
         transparent_gap_limit: u32,
         payments: &[DetectedPayment],
     ) -> Result<PersistCounts, StoreError> {
-        self.record_scan_run_with_state(
+        self.record_scan_run_with_recovery_state(
             network,
             endpoint,
             start_height,
@@ -386,12 +433,14 @@ impl AuditStore {
             payments,
             &[],
             None,
+            None,
         )
     }
 
     /// Persists a scan run, detected payments, anchor block checkpoints, and transparent
     /// high-water index atomically, clearing any `pending_rollback_height` upon commit.
     /// Rejects invalid height ranges (`start_height > end_height`).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_scan_run_with_state(
         &mut self,
@@ -404,6 +453,39 @@ impl AuditStore {
         payments: &[DetectedPayment],
         block_checkpoints: &[(u64, String)],
         max_used_transparent_index: Option<u32>,
+    ) -> Result<PersistCounts, StoreError> {
+        self.record_scan_run_with_recovery_state(
+            network,
+            endpoint,
+            start_height,
+            end_height,
+            end_block_hash,
+            transparent_gap_limit,
+            payments,
+            block_checkpoints,
+            max_used_transparent_index,
+            None,
+        )
+    }
+
+    /// Persists a scan chunk atomically along with its anchor checkpoints, optional transparent
+    /// high-water index (deferred to the final chunk), and explicit `next_pending_rollback_height`
+    /// (`Some(chunk_end + 1)` for intermediate reorg recovery chunks, `None` once recovery completes
+    /// or during normal scans).
+    /// Rejects invalid height ranges (`start_height > end_height`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scan_run_with_recovery_state(
+        &mut self,
+        network: &str,
+        endpoint: &str,
+        start_height: u64,
+        end_height: u64,
+        end_block_hash: &str,
+        transparent_gap_limit: u32,
+        payments: &[DetectedPayment],
+        block_checkpoints: &[(u64, String)],
+        max_used_transparent_index: Option<u32>,
+        next_pending_rollback_height: Option<u64>,
     ) -> Result<PersistCounts, StoreError> {
         if start_height > end_height {
             return Err(StoreError::InvalidHeightRange {
@@ -541,18 +623,21 @@ impl AuditStore {
         }
 
         let max_tidx_i64 = max_used_transparent_index.map(i64::from);
+        let next_pending_i64 = next_pending_rollback_height
+            .map(|h| u64_to_i64(h, "next_pending_rollback_height"))
+            .transpose()?;
         tx.execute(
             "INSERT INTO network_state (network, pending_rollback_height, max_used_transparent_index)
-             VALUES (?1, NULL, ?2)
+             VALUES (?1, ?2, ?3)
              ON CONFLICT(network) DO UPDATE SET
-                 pending_rollback_height = NULL,
+                 pending_rollback_height = excluded.pending_rollback_height,
                  max_used_transparent_index = CASE
                      WHEN excluded.max_used_transparent_index IS NULL THEN network_state.max_used_transparent_index
                      WHEN network_state.max_used_transparent_index IS NULL THEN excluded.max_used_transparent_index
                      WHEN excluded.max_used_transparent_index > network_state.max_used_transparent_index THEN excluded.max_used_transparent_index
                      ELSE network_state.max_used_transparent_index
                  END",
-            params![network, max_tidx_i64],
+            params![network, next_pending_i64, max_tidx_i64],
         )?;
 
         tx.execute(
@@ -713,10 +798,13 @@ impl AuditStore {
             params![network, rollback_i64],
         )?;
 
+        // Delete runs starting at or above `rollback_height` (with no surviving FK references),
+        // while truncating runs that straddle `rollback_height` (`start_height < rollback_height`)
+        // so already-verified canonical coverage below `rollback_height` is preserved.
         let deleted_scan_runs = tx.execute(
             "DELETE FROM scan_runs
              WHERE network = ?1
-               AND end_height >= ?2
+               AND start_height >= ?2
                AND NOT EXISTS (
                    SELECT 1 FROM donations WHERE donations.first_seen_run_id = scan_runs.id
                )",

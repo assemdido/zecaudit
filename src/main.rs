@@ -318,10 +318,10 @@ mod tests {
     };
     use crate::network::CliNetwork;
     use crate::report::{
-        DEFAULT_MIN_CONFIRMATIONS, ReportError, SignedAuditReport, VerifyOptions,
-        build_signed_report, export_public_key, export_reports, format_unix_utc,
-        load_or_generate_signing_key, sanitize_csv_cell, verify_report_file, verify_report_json,
-        wrap_words,
+        DEFAULT_MIN_CONFIRMATIONS, DONATION_HEADER_MAX_CHARS, ReportError, SignedAuditReport,
+        VerifyOptions, build_signed_report, export_public_key, export_reports,
+        format_donation_header_lines, format_unix_utc, load_or_generate_signing_key,
+        sanitize_csv_cell, verify_report_file, verify_report_json, wrap_words,
     };
     use crate::scanner::{
         CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus,
@@ -333,7 +333,7 @@ mod tests {
         scan_output_to_json, summarize_payments, validate_lightd_chain_name, validate_lightd_info,
         validate_no_scan_gap,
     };
-    use crate::store::{AuditStore, PersistCounts, StoreError};
+    use crate::store::{AuditStore, PersistCounts, StoreError, encode_sqlite_uri_path};
 
     /// Public ZIP-316 / zcash_address documentation example UIVK (not a real wallet secret).
     const EXAMPLE_MAINNET_UIVK: &str = "uivk1djetqg3fws7y7qu5tekynvcdhz69gsyq07ewvppmzxdqhpfzdgmx8urnkqzv7ylz78ez43ux266pqjhecd59fzhn7wpe6zarnzh804hjtkyad25ryqla5pnc8p5wdl3phj9fczhz64zprun3ux7y9jc08567xryumuz59rjmg4uuflpjqwnq0j0tzce0x74t4tv3gfjq7nczkawxy6y7hse733ae3vw7qfjd0ss0pytvezxp42p6rrpzeh6t2zrz7zpjk0xhngcm6gwdppxs58jkx56gsfflugehf5vjlmu7vj3393gj6u37wenavtqyhdvcdeaj86s6jczl4zq";
@@ -2546,6 +2546,241 @@ mod tests {
             ro_store.list_donations("regtest"),
             Err(StoreError::IntegerOverflow(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_uri_encoding_immutable_fallback_and_precreated_0600_db() {
+        // 1. Verify percent-encoding of %, ?, #, spaces while preserving `/`.
+        let encoded = encode_sqlite_uri_path(std::path::Path::new(
+            "/tmp/dir?with#chars/100% safe name.db",
+        ));
+        assert_eq!(encoded, "/tmp/dir%3fwith%23chars/100%25%20safe%20name.db");
+
+        let dir = temp_test_dir("v021_uri_0600");
+        let tricky_dir = dir.join("dir?with#chars");
+        let db_path = tricky_dir.join("audit%1.db");
+
+        // 2. Creating a brand-new DB pre-creates the file with 0600 mode on Unix.
+        let mut store = AuditStore::open(&db_path).expect("create db in special-char dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "newly created SQLite DB must be pre-created with 0600 permissions"
+            );
+        }
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                50,
+                &"11".repeat(32),
+                20,
+                &sample_payments(),
+            )
+            .expect("record scan run");
+        drop(store);
+
+        // 3. Re-opening an existing DB preserves existing data without resetting.
+        let reopened = AuditStore::open(&db_path).expect("reopen existing db");
+        assert_eq!(reopened.donation_count().unwrap(), 3);
+        drop(reopened);
+
+        // 4. Make DB file 0444 and parent dir 0555 so WAL read-only probing cannot create
+        // sidecar files and must succeed through the percent-encoded `immutable=1` URI fallback.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(&tricky_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let ro_result = AuditStore::open_read_only(&db_path);
+        let ro_store = ro_result.expect(
+            "open_read_only must succeed on 0444 DB inside 0555 dir?with#chars via encoded URI",
+        );
+        let latest = ro_store
+            .latest_scan_run_for_network("regtest")
+            .unwrap()
+            .expect("latest scan run must be readable");
+        assert_eq!(latest.end_height, 50);
+        assert_eq!(ro_store.donation_count().unwrap(), 3);
+        drop(ro_store);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tricky_dir, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_min_confirmations_all_excluded_message_and_max_supply_header_layout() {
+        let dir = temp_test_dir("v021_pdf_edge_cases");
+        let key_path = dir.join(".secrets").join("signing.key");
+
+        // 1. P2-1 (excluded > 0): All recorded donations filtered out by --min-confirmations 5.
+        let db_filtered = dir.join("all_excluded.db");
+        let out_filtered = dir.join("out_filtered");
+        let mut store = AuditStore::open(&db_filtered).expect("open filtered db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &"aa".repeat(32),
+                20,
+                &sample_payments(),
+            )
+            .expect("record 3 donations at 108/110 (max 3 confs)");
+        drop(store);
+
+        let exported_filtered = export_reports(
+            &db_filtered,
+            &key_path,
+            &out_filtered,
+            false,
+            Some("Threshold Audit Org"),
+            5,
+        )
+        .expect("export report with all payments excluded");
+        assert_eq!(exported_filtered.payments_count, 0);
+        assert_eq!(exported_filtered.excluded_unconfirmed_count, 3);
+        verify_report_file(
+            &out_filtered.join("audit_report.json"),
+            VerifyOptions {
+                expected_pubkey: Some(&exported_filtered.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("all-excluded report must verify VALID");
+
+        let filtered_pdf =
+            String::from_utf8_lossy(&fs::read(out_filtered.join("audit_report.pdf")).unwrap())
+                .into_owned();
+        assert!(
+            filtered_pdf.contains("--min-confirmations 5 threshold"),
+            "PDF Section 3 must mention --min-confirmations threshold when all donations are excluded"
+        );
+        assert!(
+            filtered_pdf.contains("3 recorded payment\\(s\\) excluded")
+                || filtered_pdf.contains("3 recorded payment(s) excluded"),
+            "PDF Section 3 must state the exact count of excluded payments"
+        );
+        assert!(
+            !filtered_pdf
+                .contains("No confirmed donations were recorded for the scanned block range."),
+            "PDF Section 3 must not claim zero donations were recorded when donations were excluded by threshold"
+        );
+
+        // 2. P2-1 (excluded == 0): Truly empty scan still prints the standard empty message.
+        let db_empty = dir.join("truly_empty.db");
+        let out_empty = dir.join("out_empty");
+        let mut empty_store = AuditStore::open(&db_empty).expect("open empty db");
+        empty_store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                50,
+                &"bb".repeat(32),
+                20,
+                &[],
+            )
+            .expect("record empty scan");
+        drop(empty_store);
+        let _ = export_reports(&db_empty, &key_path, &out_empty, false, None, 1)
+            .expect("export truly empty report");
+        let empty_pdf =
+            String::from_utf8_lossy(&fs::read(out_empty.join("audit_report.pdf")).unwrap())
+                .into_owned();
+        assert!(
+            empty_pdf.contains("No confirmed donations were recorded for the scanned block range.")
+        );
+
+        // 3. P2-2: Theoretical maximum Zcash supply (21,000,000 ZEC = 2,100,000,000,000,000 zat)
+        // on Mainnet height 3684749 must wrap cleanly inside DONATION_HEADER_MAX_CHARS without overflow.
+        let db_huge = dir.join("huge_amount.db");
+        let out_huge = dir.join("out_huge");
+        let max_supply_zat: u64 = 2_100_000_000_000_000;
+        let huge_payment = DetectedPayment {
+            network: "mainnet",
+            txid: "ff".repeat(32),
+            pool: DetectedPool::Ironwood,
+            output_index: 0,
+            amount_zat: max_supply_zat,
+            block_height: 3_684_749,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: "Ironwood (NU6.3) shielded transaction: origin hidden.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+        let mut huge_store = AuditStore::open(&db_huge).expect("open huge db");
+        huge_store
+            .record_scan_run(
+                "mainnet",
+                "https://zec.rocks:443",
+                3_684_700,
+                3_784_748,
+                &"cc".repeat(32),
+                20,
+                &[huge_payment],
+            )
+            .expect("record max-supply donation");
+        drop(huge_store);
+
+        let exported_huge = export_reports(
+            &db_huge,
+            &key_path,
+            &out_huge,
+            false,
+            Some("Max Supply Treasury"),
+            1,
+        )
+        .expect("export max-supply report");
+        let report_huge: SignedAuditReport =
+            serde_json::from_slice(&fs::read(out_huge.join("audit_report.json")).unwrap())
+                .expect("parse huge report");
+        assert_eq!(report_huge.payments.len(), 1);
+        let header_lines = format_donation_header_lines(0, &report_huge.payments[0]);
+        assert!(
+            header_lines.len() >= 2,
+            "extreme Mainnet height + 21M ZEC header must wrap onto multiple lines instead of overflowing"
+        );
+        assert!(
+            header_lines
+                .iter()
+                .all(|line| line.len() <= DONATION_HEADER_MAX_CHARS),
+            "every header line must stay within {DONATION_HEADER_MAX_CHARS} chars: {header_lines:?}"
+        );
+        assert_eq!(
+            header_lines.last().unwrap(),
+            "21000000.00000000 ZEC (2100000000000000 zat)"
+        );
+
+        verify_report_file(
+            &out_huge.join("audit_report.json"),
+            VerifyOptions {
+                expected_pubkey: Some(&exported_huge.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .expect("max-supply report must verify VALID");
+        let huge_pdf =
+            String::from_utf8_lossy(&fs::read(out_huge.join("audit_report.pdf")).unwrap())
+                .into_owned();
+        assert!(huge_pdf.contains("21000000.00000000"));
+        assert!(huge_pdf.contains("2100000000000000"));
 
         let _ = fs::remove_dir_all(&dir);
     }

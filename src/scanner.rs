@@ -1468,8 +1468,24 @@ pub async fn scan_zaino(
             }
         };
 
+        let is_final_chunk = chunk_end == end_height;
+        // Preserve `pending_rollback_height` across intermediate reorg-recovery chunks (`Some(chunk_end + 1)`)
+        // and clear it atomically to `NULL` only on the final chunk so a mid-recovery crash resumes cleanly.
+        let next_pending_rollback_height = if reorg_detected && !is_final_chunk {
+            Some(chunk_end.saturating_add(1))
+        } else {
+            None
+        };
+        // Defer persisting `max_used_transparent_index` until the final chunk succeeds so an
+        // interrupted mid-range scan never records an ahead-of-progress transparent high-water mark.
+        let persisted_max_tidx = if is_final_chunk {
+            max_used_transparent_index
+        } else {
+            None
+        };
+
         // Atomically commit this chunk's progress and checkpoint to SQLite.
-        let chunk_counts = store.record_scan_run_with_state(
+        let chunk_counts = store.record_scan_run_with_recovery_state(
             network.as_str(),
             endpoint,
             chunk_start,
@@ -1478,7 +1494,8 @@ pub async fn scan_zaino(
             gap_limit,
             &chunk_payments,
             &chunk_checkpoints,
-            max_used_transparent_index,
+            persisted_max_tidx,
+            next_pending_rollback_height,
         )?;
         total_newly_inserted += chunk_counts.newly_inserted;
         total_already_recorded += chunk_counts.already_recorded;
@@ -1486,7 +1503,7 @@ pub async fn scan_zaino(
         all_payments.extend(chunk_payments);
         all_checkpoints.extend(chunk_checkpoints);
 
-        if chunk_end == end_height {
+        if is_final_chunk {
             break;
         }
         chunk_start = chunk_end.saturating_add(1);
@@ -1574,6 +1591,19 @@ mod tests {
         taddr_incremental_requests: Arc<AtomicU64>,
         fail_first_block_range_calls: Arc<AtomicU64>,
         block_range_calls: Arc<AtomicU64>,
+        fork_from_height: Arc<AtomicU64>,
+        fail_block_range_at_or_above: Arc<AtomicU64>,
+    }
+
+    impl MockStreamerState {
+        fn block_hash_for_height(&self, height: u64) -> Vec<u8> {
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&height.to_le_bytes());
+            if height >= self.fork_from_height.load(Ordering::Relaxed) {
+                hash[31] = 0xFF;
+            }
+            hash.to_vec()
+        }
     }
 
     impl NamedService for MockStreamerState {
@@ -1614,19 +1644,18 @@ mod tests {
         }
     }
 
-    struct GetBlockSvc;
+    struct GetBlockSvc(MockStreamerState);
     impl UnaryService<BlockId> for GetBlockSvc {
         type Response = CompactBlock;
         type Future =
             Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
         fn call(&mut self, req: Request<BlockId>) -> Self::Future {
+            let state = self.0.clone();
             let height = req.into_inner().height;
             Box::pin(async move {
-                let mut hash = [0u8; 32];
-                hash[0..8].copy_from_slice(&height.to_le_bytes());
                 Ok(Response::new(CompactBlock {
                     height,
-                    hash: hash.to_vec(),
+                    hash: state.block_hash_for_height(height),
                     ..Default::default()
                 }))
             })
@@ -1651,13 +1680,16 @@ mod tests {
                 if call_idx < fail_count {
                     return Err(Status::unavailable("simulated transient network glitch"));
                 }
+                if start >= state.fail_block_range_at_or_above.load(Ordering::Relaxed) {
+                    return Err(Status::permission_denied(
+                        "simulated fatal mid-chunk interruption",
+                    ));
+                }
                 let blocks: Vec<Result<CompactBlock, Status>> = (start..=end)
                     .map(|h| {
-                        let mut hash = [0u8; 32];
-                        hash[0..8].copy_from_slice(&h.to_le_bytes());
                         Ok(CompactBlock {
                             height: h,
-                            hash: hash.to_vec(),
+                            hash: state.block_hash_for_height(h),
                             ..Default::default()
                         })
                     })
@@ -1732,7 +1764,7 @@ mod tests {
                 }),
                 "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock" => Box::pin(async move {
                     let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
-                    Ok(grpc.unary(GetBlockSvc, req).await)
+                    Ok(grpc.unary(GetBlockSvc(state), req).await)
                 }),
                 "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange" => Box::pin(async move {
                     let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
@@ -1789,6 +1821,8 @@ mod tests {
             taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
             fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
             block_range_calls: Arc::new(AtomicU64::new(0)),
+            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
+            fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1908,6 +1942,8 @@ mod tests {
             // Force first GetBlockRange attempt to fail transiently (Unavailable) and verify retry succeeds!
             fail_first_block_range_calls: Arc::new(AtomicU64::new(1)),
             block_range_calls: Arc::new(AtomicU64::new(0)),
+            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
+            fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1989,6 +2025,290 @@ mod tests {
         .expect("post-chunked incremental scan must succeed");
         assert!(!output2.reorg_detected);
         assert_eq!(store.scan_run_count().unwrap(), 5);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mid_chunk_reorg_recovery_preserves_pending_rollback_and_resumes() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(60)),
+            active_addresses: Arc::new(HashSet::new()),
+            dummy_tx_bytes: Arc::new(Vec::new()),
+            taddr_requests_total: Arc::new(AtomicU64::new(0)),
+            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
+            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
+            fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
+            block_range_calls: Arc::new(AtomicU64::new(0)),
+            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
+            fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock gRPC port");
+        let addr = listener.local_addr().expect("mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+
+        // 1. Initial normal chunked scan 1..=60 (chunk_size = 20): pending_rollback_height must stay None.
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+                .await
+                .expect("connect");
+        let initial = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            20,
+            10,
+            20,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("initial scan must succeed");
+        assert!(!initial.reorg_detected);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+
+        // 2. Simulate reorg starting at block 41 (common ancestor <= 40, walkback lands at 39)
+        // AND crash during chunk 2 (49..=58). With chunk_size = 10, chunk 1 (39..=48) commits
+        // and must advance pending_rollback_height to Some(49).
+        state.fork_from_height.store(41, Ordering::Relaxed);
+        state
+            .fail_block_range_at_or_above
+            .store(49, Ordering::Relaxed);
+
+        let (mut client2, tip2, init_rpcs2) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 60)
+                .await
+                .expect("reconnect for reorg");
+        let interrupted = scan_zaino(
+            &mut store,
+            &mut client2,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            60,
+            tip2,
+            20,
+            10,
+            10,
+            false,
+            false,
+            init_rpcs2,
+        )
+        .await;
+        assert!(
+            interrupted.is_err(),
+            "chunk 2 (49..=58) must fail to simulate mid-recovery crash"
+        );
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            Some(49),
+            "intermediate reorg recovery chunk must advance pending_rollback_height to chunk_end + 1"
+        );
+
+        // 3. Recover network and re-run with start_height = 55 (would trigger ScanRangeGap if pending_rollback_height were cleared).
+        // Scan must auto-resume from 49 and clear pending_rollback_height to None only once final chunk 60 completes.
+        state
+            .fail_block_range_at_or_above
+            .store(u64::MAX, Ordering::Relaxed);
+        let (mut client3, tip3, init_rpcs3) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 55)
+                .await
+                .expect("reconnect after recovery");
+        let resumed = scan_zaino(
+            &mut store,
+            &mut client3,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            55,
+            tip3,
+            20,
+            10,
+            5,
+            false,
+            false,
+            init_rpcs3,
+        )
+        .await
+        .expect("interrupted reorg recovery must auto-resume without ScanRangeGap");
+        assert!(resumed.reorg_detected);
+        assert_eq!(resumed.reorg_rollback_height, Some(49));
+        assert_eq!(resumed.start_height, 49);
+        assert_eq!(resumed.end_height, 60);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None,
+            "final chunk must atomically clear pending_rollback_height to None"
+        );
+
+        let cov = store
+            .scan_coverage_for_network("regtest")
+            .unwrap()
+            .expect("coverage");
+        assert!(cov.coverage_complete);
+        assert_eq!(cov.scanned_ranges, vec![(1, 60)]);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_scan_defers_max_used_transparent_index_until_final_chunk() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        // Mark transparent child index 2 as active.
+        let derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 5)
+            .expect("derive transparent batch");
+        let mut active_addresses = HashSet::new();
+        active_addresses.insert(derived[2].encoded.clone());
+
+        let tx_data = TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::for_height(&CliNetwork::Regtest, BlockHeight::from_u32(50)),
+            0,
+            BlockHeight::from_u32(0),
+            None,
+            None,
+            None,
+            None,
+        );
+        let dummy_tx = tx_data.freeze().expect("freeze dummy v5 tx");
+        let mut dummy_tx_bytes = Vec::new();
+        dummy_tx
+            .write(&mut dummy_tx_bytes)
+            .expect("serialize dummy v5 tx");
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(60)),
+            active_addresses: Arc::new(active_addresses),
+            dummy_tx_bytes: Arc::new(dummy_tx_bytes),
+            taddr_requests_total: Arc::new(AtomicU64::new(0)),
+            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
+            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
+            fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
+            block_range_calls: Arc::new(AtomicU64::new(0)),
+            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
+            // Let chunk 1 (1..=20) succeed and fail chunk 2 (21..=40).
+            fail_block_range_at_or_above: Arc::new(AtomicU64::new(21)),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock gRPC port");
+        let addr = listener.local_addr().expect("mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+
+        // 1. Interrupted scan: chunk 1 (1..=20) commits, chunk 2 (21..=40) fails.
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+                .await
+                .expect("connect");
+        let res = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            20,
+            10,
+            20,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await;
+        assert!(res.is_err(), "chunk 2 must fail as configured");
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .max_used_transparent_index,
+            None,
+            "max_used_transparent_index must not be persisted before the final chunk succeeds"
+        );
+
+        // 2. Resume scan 21..=60 and complete the final chunk: max_used_transparent_index = Some(2) is persisted.
+        state
+            .fail_block_range_at_or_above
+            .store(u64::MAX, Ordering::Relaxed);
+        let (mut client2, tip2, init_rpcs2) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 21)
+                .await
+                .expect("reconnect");
+        let completed = scan_zaino(
+            &mut store,
+            &mut client2,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            21,
+            tip2,
+            20,
+            10,
+            20,
+            false,
+            false,
+            init_rpcs2,
+        )
+        .await
+        .expect("resumed chunked scan must succeed");
+        assert_eq!(completed.max_used_transparent_index, Some(2));
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .max_used_transparent_index,
+            Some(2),
+            "final chunk must atomically persist max_used_transparent_index"
+        );
 
         server_handle.abort();
     }

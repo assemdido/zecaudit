@@ -1298,6 +1298,37 @@ fn pool_display_name(pool: DetectedPool) -> &'static str {
     }
 }
 
+/// Maximum character width for a single Helvetica-Bold 8.5pt line inside the shaded
+/// Section 3 donation header box (`491 pt` usable width inside A4 margins).
+pub(crate) const DONATION_HEADER_MAX_CHARS: usize = 88;
+
+/// Formats the shaded Section 3 donation card header into 1 or 2 bounded lines so extreme
+/// Mainnet block heights and theoretical maximum Zcash amounts (`21000000.00000000 ZEC` /
+/// `2100000000000000 zat`) never overlap or overflow the right margin.
+pub(crate) fn format_donation_header_lines(idx: usize, payment: &ReportPayment) -> Vec<String> {
+    let conf_suffix = payment
+        .confirmations
+        .map(|c| format!(" | Conf: {c}"))
+        .unwrap_or_default();
+    let left_header = format!(
+        "#{} | Height {}{} | Pool: {} | Out #{}",
+        idx + 1,
+        payment.block_height,
+        conf_suffix,
+        pool_display_name(payment.pool),
+        payment.output_index,
+    );
+    let amount_header = format!("{} ZEC ({} zat)", payment.amount_zec, payment.amount_zat);
+    let combined = format!("{left_header} | {amount_header}");
+    if combined.len() <= DONATION_HEADER_MAX_CHARS {
+        vec![combined]
+    } else {
+        let mut lines = wrap_words(&left_header, DONATION_HEADER_MAX_CHARS);
+        lines.extend(wrap_words(&amount_header, DONATION_HEADER_MAX_CHARS));
+        lines
+    }
+}
+
 /// Renders a formatted, multi-page A4 English audit report PDF using built-in standard PDF fonts.
 pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     let mut layout = PdfLayout::new();
@@ -1475,7 +1506,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         (0.10, 0.22, 0.38),
     );
     layout.draw_text_at(
-        MARGIN_X + 190.0,
+        MARGIN_X + 175.0,
         layout.y + 1.0,
         PdfFont::Bold,
         9.5,
@@ -1483,7 +1514,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         (0.10, 0.22, 0.38),
     );
     layout.draw_text_at(
-        MARGIN_X + 280.0,
+        MARGIN_X + 255.0,
         layout.y + 1.0,
         PdfFont::Bold,
         9.5,
@@ -1491,7 +1522,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         (0.10, 0.22, 0.38),
     );
     layout.draw_text_at(
-        MARGIN_X + 390.0,
+        MARGIN_X + 375.0,
         layout.y + 1.0,
         PdfFont::Bold,
         9.5,
@@ -1533,7 +1564,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
             (0.12, 0.12, 0.12),
         );
         layout.draw_text_at(
-            MARGIN_X + 190.0,
+            MARGIN_X + 175.0,
             layout.y + 1.0,
             PdfFont::Mono,
             9.0,
@@ -1541,7 +1572,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
             (0.12, 0.12, 0.12),
         );
         layout.draw_text_at(
-            MARGIN_X + 280.0,
+            MARGIN_X + 255.0,
             layout.y + 1.0,
             PdfFont::Mono,
             9.0,
@@ -1549,7 +1580,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
             (0.12, 0.12, 0.12),
         );
         layout.draw_text_at(
-            MARGIN_X + 390.0,
+            MARGIN_X + 375.0,
             layout.y + 1.0,
             PdfFont::Mono,
             9.0,
@@ -1563,8 +1594,17 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     // Section 3: Confirmed Donations Table / Detailed Entries
     layout.add_section_heading("3. Confirmed Donations");
     if report.payments.is_empty() {
+        let excluded = report.metadata.excluded_unconfirmed_count.unwrap_or(0);
+        let empty_message = if excluded > 0 {
+            let min_conf = report.metadata.min_confirmations_applied.unwrap_or(1);
+            format!(
+                "No donations met the --min-confirmations {min_conf} threshold ({excluded} recorded payment(s) excluded below the confirmation threshold)."
+            )
+        } else {
+            "No confirmed donations were recorded for the scanned block range.".to_string()
+        };
         layout.add_wrapped_paragraph(
-            "No confirmed donations were recorded for the scanned block range.",
+            &empty_message,
             PdfFont::Regular,
             9.5,
             92,
@@ -1573,37 +1613,31 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         );
     } else {
         for (idx, payment) in report.payments.iter().enumerate() {
-            layout.ensure_space(98.0);
-            let conf_suffix = payment
-                .confirmations
-                .map(|c| format!("  |  Conf: {c}"))
-                .unwrap_or_default();
-            let header = format!(
-                "#{}  |  Height {}{}  |  Pool: {}  |  Out #{}  |  {} ZEC ({} zat)",
-                idx + 1,
-                payment.block_height,
-                conf_suffix,
-                pool_display_name(payment.pool),
-                payment.output_index,
-                payment.amount_zec,
-                payment.amount_zat
-            );
+            let header_lines = format_donation_header_lines(idx, payment);
+            let header_line_h = 12.0;
+            let header_rect_h = (header_lines.len() as f32) * header_line_h + 4.0;
+            layout
+                .ensure_space(98.0 + (header_lines.len().saturating_sub(1) as f32) * header_line_h);
+            let rect_bottom =
+                layout.y - (header_lines.len().saturating_sub(1) as f32) * header_line_h - 3.0;
             layout.draw_filled_rect(
                 MARGIN_X,
-                layout.y - 3.0,
+                rect_bottom,
                 PAGE_WIDTH - 2.0 * MARGIN_X,
-                16.0,
+                header_rect_h,
                 (0.95, 0.96, 0.98),
             );
-            layout.draw_text_at(
-                MARGIN_X + 6.0,
-                layout.y + 1.0,
-                PdfFont::Bold,
-                8.8,
-                &header,
-                (0.10, 0.22, 0.38),
-            );
-            layout.y -= 17.0;
+            for (line_idx, line) in header_lines.iter().enumerate() {
+                layout.draw_text_at(
+                    MARGIN_X + 6.0,
+                    layout.y + 1.0 - (line_idx as f32) * header_line_h,
+                    PdfFont::Bold,
+                    8.5,
+                    line,
+                    (0.10, 0.22, 0.38),
+                );
+            }
+            layout.y -= header_rect_h + 1.0;
 
             layout.draw_text_at(
                 MARGIN_X + 6.0,

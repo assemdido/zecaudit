@@ -442,7 +442,8 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
 ## Roadmap
 
-- **Current Release (v0.2.0):**
+- **Current Release (v0.2.1):**
+  - **v0.2.1 Maintenance Hardening:** Preserved mid-chunk `pending_rollback_height` recovery across interrupted reorg rescans, deferred `max_used_transparent_index` persistence until final chunk completion, RFC-compliant SQLite URI percent-encoding for `immutable=1` read-only fallbacks, atomic `0600` pre-creation of new SQLite DB files on Unix, explicit `--min-confirmations` empty-section PDF disclosure, and multi-line donation header wrapping for up to 21M ZEC amounts.
   - **Orthogonal Verification & Risk Axes:** Separate `verification_status` and `risk_assessment` fields across JSON, CSV, and PDF while preserving `classification` and full backward verification of `v0.1.x` signed reports.
   - **Confirmation Depth Filtering:** Per-payment `confirmations` calculation and `--min-confirmations <N>` filtering (`min_confirmations_applied`, `excluded_unconfirmed_count`).
   - **Chunked Scanning, Retry & 4-Pool Dedup:** `--chunk-size <BLOCKS>` (default `1000`) with per-chunk atomic SQLite checkpoints, bounded exponential retry (up to 3 attempts) on transient gRPC errors, immediate per-tx memo buffer eviction, and unified in-memory deduplication across all 4 pools.
