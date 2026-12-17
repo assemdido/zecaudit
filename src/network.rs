@@ -52,6 +52,7 @@ impl Parameters for CliNetwork {
                 | NetworkUpgrade::Nu6_1
                 | NetworkUpgrade::Nu6_2
                 | NetworkUpgrade::Nu6_3 => Some(BlockHeight::from_u32(2)),
+                NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => None,
             },
         }
     }

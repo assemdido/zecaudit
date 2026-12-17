@@ -6,9 +6,9 @@ use serde::Serialize;
 use zcash_address::unified::{Encoding, Uivk};
 use zcash_keys::encoding::AddressCodec;
 use zcash_keys::keys::UnifiedIncomingViewingKey;
+use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
 use zcash_protocol::consensus::Parameters;
 use zcash_transparent::address::TransparentAddress;
-use zcash_transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
 use zeroize::Zeroizing;
 
 use crate::network::{CliNetwork, network_type_label};
@@ -126,7 +126,7 @@ pub fn decode_uivk_str(
         return Err(KeyError::UfvkNotSupported);
     }
 
-    let (actual_net, _) = Uivk::decode(trimmed).map_err(|_| KeyError::InvalidEncoding)?;
+    let (actual_net, _, _) = Uivk::decode(trimmed).map_err(|_| KeyError::InvalidEncoding)?;
     if actual_net != expected_network.network_type() {
         return Err(KeyError::NetworkMismatch {
             expected: expected_network.as_str(),
@@ -192,7 +192,7 @@ pub fn derive_transparent_address_batch(
     start_index: u32,
     batch_size: u32,
 ) -> Result<Vec<DerivedTransparentAddress>, KeyError> {
-    let Some(ext_ivk) = uivk.transparent().as_ref() else {
+    let Some(ext_ivk) = uivk.p2pkh() else {
         return Ok(Vec::new());
     };
 

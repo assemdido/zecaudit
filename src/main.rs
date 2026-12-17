@@ -403,7 +403,9 @@ mod tests {
     fn inspect_key_output_never_contains_raw_key() {
         let decoded = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
             .expect("public example UIVK should decode cleanly");
-        let regtest_uivk = decoded.encode(&CliNetwork::Regtest);
+        let regtest_uivk = decoded
+            .encode(&CliNetwork::Regtest)
+            .expect("encode regtest UIVK");
 
         let json = inspect_uivk_to_json(&regtest_uivk, CliNetwork::Regtest)
             .expect("inspect_uivk_to_json should succeed for valid regtest UIVK");
@@ -2783,5 +2785,169 @@ mod tests {
         assert!(huge_pdf.contains("2100000000000000"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nu7_and_nu8_branch_ids_and_mainnet_activation_heights() {
+        use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters};
+
+        // Branch ID recognition for NU7 (0x77190ad9) and NU8 (0x42e13092).
+        assert_eq!(BranchId::try_from(0x7719_0ad9), Ok(BranchId::Nu7));
+        assert_eq!(BranchId::try_from(0x42e1_3092), Ok(BranchId::Nu8));
+        assert_eq!(u32::from(BranchId::Nu7), 0x7719_0ad9);
+        assert_eq!(u32::from(BranchId::Nu8), 0x42e1_3092);
+
+        // Mainnet activation heights.
+        assert_eq!(
+            CliNetwork::Mainnet.activation_height(NetworkUpgrade::Nu7),
+            Some(BlockHeight::from_u32(3_543_405))
+        );
+        assert_eq!(
+            CliNetwork::Mainnet.activation_height(NetworkUpgrade::Nu8),
+            Some(BlockHeight::from_u32(3_685_000))
+        );
+
+        // BranchId::for_height across NU6.3 -> NU7 -> NU8 boundaries on Mainnet.
+        assert_eq!(
+            BranchId::for_height(&CliNetwork::Mainnet, BlockHeight::from_u32(3_543_404)),
+            BranchId::Nu6_3
+        );
+        assert_eq!(
+            BranchId::for_height(&CliNetwork::Mainnet, BlockHeight::from_u32(3_543_405)),
+            BranchId::Nu7
+        );
+        assert_eq!(
+            BranchId::for_height(&CliNetwork::Mainnet, BlockHeight::from_u32(3_646_622)),
+            BranchId::Nu7
+        );
+        assert_eq!(
+            BranchId::for_height(&CliNetwork::Mainnet, BlockHeight::from_u32(3_685_000)),
+            BranchId::Nu8
+        );
+
+        // Local Z3 Regtest stays on NU6.3 from height 2 without forcing NU7/NU8.
+        assert_eq!(
+            BranchId::for_height(&CliNetwork::Regtest, BlockHeight::from_u32(108)),
+            BranchId::Nu6_3
+        );
+    }
+
+    #[test]
+    fn nu7_v5_v6_and_nu8_v7_transaction_decoding() {
+        use zcash_primitives::transaction::{Transaction, TransactionData, TxVersion};
+        use zcash_protocol::consensus::{BlockHeight, BranchId};
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+
+        // 1. NU7 (0x77190ad9) v5 transaction round-trip decode.
+        let nu7_v5 = TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::Nu7,
+            0,
+            BlockHeight::from_u32(3_646_650),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("build NU7 v5 tx")
+        .freeze()
+        .expect("freeze NU7 v5 tx");
+        let mut v5_bytes = Vec::new();
+        nu7_v5.write(&mut v5_bytes).expect("serialize NU7 v5 tx");
+        let decoded_v5 = Transaction::read(&v5_bytes[..], BranchId::Nu7).expect("decode NU7 v5 tx");
+        assert_eq!(decoded_v5.version(), TxVersion::V5);
+        assert_eq!(decoded_v5.consensus_branch_id(), BranchId::Nu7);
+
+        // 2. NU7 (0x77190ad9) v6 transaction round-trip decode.
+        let nu7_v6 = TransactionData::from_parts_v6(
+            BranchId::Nu7,
+            0,
+            BlockHeight::from_u32(3_646_650),
+            None,
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .expect("freeze NU7 v6 tx");
+        let mut v6_bytes = Vec::new();
+        nu7_v6.write(&mut v6_bytes).expect("serialize NU7 v6 tx");
+        let decoded_v6 = Transaction::read(&v6_bytes[..], BranchId::Nu7).expect("decode NU7 v6 tx");
+        assert_eq!(decoded_v6.version(), TxVersion::V6);
+        assert_eq!(decoded_v6.consensus_branch_id(), BranchId::Nu7);
+
+        // 3. NU8 (0x42e13092) v7 transaction round-trip decode.
+        let nu8_v7 = TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(3_685_100),
+            ZatBalance::zero(),
+            |_| None,
+            Zatoshis::ZERO,
+            Zatoshis::ZERO,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("build NU8 v7 tx")
+        .freeze()
+        .expect("freeze NU8 v7 tx");
+        let mut v7_bytes = Vec::new();
+        nu8_v7.write(&mut v7_bytes).expect("serialize NU8 v7 tx");
+        let decoded_v7 = Transaction::read(&v7_bytes[..], BranchId::Nu8).expect("decode NU8 v7 tx");
+        assert_eq!(decoded_v7.version(), TxVersion::V7);
+        assert_eq!(decoded_v7.consensus_branch_id(), BranchId::Nu8);
+    }
+
+    #[test]
+    fn malformed_raw_transaction_surfaces_sanitized_decode_detail() {
+        use zcash_primitives::transaction::{Transaction, TransactionData, TxVersion};
+        use zcash_protocol::consensus::{BlockHeight, BranchId};
+
+        // Construct a full v5 transaction and patch bytes [8..12] to an unknown consensus branch ID (0xdeadbeef).
+        let nu7_v5 = TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::Nu7,
+            0,
+            BlockHeight::from_u32(3_646_650),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("build v5 tx")
+        .freeze()
+        .expect("freeze v5 tx");
+        let mut patched = Vec::new();
+        nu7_v5.write(&mut patched).expect("serialize v5 tx");
+        patched[8..12].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+
+        let read_err = Transaction::read(&patched[..], BranchId::Nu7)
+            .expect_err("unknown branch id must fail Transaction::read");
+        let detail = crate::scanner::sanitize_decode_error_detail(&read_err);
+        let scan_err = ScanError::MalformedRawTransaction {
+            block_height: 3_646_622,
+            detail: detail.clone(),
+        };
+        let rendered = scan_err.to_string();
+        assert!(rendered.contains("block height 3646622"));
+        assert!(
+            rendered.contains(&detail),
+            "ScanError Display must include sanitized detail: {rendered}"
+        );
+        assert!(
+            rendered.to_ascii_lowercase().contains("branch")
+                && rendered.to_ascii_lowercase().contains("deadbeef"),
+            "decoded detail must surface the unrecognized branch ID: {rendered}"
+        );
+
+        // Sanitizer strips newlines/control chars and bounds excessive length.
+        let noisy = format!("line1\n\t\x07line2 {}", "x".repeat(300));
+        let sanitized = crate::scanner::sanitize_decode_error_detail(&noisy);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(sanitized.ends_with("..."));
+        assert!(sanitized.len() <= 163);
     }
 }

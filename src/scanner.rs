@@ -261,6 +261,7 @@ pub enum ScanError {
     },
     MalformedRawTransaction {
         block_height: u64,
+        detail: String,
     },
     SerializeFailed,
 }
@@ -339,14 +340,46 @@ impl fmt::Display for ScanError {
                     "malformed compact {pool} output at block height {block_height}"
                 )
             }
-            ScanError::MalformedRawTransaction { block_height } => {
+            ScanError::MalformedRawTransaction {
+                block_height,
+                detail,
+            } => {
                 write!(
                     f,
-                    "failed to decode raw transaction returned at block height {block_height}"
+                    "failed to decode raw transaction returned at block height {block_height}: {detail}"
                 )
             }
             ScanError::SerializeFailed => write!(f, "failed to serialize scan output"),
         }
+    }
+}
+
+/// Sanitizes and bounds an internal `Transaction::read` error string so diagnostic
+/// context (such as an unrecognized consensus branch ID) is surfaced without ever leaking
+/// control characters, raw transaction bytes, memos, or key material.
+pub fn sanitize_decode_error_detail(err: &dyn fmt::Display) -> String {
+    const MAX_DETAIL_CHARS: usize = 160;
+    let raw = err.to_string();
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "unknown decode error".to_string();
+    }
+    if collapsed.len() > MAX_DETAIL_CHARS {
+        let mut truncated = collapsed[..MAX_DETAIL_CHARS].trim_end().to_string();
+        truncated.push_str("...");
+        truncated
+    } else {
+        collapsed
     }
 }
 
@@ -1074,9 +1107,10 @@ pub async fn scan_zaino(
                     let consensus_height = BlockHeight::from_u32(height_u32);
                     let branch_id = BranchId::for_height(&network, consensus_height);
 
-                    let tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|_| {
+                    let tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|err| {
                         ScanError::MalformedRawTransaction {
                             block_height: raw_tx.height,
+                            detail: sanitize_decode_error_detail(&err),
                         }
                     })?;
                     let txid = tx.txid().to_string();
@@ -1085,8 +1119,8 @@ pub async fn scan_zaino(
                         continue;
                     };
 
-                    let has_transparent_inputs =
-                        !t_bundle.is_coinbase() && !t_bundle.vin.is_empty();
+                    let is_coinbase = zcash_primitives::transaction::coinbase::is_coinbase(&tx);
+                    let has_transparent_inputs = !is_coinbase && !t_bundle.vin().is_empty();
                     let has_shielded_spends = tx
                         .sapling_bundle()
                         .is_some_and(|b| !b.shielded_spends().is_empty())
@@ -1104,7 +1138,7 @@ pub async fn scan_zaino(
                             CLASSIFICATION_NO_RISK_INDICATORS,
                             "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone.",
                         )
-                    } else if t_bundle.is_coinbase() {
+                    } else if is_coinbase {
                         (
                             false,
                             CLASSIFICATION_NO_RISK_INDICATORS,
@@ -1124,7 +1158,7 @@ pub async fn scan_zaino(
                         )
                     };
 
-                    for (vout_idx, tx_out) in t_bundle.vout.iter().enumerate() {
+                    for (vout_idx, tx_out) in t_bundle.vout().iter().enumerate() {
                         let Some(recipient) = tx_out.recipient_address() else {
                             continue;
                         };
@@ -1396,9 +1430,10 @@ pub async fn scan_zaino(
 
                 let raw_tx = get_transaction_with_retry(client, raw_txid, &grpc_counter).await?;
                 let branch_id = BranchId::for_height(&network, consensus_height);
-                let full_tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|_| {
+                let full_tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|err| {
                     ScanError::MalformedRawTransaction {
                         block_height: first_height,
+                        detail: sanitize_decode_error_detail(&err),
                     }
                 })?;
 
@@ -1807,7 +1842,10 @@ mod tests {
             None,
             None,
         );
-        let tx = tx_data.freeze().expect("freeze minimal v5 tx");
+        let tx = tx_data
+            .expect("build minimal v5 tx")
+            .freeze()
+            .expect("freeze minimal v5 tx");
         let mut dummy_tx_bytes = Vec::new();
         tx.write(&mut dummy_tx_bytes)
             .expect("serialize minimal v5 tx");
@@ -2206,7 +2244,10 @@ mod tests {
             None,
             None,
         );
-        let dummy_tx = tx_data.freeze().expect("freeze dummy v5 tx");
+        let dummy_tx = tx_data
+            .expect("build dummy v5 tx")
+            .freeze()
+            .expect("freeze dummy v5 tx");
         let mut dummy_tx_bytes = Vec::new();
         dummy_tx
             .write(&mut dummy_tx_bytes)
