@@ -146,6 +146,7 @@ All 27 automated tests (26 default + 1 `#[ignore]` live Mainnet TLS test) verify
 - Orthogonal `verification_status` and `risk_assessment` reporting with full `v0.1.x` backward compatibility, `confirmations` tracking, and `--min-confirmations` filtering (`min_confirmations_applied`, `excluded_unconfirmed_count`).
 - Unique `report_id`, 16-char `signing_key_fingerprint`, atomic temp-file+rename report exports, multi-page PDF pool summary tables with `Page X of Y` footers, and hard-wrapped 200-char unbroken tokens preventing horizontal clipping.
 - ZIP-302 memo parsing across `Memo::Empty`, `Memo::Text` (with control-character sanitization), `Memo::Arbitrary`, and invalid UTF-8 (`binary_or_non_utf8`).
+- Offline deterministic NU7 (`0x77190ad9`) and NU8 (`0x42e13092`) consensus branch ID, activation boundary, wire transaction (`v5`/`v6`/`v7`), negative byte-order, and classification regression vectors executed automatically in CI (`src/nu7_nu8_vectors.rs`).
 - Selective memo disclosure (`--include-memos` redacted by default vs. opt-in disclosure across JSON, CSV, and PDF) with formula-injection neutralization and WinAnsi-safe PDF rendering.
 - Optional report `--issuer` metadata inclusion in signed JSON and PDF header (Type1-safe sanitization), standalone `export-pubkey`, mandatory `csv_sha256` verification (rejecting deleted CSV unless `--json-only` is set), `--expected-pubkey` pinning, and tamper detection across JSON, signatures, and CSV cells.
 

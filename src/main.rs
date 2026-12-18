@@ -1,5 +1,7 @@
 mod keys;
 mod network;
+#[cfg(test)]
+mod nu7_nu8_vectors;
 mod report;
 mod scanner;
 mod store;
