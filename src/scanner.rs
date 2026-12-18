@@ -14,6 +14,7 @@ use sapling_crypto::note_encryption::{CompactOutputDescription, SaplingDomain};
 use serde::{Deserialize, Serialize};
 use tonic::Code;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
+use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::proto::service::{
     BlockId, BlockRange, ChainSpec, Empty, TransparentAddressBlockFilter, TxFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
@@ -33,9 +34,14 @@ pub const DEFAULT_TRANSPARENT_GAP_LIMIT: u32 = 20;
 pub const DEFAULT_REORG_WINDOW: u64 = 10;
 pub const DEFAULT_SCAN_CHUNK_SIZE: u64 = 1000;
 pub const TESTNET_SAPLING_ACTIVATION_HEIGHT: u64 = 280_000;
-pub const GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+pub const GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE: usize = 8 * 1024 * 1024;
+pub const GRPC_MAX_RAW_TX_DECODING_SIZE: usize = 16 * 1024 * 1024;
 pub const GRPC_CONNECT_TIMEOUT_SECS: u64 = 15;
 pub const GRPC_REQUEST_TIMEOUT_SECS: u64 = 60;
+pub const GRPC_STREAM_MESSAGE_TIMEOUT_SECS: u64 = 30;
+pub const MAX_COMPACT_CHUNK_BYTES_MIN: usize = 16 * 1024 * 1024;
+pub const MAX_COMPACT_CHUNK_BYTES_PER_BLOCK: usize = 2 * 1024 * 1024;
+pub const MAX_COMPACT_CHUNK_BYTES_MAX: usize = 512 * 1024 * 1024;
 const GRPC_MAX_ATTEMPTS: usize = 3;
 
 pub const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
@@ -253,6 +259,17 @@ pub enum ScanError {
         requested_start_height: u64,
     },
     GrpcFailed(String),
+    StreamProtocolViolation {
+        chunk_start: u64,
+        chunk_end: u64,
+        detail: String,
+    },
+    StreamByteBudgetExceeded {
+        chunk_start: u64,
+        chunk_end: u64,
+        bytes_received: usize,
+        max_bytes: usize,
+    },
     InvalidBlockHeight(u64),
     MalformedBlockHash(u64),
     MalformedCompactData {
@@ -325,6 +342,27 @@ impl fmt::Display for ScanError {
                 )
             }
             ScanError::GrpcFailed(msg) => write!(f, "Zaino gRPC request failed: {msg}"),
+            ScanError::StreamProtocolViolation {
+                chunk_start,
+                chunk_end,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "GetBlockRange stream protocol violation for chunk {chunk_start}..={chunk_end}: {detail}"
+                )
+            }
+            ScanError::StreamByteBudgetExceeded {
+                chunk_start,
+                chunk_end,
+                bytes_received,
+                max_bytes,
+            } => {
+                write!(
+                    f,
+                    "GetBlockRange stream exceeded cumulative byte budget for chunk {chunk_start}..={chunk_end}: {bytes_received} bytes > {max_bytes} byte limit"
+                )
+            }
             ScanError::InvalidBlockHeight(h) => {
                 write!(f, "block height {h} exceeds supported u32 range")
             }
@@ -749,7 +787,7 @@ pub fn transparent_query_start_height(
 }
 
 /// Connects to the Zaino / Lightwalletd gRPC endpoint (with automatic WebPKI TLS for `https://`,
-/// 64 MiB decoding limit, and connect/request timeouts), warns on `stderr` for non-local
+/// bounded decoding limits, and connect/request timeouts), warns on `stderr` for non-local
 /// plaintext `http://` on Testnet/Mainnet, verifies `GetLightdInfo`, and validates that
 /// `start_height <= chain_tip_height` before any database access occurs.
 /// Returns `(client, tip_height, grpc_requests_made)`.
@@ -773,7 +811,7 @@ pub async fn connect_and_validate_zaino(
         .map_err(|e| ScanError::ConnectFailed(e.to_string()))?;
 
     let mut client = CompactTxStreamerClient::new(channel)
-        .max_decoding_message_size(GRPC_MAX_DECODING_MESSAGE_SIZE);
+        .max_decoding_message_size(GRPC_MAX_RAW_TX_DECODING_SIZE);
     let info = client
         .get_lightd_info(Empty {})
         .await
@@ -859,13 +897,401 @@ async fn get_transaction_with_retry(
     unreachable!("retry loop always returns on final attempt")
 }
 
-async fn fetch_compact_block_chunk_with_retry(
-    client: &mut CompactTxStreamerClient<Channel>,
+/// Computes a conservative cumulative byte size estimate for a decoded `CompactBlock`
+/// across all variable-length protobuf fields and scalar overhead.
+pub(crate) fn estimate_compact_block_bytes(block: &CompactBlock) -> usize {
+    let mut total = 32usize
+        .saturating_add(block.hash.len())
+        .saturating_add(block.prev_hash.len())
+        .saturating_add(block.header.len());
+
+    for tx in &block.vtx {
+        total = total.saturating_add(16).saturating_add(tx.txid.len());
+        for spend in &tx.spends {
+            total = total.saturating_add(8).saturating_add(spend.nf.len());
+        }
+        for output in &tx.outputs {
+            total = total
+                .saturating_add(16)
+                .saturating_add(output.cmu.len())
+                .saturating_add(output.ephemeral_key.len())
+                .saturating_add(output.ciphertext.len());
+        }
+        for action in &tx.actions {
+            total = total
+                .saturating_add(16)
+                .saturating_add(action.nullifier.len())
+                .saturating_add(action.cmx.len())
+                .saturating_add(action.ephemeral_key.len())
+                .saturating_add(action.ciphertext.len());
+        }
+        for action in &tx.ironwood_actions {
+            total = total
+                .saturating_add(16)
+                .saturating_add(action.nullifier.len())
+                .saturating_add(action.cmx.len())
+                .saturating_add(action.ephemeral_key.len())
+                .saturating_add(action.ciphertext.len());
+        }
+        for input in &tx.vin {
+            total = total
+                .saturating_add(8)
+                .saturating_add(input.prevout_txid.len());
+        }
+        for output in &tx.vout {
+            total = total
+                .saturating_add(16)
+                .saturating_add(output.script_pub_key.len());
+        }
+        for input in &tx.pq_vin {
+            total = total
+                .saturating_add(8)
+                .saturating_add(input.prevout_txid.len());
+        }
+        for output in &tx.pq_vout {
+            total = total
+                .saturating_add(24)
+                .saturating_add(output.commitment.len());
+        }
+    }
+
+    total
+}
+
+/// Computes the cumulative byte budget for a compact block chunk of `expected_count` blocks.
+pub(crate) fn max_compact_chunk_bytes(expected_count: u64) -> usize {
+    usize::try_from(expected_count)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(MAX_COMPACT_CHUNK_BYTES_PER_BLOCK)
+        .clamp(MAX_COMPACT_CHUNK_BYTES_MIN, MAX_COMPACT_CHUNK_BYTES_MAX)
+}
+
+/// Pure state machine enforcing strict protocol guardrails on an inclusive `GetBlockRange`
+/// chunk stream `[chunk_start, chunk_end]`.
+///
+/// Standard lightwalletd / Zaino `GetBlockRange` streams must return every block height
+/// inclusively and monotonically in `[start, end]` without gaps, duplicates, or excess items.
+/// Rejecting count, continuity, or cumulative-byte violations immediately prevents OOM DoS
+/// and silent block-omission attacks from misbehaving servers.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactChunkStreamValidator {
     chunk_start: u64,
     chunk_end: u64,
+    expected_count: u64,
+    expected_next_height: u64,
+    blocks_seen: u64,
+    cumulative_bytes: usize,
+    max_bytes: usize,
+}
+
+impl CompactChunkStreamValidator {
+    pub(crate) fn new(
+        chunk_start: u64,
+        chunk_end: u64,
+        max_bytes: usize,
+    ) -> Result<Self, ScanError> {
+        let Some(expected_count) = chunk_end
+            .checked_sub(chunk_start)
+            .and_then(|diff| diff.checked_add(1))
+        else {
+            return Err(ScanError::StreamProtocolViolation {
+                chunk_start,
+                chunk_end,
+                detail: "invalid chunk height range".to_string(),
+            });
+        };
+
+        Ok(Self {
+            chunk_start,
+            chunk_end,
+            expected_count,
+            expected_next_height: chunk_start,
+            blocks_seen: 0,
+            cumulative_bytes: 0,
+            max_bytes,
+        })
+    }
+
+    pub(crate) fn validate_block(&mut self, block: &CompactBlock) -> Result<usize, ScanError> {
+        if self.blocks_seen >= self.expected_count {
+            return Err(ScanError::StreamProtocolViolation {
+                chunk_start: self.chunk_start,
+                chunk_end: self.chunk_end,
+                detail: format!(
+                    "excess block received at height {} (expected at most {} blocks)",
+                    block.height, self.expected_count
+                ),
+            });
+        }
+
+        if block.height != self.expected_next_height {
+            return Err(ScanError::StreamProtocolViolation {
+                chunk_start: self.chunk_start,
+                chunk_end: self.chunk_end,
+                detail: format!(
+                    "unexpected block height {} (expected {})",
+                    block.height, self.expected_next_height
+                ),
+            });
+        }
+
+        let block_bytes = estimate_compact_block_bytes(block);
+        let next_total = self.cumulative_bytes.saturating_add(block_bytes);
+        if next_total > self.max_bytes {
+            return Err(ScanError::StreamByteBudgetExceeded {
+                chunk_start: self.chunk_start,
+                chunk_end: self.chunk_end,
+                bytes_received: next_total,
+                max_bytes: self.max_bytes,
+            });
+        }
+
+        self.cumulative_bytes = next_total;
+        self.blocks_seen = self.blocks_seen.saturating_add(1);
+        self.expected_next_height = self.expected_next_height.saturating_add(1);
+        Ok(block_bytes)
+    }
+
+    pub(crate) fn finish(&self) -> Result<(u64, usize), ScanError> {
+        if self.blocks_seen != self.expected_count {
+            return Err(ScanError::StreamProtocolViolation {
+                chunk_start: self.chunk_start,
+                chunk_end: self.chunk_end,
+                detail: format!(
+                    "truncated block stream: received {} of {} expected blocks",
+                    self.blocks_seen, self.expected_count
+                ),
+            });
+        }
+        Ok((self.blocks_seen, self.cumulative_bytes))
+    }
+}
+
+#[derive(Default)]
+struct CompactChunkOutcome {
+    payments: Vec<DetectedPayment>,
+    memo_targets: HashMap<[u8; 32], Vec<usize>>,
+    checkpoints: Vec<(u64, String)>,
+    chunk_end_hash: Option<String>,
+    newly_seen_outputs: HashSet<(String, DetectedPool, u32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_compact_block(
+    block: &CompactBlock,
+    network: CliNetwork,
+    chunk_start: u64,
+    chunk_end: u64,
+    end_height: u64,
+    prepared_sapling: Option<&sapling_crypto::note_encryption::PreparedIncomingViewingKey>,
+    prepared_orchard: Option<&orchard::keys::PreparedIncomingViewingKey>,
+    fetch_memos: bool,
+    prior_seen_outputs: &HashSet<(String, DetectedPool, u32)>,
+    outcome: &mut CompactChunkOutcome,
+) -> Result<(), ScanError> {
+    let block_height = block.height;
+    let height_u32 =
+        u32::try_from(block_height).map_err(|_| ScanError::InvalidBlockHeight(block_height))?;
+    let consensus_height = BlockHeight::from_u32(height_u32);
+    let zip212 = zip212_enforcement(&network, consensus_height);
+    let payments_before_block = outcome.payments.len();
+
+    for tx in &block.vtx {
+        let Ok(raw_txid): Result<[u8; 32], _> = tx.txid.as_slice().try_into() else {
+            continue;
+        };
+        let txid = tx.txid().to_string();
+
+        if let Some(sapling_ivk) = prepared_sapling {
+            let domain = SaplingDomain::new(zip212);
+            for (output_idx, output) in tx.outputs.iter().enumerate() {
+                let compact = CompactOutputDescription::try_from(output).map_err(|_| {
+                    ScanError::MalformedCompactData {
+                        block_height,
+                        pool: "sapling",
+                    }
+                })?;
+                if let Some((note, _)) = try_compact_note_decryption(&domain, sapling_ivk, &compact)
+                {
+                    let amount_zat = note.value().inner();
+                    let output_index = output_idx as u32;
+                    let key = (txid.clone(), DetectedPool::Sapling, output_index);
+                    if amount_zat > 0
+                        && !prior_seen_outputs.contains(&key)
+                        && outcome.newly_seen_outputs.insert(key)
+                    {
+                        let payment_idx = outcome.payments.len();
+                        outcome.payments.push(DetectedPayment {
+                            network: network.as_str(),
+                            txid: txid.clone(),
+                            pool: DetectedPool::Sapling,
+                            output_index,
+                            amount_zat,
+                            block_height,
+                            detected: true,
+                            sender_identified: false,
+                            classification: CLASSIFICATION_UNVERIFIABLE,
+                            limitations: shielded_limitations(DetectedPool::Sapling, false),
+                            memo_status: MemoStatus::NotFetched,
+                            memo_text: None,
+                        });
+                        if fetch_memos {
+                            outcome
+                                .memo_targets
+                                .entry(raw_txid)
+                                .or_default()
+                                .push(payment_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(orchard_ivk) = prepared_orchard {
+            for (action_idx, action) in tx.actions.iter().enumerate() {
+                let compact = CompactAction::try_from(action).map_err(|_| {
+                    ScanError::MalformedCompactData {
+                        block_height,
+                        pool: "orchard",
+                    }
+                })?;
+                let domain = OrchardDomain::for_compact_action(&compact);
+                if let Some((note, _)) = try_compact_note_decryption(&domain, orchard_ivk, &compact)
+                {
+                    let amount_zat = note.value().inner();
+                    let output_index = action_idx as u32;
+                    let key = (txid.clone(), DetectedPool::Orchard, output_index);
+                    if amount_zat > 0
+                        && !prior_seen_outputs.contains(&key)
+                        && outcome.newly_seen_outputs.insert(key)
+                    {
+                        let payment_idx = outcome.payments.len();
+                        outcome.payments.push(DetectedPayment {
+                            network: network.as_str(),
+                            txid: txid.clone(),
+                            pool: DetectedPool::Orchard,
+                            output_index,
+                            amount_zat,
+                            block_height,
+                            detected: true,
+                            sender_identified: false,
+                            classification: CLASSIFICATION_UNVERIFIABLE,
+                            limitations: shielded_limitations(DetectedPool::Orchard, false),
+                            memo_status: MemoStatus::NotFetched,
+                            memo_text: None,
+                        });
+                        if fetch_memos {
+                            outcome
+                                .memo_targets
+                                .entry(raw_txid)
+                                .or_default()
+                                .push(payment_idx);
+                        }
+                    }
+                }
+            }
+
+            for (action_idx, action) in tx.ironwood_actions.iter().enumerate() {
+                let compact = CompactAction::try_from(action).map_err(|_| {
+                    ScanError::MalformedCompactData {
+                        block_height,
+                        pool: "ironwood",
+                    }
+                })?;
+                let domain = IronwoodDomain::for_compact_action(&compact);
+                if let Some((note, _)) = try_compact_note_decryption(&domain, orchard_ivk, &compact)
+                {
+                    let amount_zat = note.value().inner();
+                    let output_index = action_idx as u32;
+                    let key = (txid.clone(), DetectedPool::Ironwood, output_index);
+                    if amount_zat > 0
+                        && !prior_seen_outputs.contains(&key)
+                        && outcome.newly_seen_outputs.insert(key)
+                    {
+                        let payment_idx = outcome.payments.len();
+                        outcome.payments.push(DetectedPayment {
+                            network: network.as_str(),
+                            txid: txid.clone(),
+                            pool: DetectedPool::Ironwood,
+                            output_index,
+                            amount_zat,
+                            block_height,
+                            detected: true,
+                            sender_identified: false,
+                            classification: CLASSIFICATION_UNVERIFIABLE,
+                            limitations: shielded_limitations(DetectedPool::Ironwood, false),
+                            memo_status: MemoStatus::NotFetched,
+                            memo_text: None,
+                        });
+                        if fetch_memos {
+                            outcome
+                                .memo_targets
+                                .entry(raw_txid)
+                                .or_default()
+                                .push(payment_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let has_hash = block.hash.len() == 32 || !block.header.is_empty();
+    if has_hash {
+        let keep_checkpoint = block_height == chunk_start
+            || block_height == chunk_end
+            || block_height.saturating_add(128) >= end_height
+            || block_height.is_multiple_of(100)
+            || outcome.payments.len() > payments_before_block;
+        if keep_checkpoint {
+            let hash_hex = block.hash().to_string();
+            if block_height == chunk_end {
+                outcome.chunk_end_hash = Some(hash_hex.clone());
+            }
+            outcome.checkpoints.push((block_height, hash_hex));
+        }
+    }
+
+    Ok(())
+}
+
+/// Streams `GetBlockRange` for `[chunk_start, chunk_end]` incrementally, validating and trial-
+/// decrypting each `CompactBlock` immediately before dropping it (zero `Vec<CompactBlock>`
+/// buffering). Retries transient gRPC errors and per-message stream timeouts up to
+/// `GRPC_MAX_ATTEMPTS` with clean chunk-local state reset; protocol violations and cumulative
+/// byte-budget errors fail immediately without retry.
+#[allow(clippy::too_many_arguments)]
+async fn stream_and_process_compact_chunk_with_retry(
+    client: &CompactTxStreamerClient<Channel>,
+    network: CliNetwork,
+    chunk_start: u64,
+    chunk_end: u64,
+    end_height: u64,
+    prepared_sapling: Option<&sapling_crypto::note_encryption::PreparedIncomingViewingKey>,
+    prepared_orchard: Option<&orchard::keys::PreparedIncomingViewingKey>,
+    fetch_memos: bool,
+    prior_seen_outputs: &HashSet<(String, DetectedPool, u32)>,
     grpc_counter: &AtomicU64,
-) -> Result<Vec<zcash_client_backend::proto::compact_formats::CompactBlock>, ScanError> {
+) -> Result<CompactChunkOutcome, ScanError> {
+    let expected_count = chunk_end
+        .checked_sub(chunk_start)
+        .and_then(|diff| diff.checked_add(1))
+        .ok_or_else(|| ScanError::StreamProtocolViolation {
+            chunk_start,
+            chunk_end,
+            detail: "invalid chunk height range".to_string(),
+        })?;
+    let max_bytes = max_compact_chunk_bytes(expected_count);
+
+    // Clone the multiplexed HTTP/2 client handle (no new connection) with a tighter
+    // per-message decoding cap tailored specifically to CompactBlock streams.
+    let mut compact_client = client
+        .clone()
+        .max_decoding_message_size(GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE);
+
+    let msg_timeout = Duration::from_secs(GRPC_STREAM_MESSAGE_TIMEOUT_SECS);
     let mut backoff_ms = 200u64;
+
     for attempt in 1..=GRPC_MAX_ATTEMPTS {
         let range_req = BlockRange {
             start: Some(BlockId {
@@ -879,36 +1305,60 @@ async fn fetch_compact_block_chunk_with_retry(
             pool_types: Vec::new(),
         };
         grpc_counter.fetch_add(1, Ordering::Relaxed);
-        match client.get_block_range(range_req).await {
+        match compact_client.get_block_range(range_req).await {
             Ok(resp) => {
                 let mut stream = resp.into_inner();
-                let mut blocks = Vec::new();
-                let mut stream_err = None;
+                let mut validator =
+                    CompactChunkStreamValidator::new(chunk_start, chunk_end, max_bytes)?;
+                let mut outcome = CompactChunkOutcome::default();
+
                 loop {
-                    match stream.message().await {
-                        Ok(Some(block)) => blocks.push(block),
-                        Ok(None) => break,
-                        Err(status) => {
-                            stream_err = Some(status);
-                            break;
+                    match tokio::time::timeout(msg_timeout, stream.message()).await {
+                        Ok(Ok(Some(block))) => {
+                            // Non-transient protocol/budget/malformed-compact errors return immediately.
+                            validator.validate_block(&block)?;
+                            process_compact_block(
+                                &block,
+                                network,
+                                chunk_start,
+                                chunk_end,
+                                end_height,
+                                prepared_sapling,
+                                prepared_orchard,
+                                fetch_memos,
+                                prior_seen_outputs,
+                                &mut outcome,
+                            )?;
+                            // `block` drops here before reading the next stream item.
+                        }
+                        Ok(Ok(None)) => {
+                            validator.finish()?;
+                            return Ok(outcome);
+                        }
+                        Ok(Err(status)) => {
+                            if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code())
+                            {
+                                break;
+                            }
+                            return Err(ScanError::GrpcFailed(format!(
+                                "GetBlockRange stream: {}",
+                                status.message()
+                            )));
+                        }
+                        Err(_) => {
+                            if attempt < GRPC_MAX_ATTEMPTS {
+                                break;
+                            }
+                            return Err(ScanError::GrpcFailed(format!(
+                                "GetBlockRange stream: timed out after {GRPC_STREAM_MESSAGE_TIMEOUT_SECS}s waiting for next block"
+                            )));
                         }
                     }
                 }
-                match stream_err {
-                    None => return Ok(blocks),
-                    Some(status)
-                        if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        backoff_ms = backoff_ms.saturating_mul(3);
-                    }
-                    Some(status) => {
-                        return Err(ScanError::GrpcFailed(format!(
-                            "GetBlockRange stream: {}",
-                            status.message()
-                        )));
-                    }
-                }
+
+                // Partial `outcome` is dropped cleanly before retrying the chunk.
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = backoff_ms.saturating_mul(3);
             }
             Err(status) if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) => {
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -1233,189 +1683,26 @@ pub async fn scan_zaino(
         };
 
         if prepared_sapling.is_some() || prepared_orchard.is_some() {
-            let blocks =
-                fetch_compact_block_chunk_with_retry(client, chunk_start, chunk_end, &grpc_counter)
-                    .await?;
+            let outcome = stream_and_process_compact_chunk_with_retry(
+                client,
+                network,
+                chunk_start,
+                chunk_end,
+                end_height,
+                prepared_sapling.as_ref(),
+                prepared_orchard.as_ref(),
+                fetch_memos,
+                &seen_outputs,
+                &grpc_counter,
+            )
+            .await?;
 
-            for block in &blocks {
-                let block_height = block.height;
-                let height_u32 = u32::try_from(block_height)
-                    .map_err(|_| ScanError::InvalidBlockHeight(block_height))?;
-                let consensus_height = BlockHeight::from_u32(height_u32);
-                let zip212 = zip212_enforcement(&network, consensus_height);
-                let payments_before_block = chunk_payments.len();
-
-                for tx in &block.vtx {
-                    let Ok(raw_txid): Result<[u8; 32], _> = tx.txid.as_slice().try_into() else {
-                        continue;
-                    };
-                    let txid = tx.txid().to_string();
-
-                    if let Some(sapling_ivk) = &prepared_sapling {
-                        let domain = SaplingDomain::new(zip212);
-                        for (output_idx, output) in tx.outputs.iter().enumerate() {
-                            let compact =
-                                CompactOutputDescription::try_from(output).map_err(|_| {
-                                    ScanError::MalformedCompactData {
-                                        block_height,
-                                        pool: "sapling",
-                                    }
-                                })?;
-                            if let Some((note, _)) =
-                                try_compact_note_decryption(&domain, sapling_ivk, &compact)
-                            {
-                                let amount_zat = note.value().inner();
-                                let output_index = output_idx as u32;
-                                if amount_zat > 0
-                                    && seen_outputs.insert((
-                                        txid.clone(),
-                                        DetectedPool::Sapling,
-                                        output_index,
-                                    ))
-                                {
-                                    let payment_idx = chunk_payments.len();
-                                    chunk_payments.push(DetectedPayment {
-                                        network: network.as_str(),
-                                        txid: txid.clone(),
-                                        pool: DetectedPool::Sapling,
-                                        output_index,
-                                        amount_zat,
-                                        block_height,
-                                        detected: true,
-                                        sender_identified: false,
-                                        classification: CLASSIFICATION_UNVERIFIABLE,
-                                        limitations: shielded_limitations(
-                                            DetectedPool::Sapling,
-                                            false,
-                                        ),
-                                        memo_status: MemoStatus::NotFetched,
-                                        memo_text: None,
-                                    });
-                                    if fetch_memos {
-                                        chunk_memo_targets
-                                            .entry(raw_txid)
-                                            .or_default()
-                                            .push(payment_idx);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(orchard_ivk) = &prepared_orchard {
-                        for (action_idx, action) in tx.actions.iter().enumerate() {
-                            let compact = CompactAction::try_from(action).map_err(|_| {
-                                ScanError::MalformedCompactData {
-                                    block_height,
-                                    pool: "orchard",
-                                }
-                            })?;
-                            let domain = OrchardDomain::for_compact_action(&compact);
-                            if let Some((note, _)) =
-                                try_compact_note_decryption(&domain, orchard_ivk, &compact)
-                            {
-                                let amount_zat = note.value().inner();
-                                let output_index = action_idx as u32;
-                                if amount_zat > 0
-                                    && seen_outputs.insert((
-                                        txid.clone(),
-                                        DetectedPool::Orchard,
-                                        output_index,
-                                    ))
-                                {
-                                    let payment_idx = chunk_payments.len();
-                                    chunk_payments.push(DetectedPayment {
-                                        network: network.as_str(),
-                                        txid: txid.clone(),
-                                        pool: DetectedPool::Orchard,
-                                        output_index,
-                                        amount_zat,
-                                        block_height,
-                                        detected: true,
-                                        sender_identified: false,
-                                        classification: CLASSIFICATION_UNVERIFIABLE,
-                                        limitations: shielded_limitations(
-                                            DetectedPool::Orchard,
-                                            false,
-                                        ),
-                                        memo_status: MemoStatus::NotFetched,
-                                        memo_text: None,
-                                    });
-                                    if fetch_memos {
-                                        chunk_memo_targets
-                                            .entry(raw_txid)
-                                            .or_default()
-                                            .push(payment_idx);
-                                    }
-                                }
-                            }
-                        }
-
-                        for (action_idx, action) in tx.ironwood_actions.iter().enumerate() {
-                            let compact = CompactAction::try_from(action).map_err(|_| {
-                                ScanError::MalformedCompactData {
-                                    block_height,
-                                    pool: "ironwood",
-                                }
-                            })?;
-                            let domain = IronwoodDomain::for_compact_action(&compact);
-                            if let Some((note, _)) =
-                                try_compact_note_decryption(&domain, orchard_ivk, &compact)
-                            {
-                                let amount_zat = note.value().inner();
-                                let output_index = action_idx as u32;
-                                if amount_zat > 0
-                                    && seen_outputs.insert((
-                                        txid.clone(),
-                                        DetectedPool::Ironwood,
-                                        output_index,
-                                    ))
-                                {
-                                    let payment_idx = chunk_payments.len();
-                                    chunk_payments.push(DetectedPayment {
-                                        network: network.as_str(),
-                                        txid: txid.clone(),
-                                        pool: DetectedPool::Ironwood,
-                                        output_index,
-                                        amount_zat,
-                                        block_height,
-                                        detected: true,
-                                        sender_identified: false,
-                                        classification: CLASSIFICATION_UNVERIFIABLE,
-                                        limitations: shielded_limitations(
-                                            DetectedPool::Ironwood,
-                                            false,
-                                        ),
-                                        memo_status: MemoStatus::NotFetched,
-                                        memo_text: None,
-                                    });
-                                    if fetch_memos {
-                                        chunk_memo_targets
-                                            .entry(raw_txid)
-                                            .or_default()
-                                            .push(payment_idx);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let has_hash = block.hash.len() == 32 || !block.header.is_empty();
-                if has_hash {
-                    let keep_checkpoint = block_height == chunk_start
-                        || block_height == chunk_end
-                        || block_height.saturating_add(128) >= end_height
-                        || block_height.is_multiple_of(100)
-                        || chunk_payments.len() > payments_before_block;
-                    if keep_checkpoint {
-                        let hash_hex = block.hash().to_string();
-                        if block_height == chunk_end {
-                            chunk_end_hash_opt = Some(hash_hex.clone());
-                        }
-                        chunk_checkpoints.push((block_height, hash_hex));
-                    }
-                }
+            seen_outputs.extend(outcome.newly_seen_outputs);
+            chunk_payments = outcome.payments;
+            chunk_memo_targets = outcome.memo_targets;
+            chunk_checkpoints = outcome.checkpoints;
+            if let Some(h) = outcome.chunk_end_hash {
+                chunk_end_hash_opt = Some(h);
             }
         }
 
@@ -1606,8 +1893,10 @@ mod tests {
     use zcash_protocol::consensus::{BlockHeight, BranchId};
 
     use super::{
-        DEFAULT_SCAN_CHUNK_SIZE, build_grpc_endpoint, connect_and_validate_zaino, scan_zaino,
-        transparent_query_start_height, validate_lightd_info,
+        CompactChunkStreamValidator, DEFAULT_SCAN_CHUNK_SIZE, GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE,
+        GRPC_MAX_RAW_TX_DECODING_SIZE, MAX_COMPACT_CHUNK_BYTES_MAX, MAX_COMPACT_CHUNK_BYTES_MIN,
+        ScanError, build_grpc_endpoint, connect_and_validate_zaino, estimate_compact_block_bytes,
+        max_compact_chunk_bytes, scan_zaino, transparent_query_start_height, validate_lightd_info,
     };
     use crate::keys::derive_transparent_address_batch;
     use crate::network::CliNetwork;
@@ -1628,6 +1917,7 @@ mod tests {
         block_range_calls: Arc<AtomicU64>,
         fork_from_height: Arc<AtomicU64>,
         fail_block_range_at_or_above: Arc<AtomicU64>,
+        stream_anomaly_mode: Arc<AtomicU64>,
     }
 
     impl MockStreamerState {
@@ -1720,15 +2010,45 @@ mod tests {
                         "simulated fatal mid-chunk interruption",
                     ));
                 }
-                let blocks: Vec<Result<CompactBlock, Status>> = (start..=end)
-                    .map(|h| {
-                        Ok(CompactBlock {
-                            height: h,
-                            hash: state.block_hash_for_height(h),
-                            ..Default::default()
+                let anomaly = state.stream_anomaly_mode.load(Ordering::Relaxed);
+                let blocks: Vec<Result<CompactBlock, Status>> = if anomaly == 1 && call_idx == 0 {
+                    // Yield two valid blocks then fail mid-stream with a retryable transient error.
+                    let mut partial: Vec<Result<CompactBlock, Status>> = (start
+                        ..=start.saturating_add(1).min(end))
+                        .map(|h| {
+                            Ok(CompactBlock {
+                                height: h,
+                                hash: state.block_hash_for_height(h),
+                                ..Default::default()
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
+                    partial.push(Err(Status::unavailable(
+                        "simulated mid-stream transient disconnect",
+                    )));
+                    partial
+                } else if anomaly == 2 {
+                    // Yield an excess block beyond `end` to trigger a non-retryable protocol error.
+                    (start..=end.saturating_add(1))
+                        .map(|h| {
+                            Ok(CompactBlock {
+                                height: h,
+                                hash: state.block_hash_for_height(h),
+                                ..Default::default()
+                            })
+                        })
+                        .collect()
+                } else {
+                    (start..=end)
+                        .map(|h| {
+                            Ok(CompactBlock {
+                                height: h,
+                                hash: state.block_hash_for_height(h),
+                                ..Default::default()
+                            })
+                        })
+                        .collect()
+                };
                 let stream: Self::ResponseStream = Box::pin(tokio_stream::iter(blocks));
                 Ok(Response::new(stream))
             })
@@ -1861,6 +2181,7 @@ mod tests {
             block_range_calls: Arc::new(AtomicU64::new(0)),
             fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
             fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
+            stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1982,6 +2303,7 @@ mod tests {
             block_range_calls: Arc::new(AtomicU64::new(0)),
             fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
             fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
+            stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2083,6 +2405,7 @@ mod tests {
             block_range_calls: Arc::new(AtomicU64::new(0)),
             fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
             fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
+            stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2265,6 +2588,7 @@ mod tests {
             fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
             // Let chunk 1 (1..=20) succeed and fail chunk 2 (21..=40).
             fail_block_range_at_or_above: Arc::new(AtomicU64::new(21)),
+            stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2354,6 +2678,245 @@ mod tests {
         server_handle.abort();
     }
 
+    fn synthetic_compact_block(height: u64, extra_header_bytes: usize) -> CompactBlock {
+        CompactBlock {
+            height,
+            hash: vec![0x42; 32],
+            header: vec![0x11; extra_header_bytes],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compact_stream_validator_accepts_exact_contiguous_chunk() {
+        let mut validator = CompactChunkStreamValidator::new(100, 102, 1024 * 1024)
+            .expect("valid range must initialize");
+        let mut expected_bytes = 0usize;
+        for h in 100..=102 {
+            let block = synthetic_compact_block(h, 64);
+            let block_bytes = estimate_compact_block_bytes(&block);
+            expected_bytes += block_bytes;
+            let measured = validator
+                .validate_block(&block)
+                .expect("contiguous block must pass");
+            assert_eq!(measured, block_bytes);
+        }
+        let (count, total_bytes) = validator.finish().expect("complete chunk must finish");
+        assert_eq!(count, 3);
+        assert_eq!(total_bytes, expected_bytes);
+        assert!(total_bytes > 0);
+        assert_eq!(max_compact_chunk_bytes(1), MAX_COMPACT_CHUNK_BYTES_MIN);
+        assert_eq!(max_compact_chunk_bytes(1000), MAX_COMPACT_CHUNK_BYTES_MAX);
+        const { assert!(GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE < GRPC_MAX_RAW_TX_DECODING_SIZE) };
+    }
+
+    #[test]
+    fn compact_stream_validator_rejects_excess_duplicate_order_range_and_truncation() {
+        // 1. Excess block (4th block on [100..=102])
+        let mut v_excess = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        for h in 100..=102 {
+            v_excess
+                .validate_block(&synthetic_compact_block(h, 0))
+                .unwrap();
+        }
+        assert!(matches!(
+            v_excess.validate_block(&synthetic_compact_block(103, 0)),
+            Err(ScanError::StreamProtocolViolation {
+                chunk_start: 100,
+                chunk_end: 102,
+                ref detail,
+            }) if detail.contains("excess block")
+        ));
+
+        // 2. Duplicate height (100, 100)
+        let mut v_dup = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        v_dup
+            .validate_block(&synthetic_compact_block(100, 0))
+            .unwrap();
+        assert!(matches!(
+            v_dup.validate_block(&synthetic_compact_block(100, 0)),
+            Err(ScanError::StreamProtocolViolation {
+                chunk_start: 100,
+                chunk_end: 102,
+                ref detail,
+            }) if detail.contains("unexpected block height 100 (expected 101)")
+        ));
+
+        // 3. Out-of-order / skipped height (100, 102)
+        let mut v_skip = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        v_skip
+            .validate_block(&synthetic_compact_block(100, 0))
+            .unwrap();
+        assert!(matches!(
+            v_skip.validate_block(&synthetic_compact_block(102, 0)),
+            Err(ScanError::StreamProtocolViolation {
+                chunk_start: 100,
+                chunk_end: 102,
+                ref detail,
+            }) if detail.contains("unexpected block height 102 (expected 101)")
+        ));
+
+        // 4. Out-of-range height (99 or 103 on [100..=102])
+        let mut v_low = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        assert!(matches!(
+            v_low.validate_block(&synthetic_compact_block(99, 0)),
+            Err(ScanError::StreamProtocolViolation { .. })
+        ));
+        let mut v_high = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        assert!(matches!(
+            v_high.validate_block(&synthetic_compact_block(103, 0)),
+            Err(ScanError::StreamProtocolViolation { .. })
+        ));
+
+        // 5. Truncated EOF (100, 101 on [100..=102])
+        let mut v_trunc = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        v_trunc
+            .validate_block(&synthetic_compact_block(100, 0))
+            .unwrap();
+        v_trunc
+            .validate_block(&synthetic_compact_block(101, 0))
+            .unwrap();
+        assert!(matches!(
+            v_trunc.finish(),
+            Err(ScanError::StreamProtocolViolation {
+                chunk_start: 100,
+                chunk_end: 102,
+                ref detail,
+            }) if detail.contains("truncated block stream: received 2 of 3")
+        ));
+    }
+
+    #[test]
+    fn compact_stream_validator_aborts_immediately_on_byte_budget_exceeded() {
+        let block = synthetic_compact_block(100, 200);
+        let single_size = estimate_compact_block_bytes(&block);
+        // Allow exactly 1 block, reject the 2nd block immediately.
+        let mut validator =
+            CompactChunkStreamValidator::new(100, 102, single_size).expect("init validator");
+        validator
+            .validate_block(&block)
+            .expect("first block fits exact budget");
+        let second = synthetic_compact_block(101, 200);
+        assert!(matches!(
+            validator.validate_block(&second),
+            Err(ScanError::StreamByteBudgetExceeded {
+                chunk_start: 100,
+                chunk_end: 102,
+                bytes_received,
+                max_bytes,
+            }) if bytes_received == single_size * 2 && max_bytes == single_size
+        ));
+    }
+
+    #[tokio::test]
+    async fn mid_chunk_transient_error_discards_partial_state_and_protocol_violation_fails_without_retry()
+     {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(5)),
+            active_addresses: Arc::new(HashSet::new()),
+            dummy_tx_bytes: Arc::new(Vec::new()),
+            taddr_requests_total: Arc::new(AtomicU64::new(0)),
+            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
+            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
+            fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
+            block_range_calls: Arc::new(AtomicU64::new(0)),
+            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
+            fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
+            // Mode 1: emit blocks 1..=2 then transient Unavailable on attempt 1, succeed on attempt 2.
+            stream_anomaly_mode: Arc::new(AtomicU64::new(1)),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock gRPC port");
+        let addr = listener.local_addr().expect("mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+                .await
+                .expect("connect to mock gRPC");
+        let output = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            20,
+            10,
+            5,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("mid-stream transient failure must retry cleanly");
+
+        assert_eq!(state.block_range_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        // Checkpoints must contain each height 1..=5 exactly once (no leftovers from aborted attempt 1).
+        let checkpoint_heights: Vec<u64> =
+            output.block_checkpoints.iter().map(|(h, _)| *h).collect();
+        assert_eq!(checkpoint_heights, vec![1, 2, 3, 4, 5]);
+
+        // Now verify a non-transient protocol violation (Mode 2: excess block) fails on attempt 1 with ZERO retries.
+        state.block_range_calls.store(0, Ordering::Relaxed);
+        state.stream_anomaly_mode.store(2, Ordering::Relaxed);
+        state.tip_height.store(8, Ordering::Relaxed);
+        let (mut client2, tip2, init_rpcs2) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 6)
+                .await
+                .expect("reconnect to mock gRPC");
+        let err = scan_zaino(
+            &mut store,
+            &mut client2,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            6,
+            tip2,
+            20,
+            10,
+            3,
+            false,
+            false,
+            init_rpcs2,
+        )
+        .await
+        .expect_err("excess block stream must be rejected");
+        assert!(matches!(
+            err,
+            ScanError::StreamProtocolViolation {
+                chunk_start: 6,
+                chunk_end: 8,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.block_range_calls.load(Ordering::Relaxed),
+            1,
+            "protocol violations must not be retried"
+        );
+
+        server_handle.abort();
+    }
+
     #[tokio::test]
     #[ignore = "Requires live network access to public Zcash Mainnet TLS endpoint"]
     async fn mainnet_tls_lightd_info_live_check() {
@@ -2368,7 +2931,7 @@ mod tests {
             .await
             .expect("connect over WebPKI TLS to Mainnet");
         let mut client = zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient::new(channel)
-            .max_decoding_message_size(super::GRPC_MAX_DECODING_MESSAGE_SIZE);
+            .max_decoding_message_size(super::GRPC_MAX_RAW_TX_DECODING_SIZE);
         let info = client
             .get_lightd_info(Empty {})
             .await
