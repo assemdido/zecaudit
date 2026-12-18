@@ -11,24 +11,32 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
-    name: Format, Clippy, and Test
+    name: Format, Clippy, Test, and Release Build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting
         run: cargo fmt --check
@@ -38,3 +46,103 @@ jobs:
 
       - name: Run unit and integration tests
         run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+  windows-check:
+    name: Windows Compile Check
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check compilation on Windows
+        run: cargo check --locked --all-targets
+
+  verifier-check:
+    name: Verifier Static Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate offline verifier CSP, ASCII, zero-network, and JS syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+
+          path = pathlib.Path("verifier/verifier.html")
+          raw = path.read_bytes()
+
+          non_ascii = [b for b in raw if b >= 128]
+          if non_ascii:
+              sys.exit(f"FAIL: verifier/verifier.html contains {len(non_ascii)} non-ASCII bytes")
+
+          html = raw.decode("ascii")
+
+          if '<meta http-equiv="Content-Security-Policy"' not in html:
+              sys.exit("FAIL: missing Content-Security-Policy meta tag")
+          if "default-src 'none'" not in html or "connect-src 'none'" not in html:
+              sys.exit("FAIL: CSP must enforce default-src 'none' and connect-src 'none'")
+
+          ext_loads = re.findall(r"""(?:src|href)\s*=\s*["']https?://""", html, flags=re.I)
+          if ext_loads:
+              sys.exit(f"FAIL: external http(s) resource load detected: {ext_loads[:5]}")
+
+          scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S | re.I)
+          if not scripts:
+              sys.exit("FAIL: expected inline <script> block in verifier/verifier.html")
+
+          forbidden_tokens = [
+              "XMLHttpRequest",
+              "localStorage",
+              "sessionStorage",
+              "indexedDB",
+              "innerHTML",
+              "outerHTML",
+              "document.write",
+              "eval(",
+              "Function(",
+              "importScripts",
+              "WebSocket",
+              "EventSource",
+              "navigator.sendBeacon",
+              "fetch(",
+          ]
+
+          for idx, script in enumerate(scripts, 1):
+              for tok in forbidden_tokens:
+                  if tok in script:
+                      sys.exit(f"FAIL: forbidden token '{tok}' found in inline script #{idx}")
+
+          node_bin = shutil.which("node")
+          if node_bin:
+              with tempfile.TemporaryDirectory() as tmpdir:
+                  for idx, script in enumerate(scripts, 1):
+                      js_path = pathlib.Path(tmpdir) / f"script_{idx}.js"
+                      js_path.write_text(script, encoding="ascii")
+                      subprocess.run([node_bin, "--check", str(js_path)], check=True)
+              print(f"OK: verifier.html passed ASCII, CSP, zero-network, token, and node --check ({len(scripts)} script block(s))")
+          else:
+              print(f"OK: verifier.html passed ASCII, CSP, zero-network, and token checks (node not available for syntax check)")
+          PY
