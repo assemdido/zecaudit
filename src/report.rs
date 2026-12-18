@@ -677,10 +677,28 @@ fn normalize_issuer(issuer: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-/// Writes `bytes` to a sibling temporary file in the same directory, calls `sync_all()`,
-/// and atomically renames it into place at `target`.
+#[cfg(unix)]
+fn is_world_writable_non_sticky(mode: u32) -> bool {
+    (mode & 0o002) != 0 && (mode & 0o1000) == 0
+}
+
+/// Writes `bytes` to a sibling temporary file in the same directory (with `0600` permissions on
+/// Unix), calls `sync_all()`, and atomically renames it into place at `target`.
 fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(parent)
+            && is_world_writable_non_sticky(meta.permissions().mode())
+        {
+            eprintln!(
+                "warning: report output directory '{}' is world-writable without the sticky bit; exported files are written with 0600 permissions, but a private directory (0700/0755) is recommended",
+                parent.display()
+            );
+        }
+    }
+
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -692,10 +710,19 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -2035,5 +2062,105 @@ mod tests {
         );
         assert!(pdf_text.contains("snapshot measured at end_height 1050"));
         assert!(pdf_text.contains("update automatically as later blocks are mined."));
+    }
+
+    #[cfg(unix)]
+    fn make_isolated_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zecaudit_report_perms_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create isolated temp dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_creates_new_file_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = make_isolated_temp_dir("new_0600");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+            .expect("set temp dir mode 0755");
+        let target = dir.join("audit_report.json");
+        let payload = b"{\"synthetic\":true}\n";
+
+        write_file_atomic(&target, payload).expect("write_file_atomic must succeed");
+
+        let read_back = fs::read(&target).expect("read written target");
+        assert_eq!(read_back, payload);
+
+        let file_mode = fs::metadata(&target)
+            .expect("stat target")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "new atomic file must have 0600 mode");
+
+        let dir_mode = fs::metadata(&dir).expect("stat dir").permissions().mode() & 0o777;
+        assert_eq!(
+            dir_mode, 0o755,
+            "parent directory permissions must remain unchanged"
+        );
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["audit_report.json".to_string()],
+            "no leftover .tmp. files may remain"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_overwrites_existing_0644_file_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = make_isolated_temp_dir("overwrite_0644");
+        let target = dir.join("audit_report.csv");
+        fs::write(&target, b"old,data\n").expect("seed existing target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+            .expect("set existing target mode 0644");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let updated = b"new,data\n";
+        write_file_atomic(&target, updated).expect("overwrite via write_file_atomic must succeed");
+
+        let read_back = fs::read(&target).expect("read overwritten target");
+        assert_eq!(read_back, updated);
+
+        let file_mode = fs::metadata(&target)
+            .expect("stat target")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            file_mode, 0o600,
+            "overwritten atomic file must tighten permissions to 0600"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_world_writable_non_sticky_detection() {
+        assert!(!is_world_writable_non_sticky(0o0700));
+        assert!(!is_world_writable_non_sticky(0o0755));
+        assert!(!is_world_writable_non_sticky(0o0775));
+        assert!(!is_world_writable_non_sticky(0o1777));
+        assert!(is_world_writable_non_sticky(0o0777));
     }
 }
