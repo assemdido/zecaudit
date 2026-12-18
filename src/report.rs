@@ -1483,6 +1483,14 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         &report.metadata.generated_at_utc,
         false,
     );
+    layout.add_labeled_value(
+        "Confirmation Snapshot:",
+        &format!(
+            "Measured at end_height {} (not live chain tip)",
+            report.metadata.end_height
+        ),
+        false,
+    );
 
     // Section 2: Summary Table
     layout.add_section_heading("2. Donation Summary by Pool");
@@ -1593,6 +1601,17 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
 
     // Section 3: Confirmed Donations Table / Detailed Entries
     layout.add_section_heading("3. Confirmed Donations");
+    layout.add_wrapped_paragraph(
+        &format!(
+            "Note: Confirmation counts (Conf) reflect a snapshot measured at end_height {} and do not update automatically as later blocks are mined.",
+            report.metadata.end_height
+        ),
+        PdfFont::Regular,
+        8.5,
+        96,
+        11.5,
+        (0.32, 0.36, 0.42),
+    );
     if report.payments.is_empty() {
         let excluded = report.metadata.excluded_unconfirmed_count.unwrap_or(0);
         let empty_message = if excluded > 0 {
@@ -1915,4 +1934,106 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     }
 
     pdf.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_clarifies_confirmation_snapshot_at_end_height_without_changing_schema() {
+        let payment = ReportPayment {
+            network: "regtest".to_string(),
+            txid: "aa".repeat(32),
+            pool: DetectedPool::Ironwood,
+            output_index: 0,
+            amount_zat: 125_000_000,
+            amount_zec: "1.25000000".to_string(),
+            block_height: 1020,
+            confirmations: Some(31),
+            detected: true,
+            sender_identified: false,
+            verification_status: Some(
+                "Cryptographically Verified Receipt (Shielded Unverifiable Origin)".to_string(),
+            ),
+            risk_assessment: Some("No automated risk indicators triggered".to_string()),
+            classification: CLASSIFICATION_UNVERIFIABLE.to_string(),
+            limitations: "Synthetic shielded test payment.".to_string(),
+            memo_status: MemoStatus::Empty,
+            memo: None,
+        };
+
+        let metadata = ReportMetadata {
+            tool_name: "zecaudit".to_string(),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
+            report_id: Some("zecaudit-00000000-0000-4000-8000-000000000001".to_string()),
+            signing_key_fingerprint: Some("0123456789abcdef".to_string()),
+            issuer: Some("Synthetic Test Foundation".to_string()),
+            network: "regtest".to_string(),
+            start_height: 1000,
+            end_height: 1050,
+            scanned_height_range: "1000..=1050".to_string(),
+            scanned_ranges: vec!["1000..=1050".to_string()],
+            unscanned_gaps: Some(Vec::new()),
+            coverage_complete: Some(true),
+            min_confirmations_applied: Some(1),
+            excluded_unconfirmed_count: Some(0),
+            end_block_hash: "bb".repeat(32),
+            transparent_gap_limit: 20,
+            latest_scan_run_id: 1,
+            latest_scan_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            total_scan_runs: 1,
+            memos_included: false,
+            generated_at_utc: "2026-01-01T00:05:00Z".to_string(),
+        };
+
+        // 1. Verify ReportMetadata keeps schema 1.0.0 and strict deny_unknown_fields.
+        assert_eq!(metadata.report_schema_version, "1.0.0");
+        let meta_json = serde_json::to_string(&metadata).expect("serialize ReportMetadata");
+        let roundtrip: ReportMetadata =
+            serde_json::from_str(&meta_json).expect("deserialize ReportMetadata");
+        assert_eq!(roundtrip, metadata);
+        let mut with_unknown: serde_json::Value =
+            serde_json::from_str(&meta_json).expect("parse metadata json value");
+        with_unknown["unexpected_snapshot_field"] = serde_json::Value::Bool(true);
+        assert!(
+            serde_json::from_value::<ReportMetadata>(with_unknown).is_err(),
+            "ReportMetadata must reject unknown fields via deny_unknown_fields"
+        );
+
+        // 2. Verify format_donation_header_lines remains completely unchanged.
+        let header_lines = format_donation_header_lines(0, &payment);
+        assert_eq!(
+            header_lines,
+            vec![
+                "#1 | Height 1020 | Conf: 31 | Pool: Ironwood (NU6.3) | Out #0".to_string(),
+                "1.25000000 ZEC (125000000 zat)".to_string(),
+            ]
+        );
+
+        // 3. Verify Section 1 snapshot line and Section 3 clarifying note render in PDF.
+        let report = SignedAuditReport {
+            metadata,
+            methodology_and_limitations: default_methodology(&[]),
+            summary: summarize_report_payments(std::slice::from_ref(&payment)),
+            payments: vec![payment],
+            csv_sha256: "cc".repeat(32),
+            signature: ReportSignature {
+                algorithm: SIGNATURE_ALGORITHM.to_string(),
+                public_key_hex: "dd".repeat(32),
+                payload_sha256: "ee".repeat(32),
+                signature_hex: "ff".repeat(64),
+            },
+        };
+        let pdf_bytes = render_audit_report_pdf(&report);
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_text.contains("Confirmation Snapshot:"));
+        assert!(
+            pdf_text.contains("Measured at end_height 1050 (not live chain tip)")
+                || pdf_text.contains("Measured at end_height 1050 \\(not live chain tip\\)")
+        );
+        assert!(pdf_text.contains("snapshot measured at end_height 1050"));
+        assert!(pdf_text.contains("update automatically as later blocks are mined."));
+    }
 }

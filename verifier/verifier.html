@@ -1863,10 +1863,26 @@
               "Pinned issuer public key matches report signing key (" + expectedHex + ")."
             );
           } else {
+            var sanitizeClaimed = function (val) {
+              if (val === null || val === undefined) {
+                return "unknown";
+              }
+              var s = String(val).trim();
+              if (s.length === 0) {
+                return "unknown";
+              }
+              return s.length > 80 ? (s.slice(0, 80) + "...") : s;
+            };
+            var claimedTool = sanitizeClaimed(report.metadata && report.metadata.tool_name);
+            var claimedVersion = sanitizeClaimed(report.metadata && report.metadata.tool_version);
+            var claimedReportId = sanitizeClaimed(report.metadata && report.metadata.report_id);
             addCheck(
               "Expected Issuer Public Key",
               "FAIL",
-              "Public key mismatch: expected '" + expectedHex + "', but report was signed by '" + actualHex + "'."
+              "Public key mismatch: expected '" + expectedHex + "', but report was signed by '" + actualHex +
+                "' (claimed by report: tool_name=" + claimedTool +
+                ", tool_version=" + claimedVersion +
+                ", report_id=" + claimedReportId + ")."
             );
           }
         }
@@ -2092,6 +2108,7 @@
         ["Tool Version", m.tool_name + " v" + m.tool_version, true],
         ["Report Schema Version", m.report_schema_version, true],
         ["Scanned Height Range", m.scanned_height_range, true],
+        ["Confirmation Snapshot Height", (m.end_height !== null && m.end_height !== undefined) ? (m.end_height.toString() + " (confirmations measured at end_height, not live chain tip)") : "unknown", true],
         ["Coverage Complete", m.coverage_complete === null ? "(not specified -- legacy v0.1.x)" : (m.coverage_complete ? "true (contiguous)" : "false (GAPS DETECTED)"), false],
         ["Unscanned Gaps", m.unscanned_gaps === null ? "(not specified)" : (m.unscanned_gaps.length === 0 ? "None" : m.unscanned_gaps.join(", ")), true],
         ["Min Confirmations Applied", m.min_confirmations_applied !== null ? m.min_confirmations_applied.toString() : "(not specified)", true],
@@ -2147,7 +2164,7 @@
           var card = createEl("div", "payment-card");
 
           var head = createEl("div", "payment-head");
-          var confStr = pay.confirmations !== null ? (" | Conf: " + pay.confirmations.toString()) : "";
+          var confStr = pay.confirmations !== null ? (" | Conf (at end_height): " + pay.confirmations.toString()) : "";
           head.appendChild(createEl(
             "span",
             null,

@@ -375,7 +375,7 @@ Example output (with `--issuer`, `--min-confirmations 1`, and `--include-memos`)
 }
 ```
 
-Each exported payment includes orthogonal `verification_status` (e.g., `"Cryptographically Verified Receipt (Shielded Unverifiable Origin)"`, `"Cryptographically Verified Receipt (Shielded-Funded Transparent Output)"`, or `"Cryptographically Verified Receipt (Transparent Inputs Inspected)"`), `risk_assessment` (`"No automated risk indicators triggered"`), `confirmations`, and backward-compatible `classification`. Use `--chunk-size <BLOCKS>` (default `1000`) on `zecaudit scan` to control per-chunk atomic SQLite checkpoints during long Mainnet scans.
+Each exported payment includes orthogonal `verification_status` (e.g., `"Cryptographically Verified Receipt (Shielded Unverifiable Origin)"`, `"Cryptographically Verified Receipt (Shielded-Funded Transparent Output)"`, or `"Cryptographically Verified Receipt (Transparent Inputs Inspected)"`), `risk_assessment` (`"No automated risk indicators triggered"`), `confirmations` (a static snapshot measured at `end_height`, not the live chain tip height), and backward-compatible `classification`. Use `--chunk-size <BLOCKS>` (default `1000`) on `zecaudit scan` to control per-chunk atomic SQLite checkpoints during long Mainnet scans.
 
 ### 4. Export Issuer Public Key (`export-pubkey`) and Verify Reports Offline (`verify-report`)
 
@@ -437,6 +437,7 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 3. **Self-Declared Memo Semantics:** Decrypted shielded memos (fetched opt-in via `--fetch-memos`) are free-form text written by the sender and are NOT cryptographic proof of sender identity or source of funds. Memos are redacted by default during `export-report` unless `--include-memos` is explicitly passed.
 4. **Dynamic Gap Limit Scope:** External transparent discovery scans consecutive batches of `gap_limit` (`m/44'/133'/account'/0/i`, default `20`) until a full consecutive batch has zero activity. If a wallet intentionally skips more than `gap_limit` consecutive unused transparent indices before receiving funds, increase `--gap-limit`.
 5. **Data Completeness vs. Signature Integrity:** A `VALID` result from `verify-report` guarantees file integrity since signing, not completeness of chain history; operators must ensure `--start-height` covers the true wallet birthday height against a trusted Zaino indexer.
+6. **Confirmation Snapshot Semantics:** The `confirmations` value recorded for each payment is a static snapshot computed at the scanned `end_height` (`end_height - block_height + 1`), not the live network tip height, and does not update automatically as newer blocks are mined. Clarifying this in PDF and browser verifier displays does not alter `schema 1.0.0`, `ReportMetadata`, or CSV outputs.
 
 ---
 
