@@ -13,15 +13,16 @@ use orchard::note_encryption::{
 use sapling_crypto::note_encryption::{CompactOutputDescription, SaplingDomain};
 use serde::{Deserialize, Serialize};
 use tonic::Code;
+use tonic::Request;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
 use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::proto::service::{
-    BlockId, BlockRange, ChainSpec, Empty, TransparentAddressBlockFilter, TxFilter,
+    BlockId, BlockRange, ChainSpec, Empty, RawTransaction, TransparentAddressBlockFilter, TxFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zcash_keys::keys::UnifiedIncomingViewingKey;
 use zcash_note_encryption::{try_compact_note_decryption, try_note_decryption};
-use zcash_primitives::transaction::{Transaction, components::sapling::zip212_enforcement};
+use zcash_primitives::transaction::{Transaction, TxId, components::sapling::zip212_enforcement};
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::memo::Memo;
 use zcash_transparent::address::TransparentAddress;
@@ -39,9 +40,14 @@ pub const GRPC_MAX_RAW_TX_DECODING_SIZE: usize = 16 * 1024 * 1024;
 pub const GRPC_CONNECT_TIMEOUT_SECS: u64 = 15;
 pub const GRPC_REQUEST_TIMEOUT_SECS: u64 = 60;
 pub const GRPC_STREAM_MESSAGE_TIMEOUT_SECS: u64 = 30;
+pub const GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS: u64 = 600;
+pub const GRPC_TADDR_STREAM_TIMEOUT_SECS: u64 = 300;
 pub const MAX_COMPACT_CHUNK_BYTES_MIN: usize = 16 * 1024 * 1024;
 pub const MAX_COMPACT_CHUNK_BYTES_PER_BLOCK: usize = 2 * 1024 * 1024;
 pub const MAX_COMPACT_CHUNK_BYTES_MAX: usize = 512 * 1024 * 1024;
+pub const MAX_TADDR_STREAM_TXS_PER_ADDRESS: usize = 100_000;
+pub const MAX_TADDR_STREAM_BYTES_PER_ADDRESS: usize = 512 * 1024 * 1024;
+pub const MAX_TRANSPARENT_DERIVED_ADDRESSES: u32 = 10_000;
 const GRPC_MAX_ATTEMPTS: usize = 3;
 
 pub const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
@@ -283,6 +289,27 @@ pub enum ScanError {
         block_height: u64,
         detail: String,
     },
+    TransactionMismatch {
+        expected_txid: String,
+        actual_txid: String,
+    },
+    TransactionHeightMismatch {
+        txid: String,
+        expected_height: u64,
+        actual_height: u64,
+    },
+    MemoDecryptionFailed {
+        block_height: u64,
+        txid: String,
+        pool: &'static str,
+        output_index: u32,
+    },
+    TaddrStreamLimitExceeded {
+        detail: String,
+    },
+    TransparentGapLimitExceeded {
+        max_addresses: u32,
+    },
     SerializeFailed,
 }
 
@@ -392,6 +419,45 @@ impl fmt::Display for ScanError {
                 write!(
                     f,
                     "failed to decode raw transaction returned at block height {block_height}: {detail}"
+                )
+            }
+            ScanError::TransactionMismatch {
+                expected_txid,
+                actual_txid,
+            } => {
+                write!(
+                    f,
+                    "GetTransaction integrity violation: expected txid '{expected_txid}', but server returned '{actual_txid}'"
+                )
+            }
+            ScanError::TransactionHeightMismatch {
+                txid,
+                expected_height,
+                actual_height,
+            } => {
+                write!(
+                    f,
+                    "GetTransaction height mismatch for txid '{txid}': expected block height {expected_height}, but server reported {actual_height}"
+                )
+            }
+            ScanError::MemoDecryptionFailed {
+                block_height,
+                txid,
+                pool,
+                output_index,
+            } => {
+                write!(
+                    f,
+                    "failed to decrypt full {pool} note memo for txid '{txid}' output {output_index} at block height {block_height}"
+                )
+            }
+            ScanError::TaddrStreamLimitExceeded { detail } => {
+                write!(f, "transparent address stream limit exceeded: {detail}")
+            }
+            ScanError::TransparentGapLimitExceeded { max_addresses } => {
+                write!(
+                    f,
+                    "transparent dynamic gap expansion exceeded maximum limit of {max_addresses} derived addresses"
                 )
             }
             ScanError::SerializeFailed => write!(f, "failed to serialize scan output"),
@@ -778,8 +844,7 @@ pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError
 
     let mut grpc_endpoint = Endpoint::from_shared(endpoint.to_string())
         .map_err(|e| ScanError::InvalidEndpoint(e.to_string()))?
-        .connect_timeout(Duration::from_secs(GRPC_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS));
+        .connect_timeout(Duration::from_secs(GRPC_CONNECT_TIMEOUT_SECS));
 
     if uses_tls {
         let tls_config = ClientTlsConfig::new().with_webpki_roots();
@@ -872,6 +937,52 @@ pub fn transparent_query_start_height(
     }
 }
 
+fn unary_request<T>(payload: T) -> Request<T> {
+    let mut req = Request::new(payload);
+    req.set_timeout(Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS));
+    req
+}
+
+async fn connect_and_validate_inner(
+    client: &mut CompactTxStreamerClient<Channel>,
+    network: CliNetwork,
+    start_height: u64,
+) -> Result<(u64, u64), ScanError> {
+    let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
+    let info = tokio::time::timeout(req_timeout, client.get_lightd_info(unary_request(Empty {})))
+        .await
+        .map_err(|_| {
+            ScanError::GrpcFailed(format!(
+                "GetLightdInfo: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s"
+            ))
+        })?
+        .map_err(|e| ScanError::GrpcFailed(format!("GetLightdInfo: {}", e.message())))?
+        .into_inner();
+    validate_lightd_info(network, &info.chain_name, info.sapling_activation_height)?;
+
+    let latest_block = tokio::time::timeout(
+        req_timeout,
+        client.get_latest_block(unary_request(ChainSpec {})),
+    )
+    .await
+    .map_err(|_| {
+        ScanError::GrpcFailed(format!(
+            "GetLatestBlock: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s"
+        ))
+    })?
+    .map_err(|e| ScanError::GrpcFailed(format!("GetLatestBlock: {}", e.message())))?
+    .into_inner();
+    let tip_height = latest_block.height;
+    if start_height > tip_height {
+        return Err(ScanError::StartHeightExceedsTip {
+            start_height,
+            tip_height,
+        });
+    }
+
+    Ok((tip_height, 2))
+}
+
 /// Connects to the Zaino / Lightwalletd gRPC endpoint (with automatic WebPKI TLS for `https://`,
 /// bounded decoding limits, and connect/request timeouts), enforces plaintext `http://` policy on
 /// Testnet/Mainnet (rejecting remote plaintext `http://` unless `allow_insecure_remote` is true,
@@ -911,41 +1022,32 @@ pub async fn connect_and_validate_zaino(
 
     let mut client = CompactTxStreamerClient::new(channel)
         .max_decoding_message_size(GRPC_MAX_RAW_TX_DECODING_SIZE);
-    let info = client
-        .get_lightd_info(Empty {})
-        .await
-        .map_err(|e| ScanError::GrpcFailed(format!("GetLightdInfo: {}", e.message())))?
-        .into_inner();
-    validate_lightd_info(network, &info.chain_name, info.sapling_activation_height)?;
+    let (tip_height, init_rpcs) =
+        connect_and_validate_inner(&mut client, network, start_height).await?;
 
-    let latest_block = client
-        .get_latest_block(ChainSpec {})
-        .await
-        .map_err(|e| ScanError::GrpcFailed(format!("GetLatestBlock: {}", e.message())))?
-        .into_inner();
-    let tip_height = latest_block.height;
-    if start_height > tip_height {
-        return Err(ScanError::StartHeightExceedsTip {
-            start_height,
-            tip_height,
-        });
-    }
-
-    Ok((client, tip_height, 2))
+    Ok((client, tip_height, init_rpcs))
 }
 
 async fn fetch_block_hash_hex(
     client: &mut CompactTxStreamerClient<Channel>,
     height: u64,
 ) -> Result<String, ScanError> {
-    let block = client
-        .get_block(BlockId {
+    let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
+    let block = tokio::time::timeout(
+        req_timeout,
+        client.get_block(unary_request(BlockId {
             height,
             hash: Vec::new(),
-        })
-        .await
-        .map_err(|e| ScanError::GrpcFailed(format!("GetBlock({height}): {}", e.message())))?
-        .into_inner();
+        })),
+    )
+    .await
+    .map_err(|_| {
+        ScanError::GrpcFailed(format!(
+            "GetBlock({height}): timed out after {GRPC_REQUEST_TIMEOUT_SECS}s"
+        ))
+    })?
+    .map_err(|e| ScanError::GrpcFailed(format!("GetBlock({height}): {}", e.message())))?
+    .into_inner();
     if block.hash.len() != 32 && block.header.is_empty() {
         return Err(ScanError::MalformedBlockHash(height));
     }
@@ -968,27 +1070,37 @@ async fn get_transaction_with_retry(
     client: &mut CompactTxStreamerClient<Channel>,
     raw_txid: [u8; 32],
     grpc_counter: &AtomicU64,
-) -> Result<zcash_client_backend::proto::service::RawTransaction, ScanError> {
+) -> Result<RawTransaction, ScanError> {
+    let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
     let mut backoff_ms = 200u64;
     for attempt in 1..=GRPC_MAX_ATTEMPTS {
         grpc_counter.fetch_add(1, Ordering::Relaxed);
-        match client
-            .get_transaction(TxFilter {
-                block: None,
-                index: 0,
-                hash: raw_txid.to_vec(),
-            })
-            .await
-        {
-            Ok(resp) => return Ok(resp.into_inner()),
-            Err(status) if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) => {
+        let req = unary_request(TxFilter {
+            block: None,
+            index: 0,
+            hash: raw_txid.to_vec(),
+        });
+        match tokio::time::timeout(req_timeout, client.get_transaction(req)).await {
+            Ok(Ok(resp)) => return Ok(resp.into_inner()),
+            Ok(Err(status))
+                if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) =>
+            {
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = backoff_ms.saturating_mul(3);
             }
-            Err(status) => {
+            Ok(Err(status)) => {
                 return Err(ScanError::GrpcFailed(format!(
                     "GetTransaction: {}",
                     status.message()
+                )));
+            }
+            Err(_) if attempt < GRPC_MAX_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = backoff_ms.saturating_mul(3);
+            }
+            Err(_) => {
+                return Err(ScanError::GrpcFailed(format!(
+                    "GetTransaction: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s"
                 )));
             }
         }
@@ -1166,6 +1278,52 @@ impl CompactChunkStreamValidator {
     }
 }
 
+/// Pure state machine enforcing per-address transaction count and cumulative raw-byte limits
+/// on `GetTaddressTransactions` / `GetTaddressTxids` streams to prevent unbounded memory growth
+/// or infinite streams from misbehaving servers.
+#[derive(Debug, Clone)]
+pub(crate) struct TransparentAddressStreamValidator {
+    txs_seen: usize,
+    cumulative_bytes: usize,
+    max_txs: usize,
+    max_bytes: usize,
+}
+
+impl TransparentAddressStreamValidator {
+    pub(crate) fn new(max_txs: usize, max_bytes: usize) -> Self {
+        Self {
+            txs_seen: 0,
+            cumulative_bytes: 0,
+            max_txs,
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn validate_tx(&mut self, raw_tx: &RawTransaction) -> Result<(), ScanError> {
+        let next_txs = self.txs_seen.saturating_add(1);
+        if next_txs > self.max_txs {
+            return Err(ScanError::TaddrStreamLimitExceeded {
+                detail: format!(
+                    "received more than {} transactions for a single transparent address",
+                    self.max_txs
+                ),
+            });
+        }
+        let next_bytes = self.cumulative_bytes.saturating_add(raw_tx.data.len());
+        if next_bytes > self.max_bytes {
+            return Err(ScanError::TaddrStreamLimitExceeded {
+                detail: format!(
+                    "cumulative payload size exceeded {} byte budget ({} bytes received)",
+                    self.max_bytes, next_bytes
+                ),
+            });
+        }
+        self.txs_seen = next_txs;
+        self.cumulative_bytes = next_bytes;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct CompactChunkOutcome {
     payments: Vec<DetectedPayment>,
@@ -1196,9 +1354,14 @@ fn process_compact_block(
     let payments_before_block = outcome.payments.len();
 
     for tx in &block.vtx {
-        let Ok(raw_txid): Result<[u8; 32], _> = tx.txid.as_slice().try_into() else {
-            continue;
-        };
+        let raw_txid: [u8; 32] =
+            tx.txid
+                .as_slice()
+                .try_into()
+                .map_err(|_| ScanError::MalformedCompactData {
+                    block_height,
+                    pool: "compact_tx",
+                })?;
         let txid = tx.txid().to_string();
 
         if let Some(sapling_ivk) = prepared_sapling {
@@ -1388,7 +1551,9 @@ async fn stream_and_process_compact_chunk_with_retry(
         .clone()
         .max_decoding_message_size(GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE);
 
+    let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
     let msg_timeout = Duration::from_secs(GRPC_STREAM_MESSAGE_TIMEOUT_SECS);
+    let chunk_total_timeout = Duration::from_secs(GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS);
     let mut backoff_ms = 200u64;
 
     for attempt in 1..=GRPC_MAX_ATTEMPTS {
@@ -1404,15 +1569,24 @@ async fn stream_and_process_compact_chunk_with_retry(
             pool_types: Vec::new(),
         };
         grpc_counter.fetch_add(1, Ordering::Relaxed);
-        match compact_client.get_block_range(range_req).await {
-            Ok(resp) => {
+        match tokio::time::timeout(req_timeout, compact_client.get_block_range(range_req)).await {
+            Ok(Ok(resp)) => {
                 let mut stream = resp.into_inner();
                 let mut validator =
                     CompactChunkStreamValidator::new(chunk_start, chunk_end, max_bytes)?;
                 let mut outcome = CompactChunkOutcome::default();
+                let chunk_deadline = tokio::time::Instant::now() + chunk_total_timeout;
 
                 loop {
-                    match tokio::time::timeout(msg_timeout, stream.message()).await {
+                    let remaining =
+                        chunk_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ScanError::GrpcFailed(format!(
+                            "GetBlockRange stream: exceeded total chunk deadline of {GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS}s"
+                        )));
+                    }
+                    let step_timeout = msg_timeout.min(remaining);
+                    match tokio::time::timeout(step_timeout, stream.message()).await {
                         Ok(Ok(Some(block))) => {
                             // Non-transient protocol/budget/malformed-compact errors return immediately.
                             validator.validate_block(&block)?;
@@ -1444,6 +1618,11 @@ async fn stream_and_process_compact_chunk_with_retry(
                                 status.message()
                             )));
                         }
+                        Err(_) if step_timeout == remaining => {
+                            return Err(ScanError::GrpcFailed(format!(
+                                "GetBlockRange stream: exceeded total chunk deadline of {GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS}s"
+                            )));
+                        }
                         Err(_) => {
                             if attempt < GRPC_MAX_ATTEMPTS {
                                 break;
@@ -1459,19 +1638,149 @@ async fn stream_and_process_compact_chunk_with_retry(
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = backoff_ms.saturating_mul(3);
             }
-            Err(status) if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) => {
+            Ok(Err(status))
+                if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) =>
+            {
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = backoff_ms.saturating_mul(3);
             }
-            Err(status) => {
+            Ok(Err(status)) => {
                 return Err(ScanError::GrpcFailed(format!(
                     "GetBlockRange: {}",
                     status.message()
                 )));
             }
+            Err(_) if attempt < GRPC_MAX_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = backoff_ms.saturating_mul(3);
+            }
+            Err(_) => {
+                return Err(ScanError::GrpcFailed(format!(
+                    "GetBlockRange: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s opening stream"
+                )));
+            }
         }
     }
     unreachable!("retry loop always returns on final attempt")
+}
+
+/// Validates that a `GetTransaction` response matches the requested `txid` and expected block
+/// height, verifies output index bounds, and decrypts full shielded note memos for all targeted
+/// payments. Fails closed on any mismatch or unexpected decryption failure.
+#[allow(clippy::too_many_arguments)]
+fn apply_full_transaction_memos(
+    raw_txid: [u8; 32],
+    raw_tx: &RawTransaction,
+    network: CliNetwork,
+    prepared_sapling: Option<&sapling_crypto::note_encryption::PreparedIncomingViewingKey>,
+    prepared_orchard: Option<&orchard::keys::PreparedIncomingViewingKey>,
+    payment_indices: &[usize],
+    chunk_payments: &mut [DetectedPayment],
+) -> Result<(), ScanError> {
+    let Some(&first_idx) = payment_indices.first() else {
+        return Ok(());
+    };
+    let expected_txid = TxId::from_bytes(raw_txid);
+    let expected_txid_str = expected_txid.to_string();
+    let Some(first_payment) = chunk_payments.get(first_idx) else {
+        return Err(ScanError::MemoDecryptionFailed {
+            block_height: 0,
+            txid: expected_txid_str,
+            pool: "unknown",
+            output_index: 0,
+        });
+    };
+    let first_height = first_payment.block_height;
+
+    if raw_tx.height != 0 && raw_tx.height != first_height {
+        return Err(ScanError::TransactionHeightMismatch {
+            txid: expected_txid_str,
+            expected_height: first_height,
+            actual_height: raw_tx.height,
+        });
+    }
+
+    let height_u32 =
+        u32::try_from(first_height).map_err(|_| ScanError::InvalidBlockHeight(first_height))?;
+    let consensus_height = BlockHeight::from_u32(height_u32);
+    let branch_id = BranchId::for_height(&network, consensus_height);
+    let full_tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|err| {
+        ScanError::MalformedRawTransaction {
+            block_height: first_height,
+            detail: sanitize_decode_error_detail(&err),
+        }
+    })?;
+
+    let actual_txid = full_tx.txid();
+    if actual_txid != expected_txid {
+        return Err(ScanError::TransactionMismatch {
+            expected_txid: expected_txid_str,
+            actual_txid: actual_txid.to_string(),
+        });
+    }
+
+    for &payment_idx in payment_indices {
+        let Some(payment) = chunk_payments.get_mut(payment_idx) else {
+            return Err(ScanError::MemoDecryptionFailed {
+                block_height: first_height,
+                txid: expected_txid_str,
+                pool: "unknown",
+                output_index: 0,
+            });
+        };
+        if raw_tx.height != 0 && raw_tx.height != payment.block_height {
+            return Err(ScanError::TransactionHeightMismatch {
+                txid: payment.txid.clone(),
+                expected_height: payment.block_height,
+                actual_height: raw_tx.height,
+            });
+        }
+        let output_idx = payment.output_index as usize;
+        let pool_label = match payment.pool {
+            DetectedPool::Sapling => "sapling",
+            DetectedPool::Orchard => "orchard",
+            DetectedPool::Ironwood => "ironwood",
+            DetectedPool::Transparent => continue,
+        };
+        let raw_memo: Option<[u8; 512]> = match payment.pool {
+            DetectedPool::Sapling => prepared_sapling.and_then(|sapling_ivk| {
+                let bundle = full_tx.sapling_bundle()?;
+                let output = bundle.shielded_outputs().get(output_idx)?;
+                let domain = SaplingDomain::new(zip212_enforcement(&network, consensus_height));
+                try_note_decryption(&domain, sapling_ivk, output).map(|(_, _, memo)| memo)
+            }),
+            DetectedPool::Orchard => prepared_orchard.and_then(|orchard_ivk| {
+                let bundle = full_tx.orchard_bundle()?;
+                let action = bundle.actions().get(output_idx)?;
+                let domain = NoteEncryptionDomain::<OrchardVersion>::for_action(action);
+                try_note_decryption(&domain, orchard_ivk, action).map(|(_, _, memo)| memo)
+            }),
+            DetectedPool::Ironwood => prepared_orchard.and_then(|orchard_ivk| {
+                let bundle = full_tx.ironwood_bundle()?;
+                let action = bundle.actions().get(output_idx)?;
+                let domain = NoteEncryptionDomain::<IronwoodVersion>::for_action(action);
+                try_note_decryption(&domain, orchard_ivk, action).map(|(_, _, memo)| memo)
+            }),
+            DetectedPool::Transparent => None,
+        };
+
+        let Some(memo_bytes) = raw_memo else {
+            return Err(ScanError::MemoDecryptionFailed {
+                block_height: payment.block_height,
+                txid: payment.txid.clone(),
+                pool: pool_label,
+                output_index: payment.output_index,
+            });
+        };
+
+        let (memo_status, memo_text) = parse_decrypted_memo(&memo_bytes);
+        let has_text = memo_status == MemoStatus::Text;
+        payment.memo_status = memo_status;
+        payment.memo_text = memo_text;
+        payment.limitations = shielded_limitations(payment.pool, has_text);
+    }
+
+    Ok(())
 }
 
 /// Scans Zaino gRPC locally in bounded block chunks (`chunk_size`) using the provided UIVK across
@@ -1571,10 +1880,18 @@ pub async fn scan_zaino(
     let mut max_used_transparent_index: Option<u32> = prior_max_used_tidx;
 
     if uivk.has_transparent() {
+        let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
+        let taddr_msg_timeout = Duration::from_secs(GRPC_STREAM_MESSAGE_TIMEOUT_SECS);
+        let taddr_total_timeout = Duration::from_secs(GRPC_TADDR_STREAM_TIMEOUT_SECS);
         let min_required_end =
             prior_max_used_tidx.map_or(0, |idx| idx.saturating_add(1).saturating_add(gap_limit));
         let mut batch_start = 0u32;
         loop {
+            if batch_start >= MAX_TRANSPARENT_DERIVED_ADDRESSES {
+                return Err(ScanError::TransparentGapLimitExceeded {
+                    max_addresses: MAX_TRANSPARENT_DERIVED_ADDRESSES,
+                });
+            }
             let batch = derive_transparent_address_batch(uivk, network, batch_start, gap_limit)?;
             if batch.is_empty() {
                 break;
@@ -1610,13 +1927,26 @@ pub async fn scan_zaino(
                 };
 
                 grpc_counter.fetch_add(1, Ordering::Relaxed);
-                let mut tx_stream = match client.get_taddress_transactions(filter.clone()).await {
+                let mut tx_stream = match tokio::time::timeout(
+                    req_timeout,
+                    client.get_taddress_transactions(filter.clone()),
+                )
+                .await
+                .map_err(|_| {
+                    ScanError::GrpcFailed(format!(
+                        "GetTaddressTransactions: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s opening stream"
+                    ))
+                })? {
                     Ok(resp) => resp.into_inner(),
                     Err(status) if status.code() == Code::Unimplemented => {
                         grpc_counter.fetch_add(1, Ordering::Relaxed);
-                        client
-                            .get_taddress_txids(filter)
+                        tokio::time::timeout(req_timeout, client.get_taddress_txids(filter))
                             .await
+                            .map_err(|_| {
+                                ScanError::GrpcFailed(format!(
+                                    "GetTaddressTxids: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s opening stream"
+                                ))
+                            })?
                             .map_err(|e| {
                                 ScanError::GrpcFailed(format!("GetTaddressTxids: {}", e.message()))
                             })?
@@ -1630,14 +1960,75 @@ pub async fn scan_zaino(
                     }
                 };
 
-                while let Some(raw_tx) = tx_stream.message().await.map_err(|e| {
-                    ScanError::GrpcFailed(format!(
-                        "GetTaddressTransactions stream: {}",
-                        e.message()
-                    ))
-                })? {
+                let mut taddr_validator = TransparentAddressStreamValidator::new(
+                    MAX_TADDR_STREAM_TXS_PER_ADDRESS,
+                    MAX_TADDR_STREAM_BYTES_PER_ADDRESS,
+                );
+                let taddr_deadline = tokio::time::Instant::now() + taddr_total_timeout;
+
+                loop {
+                    let remaining =
+                        taddr_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ScanError::GrpcFailed(format!(
+                            "GetTaddressTransactions stream: exceeded total stream deadline of {GRPC_TADDR_STREAM_TIMEOUT_SECS}s"
+                        )));
+                    }
+                    let step_timeout = taddr_msg_timeout.min(remaining);
+                    let next_msg = tokio::time::timeout(step_timeout, tx_stream.message())
+                        .await
+                        .map_err(|_| {
+                            if step_timeout == remaining {
+                                ScanError::GrpcFailed(format!(
+                                    "GetTaddressTransactions stream: exceeded total stream deadline of {GRPC_TADDR_STREAM_TIMEOUT_SECS}s"
+                                ))
+                            } else {
+                                ScanError::GrpcFailed(format!(
+                                    "GetTaddressTransactions stream: timed out after {GRPC_STREAM_MESSAGE_TIMEOUT_SECS}s waiting for next transaction"
+                                ))
+                            }
+                        })?
+                        .map_err(|e| {
+                            ScanError::GrpcFailed(format!(
+                                "GetTaddressTransactions stream: {}",
+                                e.message()
+                            ))
+                        })?;
+                    let Some(raw_tx) = next_msg else {
+                        break;
+                    };
+
+                    // Enforce per-address tx-count and cumulative-byte limits even on skipped heights.
+                    taddr_validator.validate_tx(&raw_tx)?;
+
                     if raw_tx.height == 0 || raw_tx.height == u64::MAX || raw_tx.height > end_height
                     {
+                        continue;
+                    }
+
+                    // Decode and verify that this transaction actually pays to the queried address
+                    // BEFORE updating dynamic gap activity or `max_used_transparent_index`.
+                    let height_u32 = u32::try_from(raw_tx.height)
+                        .map_err(|_| ScanError::InvalidBlockHeight(raw_tx.height))?;
+                    let consensus_height = BlockHeight::from_u32(height_u32);
+                    let branch_id = BranchId::for_height(&network, consensus_height);
+
+                    let tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|err| {
+                        ScanError::MalformedRawTransaction {
+                            block_height: raw_tx.height,
+                            detail: sanitize_decode_error_detail(&err),
+                        }
+                    })?;
+
+                    let Some(t_bundle) = tx.transparent_bundle() else {
+                        continue;
+                    };
+
+                    let matches_queried_address = t_bundle
+                        .vout()
+                        .iter()
+                        .any(|tx_out| tx_out.recipient_address() == Some(derived.address));
+                    if !matches_queried_address {
                         continue;
                     }
 
@@ -1651,22 +2042,7 @@ pub async fn scan_zaino(
                         continue;
                     }
 
-                    let height_u32 = u32::try_from(raw_tx.height)
-                        .map_err(|_| ScanError::InvalidBlockHeight(raw_tx.height))?;
-                    let consensus_height = BlockHeight::from_u32(height_u32);
-                    let branch_id = BranchId::for_height(&network, consensus_height);
-
-                    let tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|err| {
-                        ScanError::MalformedRawTransaction {
-                            block_height: raw_tx.height,
-                            detail: sanitize_decode_error_detail(&err),
-                        }
-                    })?;
                     let txid = tx.txid().to_string();
-
-                    let Some(t_bundle) = tx.transparent_bundle() else {
-                        continue;
-                    };
 
                     let is_coinbase = zcash_primitives::transaction::coinbase::is_coinbase(&tx);
                     let has_transparent_inputs = !is_coinbase && !t_bundle.vin().is_empty();
@@ -1806,71 +2182,20 @@ pub async fn scan_zaino(
         }
 
         // 2b. Local encrypted memo decryption: fetch each detected tx once with bounded retry,
-        // decrypt its targeted outputs, and immediately drop the raw Transaction bytes.
+        // verify txid/height integrity, decrypt its targeted outputs, and immediately drop raw bytes.
         if fetch_memos && !chunk_memo_targets.is_empty() {
             for (raw_txid, payment_indices) in chunk_memo_targets {
-                let first_height = chunk_payments[payment_indices[0]].block_height;
-                let height_u32 = u32::try_from(first_height)
-                    .map_err(|_| ScanError::InvalidBlockHeight(first_height))?;
-                let consensus_height = BlockHeight::from_u32(height_u32);
-
                 let raw_tx = get_transaction_with_retry(client, raw_txid, &grpc_counter).await?;
-                let branch_id = BranchId::for_height(&network, consensus_height);
-                let full_tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|err| {
-                    ScanError::MalformedRawTransaction {
-                        block_height: first_height,
-                        detail: sanitize_decode_error_detail(&err),
-                    }
-                })?;
-
-                for payment_idx in payment_indices {
-                    let payment = &mut chunk_payments[payment_idx];
-                    let output_idx = payment.output_index as usize;
-                    let raw_memo: Option<[u8; 512]> = match payment.pool {
-                        DetectedPool::Sapling => {
-                            prepared_sapling.as_ref().and_then(|sapling_ivk| {
-                                let bundle = full_tx.sapling_bundle()?;
-                                let output = bundle.shielded_outputs().get(output_idx)?;
-                                let domain = SaplingDomain::new(zip212_enforcement(
-                                    &network,
-                                    consensus_height,
-                                ));
-                                try_note_decryption(&domain, sapling_ivk, output)
-                                    .map(|(_, _, memo)| memo)
-                            })
-                        }
-                        DetectedPool::Orchard => {
-                            prepared_orchard.as_ref().and_then(|orchard_ivk| {
-                                let bundle = full_tx.orchard_bundle()?;
-                                let action = bundle.actions().get(output_idx)?;
-                                let domain =
-                                    NoteEncryptionDomain::<OrchardVersion>::for_action(action);
-                                try_note_decryption(&domain, orchard_ivk, action)
-                                    .map(|(_, _, memo)| memo)
-                            })
-                        }
-                        DetectedPool::Ironwood => {
-                            prepared_orchard.as_ref().and_then(|orchard_ivk| {
-                                let bundle = full_tx.ironwood_bundle()?;
-                                let action = bundle.actions().get(output_idx)?;
-                                let domain =
-                                    NoteEncryptionDomain::<IronwoodVersion>::for_action(action);
-                                try_note_decryption(&domain, orchard_ivk, action)
-                                    .map(|(_, _, memo)| memo)
-                            })
-                        }
-                        DetectedPool::Transparent => None,
-                    };
-
-                    if let Some(memo_bytes) = raw_memo {
-                        let (memo_status, memo_text) = parse_decrypted_memo(&memo_bytes);
-                        let has_text = memo_status == MemoStatus::Text;
-                        payment.memo_status = memo_status;
-                        payment.memo_text = memo_text;
-                        payment.limitations = shielded_limitations(payment.pool, has_text);
-                    }
-                }
-                // `full_tx` and `raw_tx` drop immediately at end of loop iteration.
+                apply_full_transaction_memos(
+                    raw_txid,
+                    &raw_tx,
+                    network,
+                    prepared_sapling.as_ref(),
+                    prepared_orchard.as_ref(),
+                    &payment_indices,
+                    &mut chunk_payments,
+                )?;
+                // `raw_tx` drops immediately at end of loop iteration.
             }
         }
 
@@ -1982,21 +2307,29 @@ mod tests {
     use tonic::codegen::{Service, http, tokio_stream};
     use tonic::server::{Grpc, NamedService, ServerStreamingService, UnaryService};
     use tonic::{Request, Response, Status};
-    use zcash_client_backend::proto::compact_formats::CompactBlock;
+    use zcash_client_backend::proto::compact_formats::{CompactBlock, CompactTx};
     use zcash_client_backend::proto::service::{
         BlockId, BlockRange, ChainSpec, Empty, LightdInfo, RawTransaction,
-        TransparentAddressBlockFilter,
+        TransparentAddressBlockFilter, TxFilter,
     };
+    use zcash_keys::encoding::AddressCodec;
     use zcash_keys::keys::UnifiedIncomingViewingKey;
     use zcash_primitives::transaction::{TransactionData, TxVersion};
     use zcash_protocol::consensus::{BlockHeight, BranchId};
+    use zcash_protocol::value::Zatoshis;
+    use zcash_transparent::address::{Script, TransparentAddress};
+    use zcash_transparent::bundle::{Authorized, Bundle as TransparentBundle, TxOut};
 
     use super::{
-        CompactChunkStreamValidator, DEFAULT_SCAN_CHUNK_SIZE, GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE,
-        GRPC_MAX_RAW_TX_DECODING_SIZE, MAX_COMPACT_CHUNK_BYTES_MAX, MAX_COMPACT_CHUNK_BYTES_MIN,
-        PlaintextHttpOutcome, PlaintextHttpPolicy, ScanError, build_grpc_endpoint,
-        classify_plaintext_http_policy, connect_and_validate_zaino, enforce_plaintext_http_policy,
-        estimate_compact_block_bytes, max_compact_chunk_bytes, scan_zaino,
+        CompactChunkOutcome, CompactChunkStreamValidator, DEFAULT_SCAN_CHUNK_SIZE, DetectedPayment,
+        DetectedPool, GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS, GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE,
+        GRPC_MAX_RAW_TX_DECODING_SIZE, GRPC_TADDR_STREAM_TIMEOUT_SECS, MAX_COMPACT_CHUNK_BYTES_MAX,
+        MAX_COMPACT_CHUNK_BYTES_MIN, MAX_TADDR_STREAM_BYTES_PER_ADDRESS,
+        MAX_TADDR_STREAM_TXS_PER_ADDRESS, MAX_TRANSPARENT_DERIVED_ADDRESSES, MemoStatus,
+        PlaintextHttpOutcome, PlaintextHttpPolicy, ScanError, TransparentAddressStreamValidator,
+        apply_full_transaction_memos, build_grpc_endpoint, classify_plaintext_http_policy,
+        connect_and_validate_zaino, enforce_plaintext_http_policy, estimate_compact_block_bytes,
+        get_transaction_with_retry, max_compact_chunk_bytes, process_compact_block, scan_zaino,
         transparent_query_start_height, validate_lightd_info,
     };
     use crate::keys::derive_transparent_address_batch;
@@ -2019,6 +2352,80 @@ mod tests {
         fork_from_height: Arc<AtomicU64>,
         fail_block_range_at_or_above: Arc<AtomicU64>,
         stream_anomaly_mode: Arc<AtomicU64>,
+        taddr_anomaly_mode: Arc<AtomicU64>,
+        get_tx_calls: Arc<AtomicU64>,
+        mock_get_tx_bytes: Arc<Vec<u8>>,
+        mock_get_tx_height: Arc<AtomicU64>,
+    }
+
+    impl Default for MockStreamerState {
+        fn default() -> Self {
+            Self {
+                tip_height: Arc::new(AtomicU64::new(0)),
+                active_addresses: Arc::new(HashSet::new()),
+                dummy_tx_bytes: Arc::new(Vec::new()),
+                taddr_requests_total: Arc::new(AtomicU64::new(0)),
+                taddr_historical_requests: Arc::new(AtomicU64::new(0)),
+                taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
+                fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
+                block_range_calls: Arc::new(AtomicU64::new(0)),
+                fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
+                fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
+                stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
+                taddr_anomaly_mode: Arc::new(AtomicU64::new(0)),
+                get_tx_calls: Arc::new(AtomicU64::new(0)),
+                mock_get_tx_bytes: Arc::new(Vec::new()),
+                mock_get_tx_height: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    fn build_minimal_v5_tx_bytes(height: u32, lock_time: u32) -> (Vec<u8>, [u8; 32], String) {
+        let tx_data = TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::for_height(&CliNetwork::Regtest, BlockHeight::from_u32(height)),
+            lock_time,
+            BlockHeight::from_u32(0),
+            None,
+            None,
+            None,
+            None,
+        );
+        let tx = tx_data
+            .expect("build minimal v5 tx")
+            .freeze()
+            .expect("freeze minimal v5 tx");
+        let txid = tx.txid();
+        let mut bytes = Vec::new();
+        tx.write(&mut bytes).expect("serialize minimal v5 tx");
+        (bytes, *txid.as_ref(), txid.to_string())
+    }
+
+    fn build_taddr_payment_tx_bytes(encoded_addr: &str, amount_zat: u64, height: u32) -> Vec<u8> {
+        let addr = TransparentAddress::decode(&CliNetwork::Regtest, encoded_addr)
+            .expect("decode regtest transparent address");
+        let tx_out = TxOut::new(
+            Zatoshis::from_u64(amount_zat).expect("valid zatoshis"),
+            Script::from(addr.script()),
+        );
+        let t_bundle = TransparentBundle::from_legacy_parts(Vec::new(), vec![tx_out], Authorized);
+        let tx_data = TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::for_height(&CliNetwork::Regtest, BlockHeight::from_u32(height)),
+            0,
+            BlockHeight::from_u32(0),
+            Some(t_bundle),
+            None,
+            None,
+            None,
+        );
+        let tx = tx_data
+            .expect("build transparent payment tx")
+            .freeze()
+            .expect("freeze transparent payment tx");
+        let mut bytes = Vec::new();
+        tx.write(&mut bytes).expect("serialize taddr payment tx");
+        bytes
     }
 
     impl MockStreamerState {
@@ -2183,10 +2590,24 @@ mod tests {
                         .fetch_add(1, Ordering::Relaxed);
                 }
 
+                let taddr_anomaly = state.taddr_anomaly_mode.load(Ordering::Relaxed);
                 // Every active address has a historical tx at block height 50.
-                let txs = if state.active_addresses.contains(&filter.address) && start_h <= 50 {
+                let txs = if taddr_anomaly == 1 && state.active_addresses.contains(&filter.address)
+                {
+                    // Malicious empty raw transaction bytes at height 1.
+                    vec![Ok(RawTransaction {
+                        data: Vec::new(),
+                        height: 1,
+                    })]
+                } else if taddr_anomaly == 2 && state.active_addresses.contains(&filter.address) {
+                    // Unrelated valid transaction that does NOT pay to `filter.address`.
                     vec![Ok(RawTransaction {
                         data: (*state.dummy_tx_bytes).clone(),
+                        height: 50,
+                    })]
+                } else if state.active_addresses.contains(&filter.address) && start_h <= 50 {
+                    vec![Ok(RawTransaction {
+                        data: build_taddr_payment_tx_bytes(&filter.address, 100_000, 50),
                         height: 50,
                     })]
                 } else {
@@ -2194,6 +2615,23 @@ mod tests {
                 };
                 let stream: Self::ResponseStream = Box::pin(tokio_stream::iter(txs));
                 Ok(Response::new(stream))
+            })
+        }
+    }
+
+    struct GetTxSvc(MockStreamerState);
+    impl UnaryService<TxFilter> for GetTxSvc {
+        type Response = RawTransaction;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
+        fn call(&mut self, _req: Request<TxFilter>) -> Self::Future {
+            let state = self.0.clone();
+            Box::pin(async move {
+                state.get_tx_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Response::new(RawTransaction {
+                    data: (*state.mock_get_tx_bytes).clone(),
+                    height: state.mock_get_tx_height.load(Ordering::Relaxed),
+                }))
             })
         }
     }
@@ -2232,6 +2670,10 @@ mod tests {
                         Ok(grpc.server_streaming(GetTaddrTxsSvc(state), req).await)
                     })
                 }
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction" => Box::pin(async move {
+                    let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(GetTxSvc(state), req).await)
+                }),
                 _ => Box::pin(async move {
                     Ok(Status::unimplemented("unimplemented mock RPC").into_http())
                 }),
@@ -2275,14 +2717,7 @@ mod tests {
             tip_height: Arc::new(AtomicU64::new(100)),
             active_addresses: Arc::new(active_addresses),
             dummy_tx_bytes: Arc::new(dummy_tx_bytes),
-            taddr_requests_total: Arc::new(AtomicU64::new(0)),
-            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
-            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
-            fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
-            block_range_calls: Arc::new(AtomicU64::new(0)),
-            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
-            fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
-            stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
+            ..Default::default()
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2394,17 +2829,9 @@ mod tests {
 
         let state = MockStreamerState {
             tip_height: Arc::new(AtomicU64::new(100)),
-            active_addresses: Arc::new(HashSet::new()),
-            dummy_tx_bytes: Arc::new(Vec::new()),
-            taddr_requests_total: Arc::new(AtomicU64::new(0)),
-            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
-            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
             // Force first GetBlockRange attempt to fail transiently (Unavailable) and verify retry succeeds!
             fail_first_block_range_calls: Arc::new(AtomicU64::new(1)),
-            block_range_calls: Arc::new(AtomicU64::new(0)),
-            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
-            fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
-            stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
+            ..Default::default()
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2497,16 +2924,7 @@ mod tests {
 
         let state = MockStreamerState {
             tip_height: Arc::new(AtomicU64::new(60)),
-            active_addresses: Arc::new(HashSet::new()),
-            dummy_tx_bytes: Arc::new(Vec::new()),
-            taddr_requests_total: Arc::new(AtomicU64::new(0)),
-            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
-            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
-            fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
-            block_range_calls: Arc::new(AtomicU64::new(0)),
-            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
-            fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
-            stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
+            ..Default::default()
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2681,15 +3099,9 @@ mod tests {
             tip_height: Arc::new(AtomicU64::new(60)),
             active_addresses: Arc::new(active_addresses),
             dummy_tx_bytes: Arc::new(dummy_tx_bytes),
-            taddr_requests_total: Arc::new(AtomicU64::new(0)),
-            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
-            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
-            fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
-            block_range_calls: Arc::new(AtomicU64::new(0)),
-            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
             // Let chunk 1 (1..=20) succeed and fail chunk 2 (21..=40).
             fail_block_range_at_or_above: Arc::new(AtomicU64::new(21)),
-            stream_anomaly_mode: Arc::new(AtomicU64::new(0)),
+            ..Default::default()
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2917,17 +3329,9 @@ mod tests {
 
         let state = MockStreamerState {
             tip_height: Arc::new(AtomicU64::new(5)),
-            active_addresses: Arc::new(HashSet::new()),
-            dummy_tx_bytes: Arc::new(Vec::new()),
-            taddr_requests_total: Arc::new(AtomicU64::new(0)),
-            taddr_historical_requests: Arc::new(AtomicU64::new(0)),
-            taddr_incremental_requests: Arc::new(AtomicU64::new(0)),
-            fail_first_block_range_calls: Arc::new(AtomicU64::new(0)),
-            block_range_calls: Arc::new(AtomicU64::new(0)),
-            fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
-            fail_block_range_at_or_above: Arc::new(AtomicU64::new(u64::MAX)),
             // Mode 1: emit blocks 1..=2 then transient Unavailable on attempt 1, succeed on attempt 2.
             stream_anomaly_mode: Arc::new(AtomicU64::new(1)),
+            ..Default::default()
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -3148,6 +3552,374 @@ mod tests {
             let rendered = err.to_string();
             assert!(!rendered.contains("secretuser"));
             assert!(!rendered.contains("secretpass"));
+        }
+    }
+
+    fn synthetic_shielded_payment(txid: String, height: u64) -> DetectedPayment {
+        DetectedPayment {
+            network: "regtest",
+            txid,
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 100_000,
+            block_height: height,
+            detected: true,
+            sender_identified: false,
+            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            limitations: "Synthetic shielded test payment.",
+            memo_status: MemoStatus::NotFetched,
+            memo_text: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn f1_get_transaction_memo_rejects_txid_substitution_without_retry() {
+        let (_expected_bytes, expected_raw_txid, expected_txid_str) =
+            build_minimal_v5_tx_bytes(50, 0);
+        let (substituted_bytes, _sub_raw_txid, sub_txid_str) = build_minimal_v5_tx_bytes(50, 1);
+        assert_ne!(expected_txid_str, sub_txid_str);
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(60)),
+            mock_get_tx_bytes: Arc::new(substituted_bytes),
+            mock_get_tx_height: Arc::new(AtomicU64::new(50)),
+            ..Default::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock gRPC port");
+        let addr = listener.local_addr().expect("mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let (mut client, _tip, _init) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect to mock gRPC");
+        let grpc_counter = AtomicU64::new(0);
+        let raw_tx = get_transaction_with_retry(&mut client, expected_raw_txid, &grpc_counter)
+            .await
+            .expect("mock GetTransaction returns substituted tx");
+        assert_eq!(state.get_tx_calls.load(Ordering::Relaxed), 1);
+
+        let mut payments = vec![synthetic_shielded_payment(expected_txid_str.clone(), 50)];
+        let err = apply_full_transaction_memos(
+            expected_raw_txid,
+            &raw_tx,
+            CliNetwork::Regtest,
+            None,
+            None,
+            &[0],
+            &mut payments,
+        )
+        .expect_err("substituted txid must be rejected immediately");
+
+        assert!(matches!(
+            err,
+            ScanError::TransactionMismatch {
+                ref expected_txid,
+                ref actual_txid,
+            } if expected_txid == &expected_txid_str && actual_txid == &sub_txid_str
+        ));
+        assert_eq!(
+            state.get_tx_calls.load(Ordering::Relaxed),
+            1,
+            "txid mismatch must not trigger retries"
+        );
+        assert_eq!(payments[0].memo_status, MemoStatus::NotFetched);
+        assert_eq!(payments[0].memo_text, None);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn f1_get_transaction_memo_rejects_nonzero_height_mismatch_without_retry() {
+        let (tx_bytes, raw_txid, txid_str) = build_minimal_v5_tx_bytes(50, 0);
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            mock_get_tx_bytes: Arc::new(tx_bytes),
+            // Non-zero height 99 disagrees with expected height 50.
+            mock_get_tx_height: Arc::new(AtomicU64::new(99)),
+            ..Default::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock gRPC port");
+        let addr = listener.local_addr().expect("mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let (mut client, _tip, _init) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect to mock gRPC");
+        let grpc_counter = AtomicU64::new(0);
+        let raw_tx = get_transaction_with_retry(&mut client, raw_txid, &grpc_counter)
+            .await
+            .expect("mock GetTransaction returns mismatched height");
+
+        let mut payments = vec![synthetic_shielded_payment(txid_str.clone(), 50)];
+        let err = apply_full_transaction_memos(
+            raw_txid,
+            &raw_tx,
+            CliNetwork::Regtest,
+            None,
+            None,
+            &[0],
+            &mut payments,
+        )
+        .expect_err("non-zero height mismatch must be rejected");
+
+        assert!(matches!(
+            err,
+            ScanError::TransactionHeightMismatch {
+                ref txid,
+                expected_height: 50,
+                actual_height: 99,
+            } if txid == &txid_str
+        ));
+        assert_eq!(state.get_tx_calls.load(Ordering::Relaxed), 1);
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn f1_apply_full_transaction_memos_fails_closed_when_full_decrypt_returns_none() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+        let prepared_sapling = uivk.sapling().as_ref().map(|ivk| ivk.prepare());
+        let (tx_bytes, raw_txid, txid_str) = build_minimal_v5_tx_bytes(50, 0);
+        let raw_tx = RawTransaction {
+            data: tx_bytes,
+            height: 0, // Height 0 (omitted) is allowed by protocol.
+        };
+
+        // Matching txid with missing/undecryptable output must fail closed instead of staying NotFetched.
+        let mut payments = vec![synthetic_shielded_payment(txid_str.clone(), 50)];
+        let err = apply_full_transaction_memos(
+            raw_txid,
+            &raw_tx,
+            CliNetwork::Regtest,
+            prepared_sapling.as_ref(),
+            None,
+            &[0],
+            &mut payments,
+        )
+        .expect_err("failed full note decryption must return an explicit error");
+
+        assert!(matches!(
+            err,
+            ScanError::MemoDecryptionFailed {
+                block_height: 50,
+                ref txid,
+                pool: "sapling",
+                output_index: 0,
+            } if txid == &txid_str
+        ));
+        assert_eq!(payments[0].memo_status, MemoStatus::NotFetched);
+    }
+
+    #[tokio::test]
+    async fn f2_transparent_stream_rejects_empty_and_ignores_unrelated_tx_without_advancing_gap() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+        let derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 20)
+            .expect("derive first transparent batch");
+        // Mark index 0 as targeted by the malicious mock server.
+        let mut active_addresses = HashSet::new();
+        active_addresses.insert(derived[0].encoded.clone());
+        // Prepare an unrelated valid transaction paying to a completely different address (index 19).
+        let unrelated_tx_bytes = build_taddr_payment_tx_bytes(&derived[19].encoded, 50_000, 50);
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(60)),
+            active_addresses: Arc::new(active_addresses),
+            dummy_tx_bytes: Arc::new(unrelated_tx_bytes),
+            // Mode 1: return empty malformed { height: 1, data: [] } for index 0.
+            taddr_anomaly_mode: Arc::new(AtomicU64::new(1)),
+            ..Default::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock gRPC port");
+        let addr = listener.local_addr().expect("mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+
+        // 1. Empty raw_tx at height 1 must fail closed without advancing max_used_transparent_index.
+        let (mut client1, tip1, init1) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 10, false)
+                .await
+                .expect("connect");
+        let err = scan_zaino(
+            &mut store,
+            &mut client1,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            10,
+            tip1,
+            20,
+            10,
+            DEFAULT_SCAN_CHUNK_SIZE,
+            false,
+            false,
+            init1,
+        )
+        .await
+        .expect_err("empty raw_tx in transparent stream must fail closed");
+        assert!(matches!(
+            err,
+            ScanError::MalformedRawTransaction {
+                block_height: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .max_used_transparent_index,
+            None
+        );
+
+        // 2. Unrelated valid tx (not paying to queried index 0) must NOT advance gap or max_used_transparent_index.
+        state.taddr_anomaly_mode.store(2, Ordering::Relaxed);
+        let (mut client2, tip2, init2) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("reconnect");
+        let out = scan_zaino(
+            &mut store,
+            &mut client2,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip2,
+            20,
+            10,
+            DEFAULT_SCAN_CHUNK_SIZE,
+            false,
+            false,
+            init2,
+        )
+        .await
+        .expect("unrelated valid tx must be ignored safely");
+        assert_eq!(out.transparent_addresses_scanned, 20);
+        assert_eq!(out.max_used_transparent_index, None);
+        assert!(out.payments.is_empty());
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .max_used_transparent_index,
+            None
+        );
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn f2_transparent_stream_validator_enforces_tx_count_and_byte_limits() {
+        // 1. Transaction count cap.
+        let mut v_count = TransparentAddressStreamValidator::new(2, 1024);
+        let small = RawTransaction {
+            data: vec![0xAA; 16],
+            height: 10,
+        };
+        v_count.validate_tx(&small).expect("tx 1 within cap");
+        v_count.validate_tx(&small).expect("tx 2 within cap");
+        assert!(matches!(
+            v_count.validate_tx(&small),
+            Err(ScanError::TaddrStreamLimitExceeded { ref detail })
+                if detail.contains("more than 2 transactions")
+        ));
+
+        // 2. Cumulative byte budget cap.
+        let mut v_bytes = TransparentAddressStreamValidator::new(10, 50);
+        let chunk = RawTransaction {
+            data: vec![0xBB; 30],
+            height: 10,
+        };
+        v_bytes.validate_tx(&chunk).expect("first 30 bytes fit");
+        assert!(matches!(
+            v_bytes.validate_tx(&chunk),
+            Err(ScanError::TaddrStreamLimitExceeded { ref detail })
+                if detail.contains("50 byte budget")
+        ));
+
+        // 3. Sanity check production constants (also ensures F3 stream deadlines > 60s unary timeout).
+        const {
+            assert!(MAX_TADDR_STREAM_TXS_PER_ADDRESS >= 10_000);
+            assert!(MAX_TADDR_STREAM_BYTES_PER_ADDRESS >= 64 * 1024 * 1024);
+            assert!(MAX_TRANSPARENT_DERIVED_ADDRESSES >= 220);
+            assert!(GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS > super::GRPC_REQUEST_TIMEOUT_SECS);
+            assert!(GRPC_TADDR_STREAM_TIMEOUT_SECS > super::GRPC_REQUEST_TIMEOUT_SECS);
+        }
+    }
+
+    #[test]
+    fn f4_process_compact_block_fails_closed_on_malformed_txid_length() {
+        let prior_seen = HashSet::new();
+        for bad_txid in [vec![], vec![0xAB; 31]] {
+            let block = CompactBlock {
+                height: 100,
+                hash: vec![0x42; 32],
+                vtx: vec![CompactTx {
+                    txid: bad_txid,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut outcome = CompactChunkOutcome::default();
+            let err = process_compact_block(
+                &block,
+                CliNetwork::Regtest,
+                100,
+                100,
+                100,
+                None,
+                None,
+                false,
+                &prior_seen,
+                &mut outcome,
+            )
+            .expect_err("CompactTx with non-32-byte txid must fail closed");
+            assert!(matches!(
+                err,
+                ScanError::MalformedCompactData {
+                    block_height: 100,
+                    pool: "compact_tx",
+                }
+            ));
         }
     }
 
