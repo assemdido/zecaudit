@@ -29,7 +29,7 @@ use zcash_protocol::consensus::{
 use zcash_protocol::memo::Memo;
 use zcash_transparent::address::TransparentAddress;
 
-use crate::keys::{KeyError, derive_transparent_address_batch};
+use crate::keys::{KeyError, MAX_GAP_LIMIT, derive_transparent_address_batch};
 use crate::network::CliNetwork;
 use crate::store::{AuditStore, RollbackCounts, StoreError};
 
@@ -49,7 +49,7 @@ pub const MAX_COMPACT_CHUNK_BYTES_PER_BLOCK: usize = 2 * 1024 * 1024;
 pub const MAX_COMPACT_CHUNK_BYTES_MAX: usize = 512 * 1024 * 1024;
 pub const MAX_TADDR_STREAM_TXS_PER_ADDRESS: usize = 100_000;
 pub const MAX_TADDR_STREAM_BYTES_PER_ADDRESS: usize = 512 * 1024 * 1024;
-pub const MAX_TRANSPARENT_DERIVED_ADDRESSES: u32 = 10_000;
+pub const MAX_TRANSPARENT_DERIVED_ADDRESSES: u32 = MAX_GAP_LIMIT;
 const GRPC_MAX_ATTEMPTS: usize = 3;
 
 pub const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
@@ -152,12 +152,26 @@ pub fn parse_decrypted_memo(raw_memo: &[u8; 512]) -> (MemoStatus, Option<String>
     }
 }
 
+/// Returns `true` for invisible Unicode format, BOM, zero-width, soft-hyphen, and Bidi control
+/// characters that can spoof displayed text or bypass naive CSV formula-injection checks.
+pub(crate) fn is_invisible_format_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{FEFF}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{061C}'
+            | '\u{00AD}'
+    )
+}
+
 fn sanitize_memo_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         if matches!(ch, '\n' | '\r' | '\t') {
             out.push(' ');
-        } else if !ch.is_control() {
+        } else if !ch.is_control() && !is_invisible_format_or_bidi(ch) {
             out.push(ch);
         }
     }
@@ -335,7 +349,7 @@ impl fmt::Display for ScanError {
             ScanError::InvalidGapLimit(g) => {
                 write!(
                     f,
-                    "transparent gap limit must be at least {DEFAULT_TRANSPARENT_GAP_LIMIT}, got {g}"
+                    "transparent gap limit must be between {DEFAULT_TRANSPARENT_GAP_LIMIT} and {MAX_GAP_LIMIT}, got {g}"
                 )
             }
             ScanError::InvalidChunkSize => write!(f, "--chunk-size must be at least 1"),
@@ -1851,6 +1865,14 @@ pub(crate) fn compute_next_pending_rollback_height(
     }
 }
 
+/// Validates that `gap_limit` stays within `[DEFAULT_TRANSPARENT_GAP_LIMIT, MAX_GAP_LIMIT]`.
+pub fn validate_gap_limit(gap_limit: u32) -> Result<(), ScanError> {
+    if !(DEFAULT_TRANSPARENT_GAP_LIMIT..=MAX_GAP_LIMIT).contains(&gap_limit) {
+        return Err(ScanError::InvalidGapLimit(gap_limit));
+    }
+    Ok(())
+}
+
 /// Scans Zaino gRPC locally in bounded block chunks (`chunk_size`) using the provided UIVK across
 /// Transparent, Sapling, Orchard, and Ironwood. Persists each chunk atomically to SQLite, performs
 /// pre-scan deep reorg checkpoint verification, dynamic gap-limit transparent discovery, unified
@@ -1872,9 +1894,7 @@ pub async fn scan_zaino(
     allow_gap: bool,
     initial_grpc_requests: u64,
 ) -> Result<ScanOutput, ScanError> {
-    if gap_limit < DEFAULT_TRANSPARENT_GAP_LIMIT {
-        return Err(ScanError::InvalidGapLimit(gap_limit));
-    }
+    validate_gap_limit(gap_limit)?;
     if chunk_size == 0 {
         return Err(ScanError::InvalidChunkSize);
     }
@@ -2387,16 +2407,18 @@ mod tests {
     use zcash_transparent::bundle::{Authorized, Bundle as TransparentBundle, TxOut};
 
     use super::{
-        CompactChunkOutcome, CompactChunkStreamValidator, DEFAULT_SCAN_CHUNK_SIZE, DetectedPayment,
-        DetectedPool, GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS, GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE,
+        CompactChunkOutcome, CompactChunkStreamValidator, DEFAULT_SCAN_CHUNK_SIZE,
+        DEFAULT_TRANSPARENT_GAP_LIMIT, DetectedPayment, DetectedPool,
+        GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS, GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE,
         GRPC_MAX_RAW_TX_DECODING_SIZE, GRPC_TADDR_STREAM_TIMEOUT_SECS, MAX_COMPACT_CHUNK_BYTES_MAX,
-        MAX_COMPACT_CHUNK_BYTES_MIN, MAX_TADDR_STREAM_BYTES_PER_ADDRESS,
+        MAX_COMPACT_CHUNK_BYTES_MIN, MAX_GAP_LIMIT, MAX_TADDR_STREAM_BYTES_PER_ADDRESS,
         MAX_TADDR_STREAM_TXS_PER_ADDRESS, MAX_TRANSPARENT_DERIVED_ADDRESSES, MemoStatus,
         PlaintextHttpOutcome, PlaintextHttpPolicy, ScanError, TransparentAddressStreamValidator,
         apply_full_transaction_memos, build_grpc_endpoint, classify_plaintext_http_policy,
         compute_next_pending_rollback_height, connect_and_validate_zaino,
         enforce_plaintext_http_policy, estimate_compact_block_bytes, get_transaction_with_retry,
-        max_compact_chunk_bytes, process_compact_block, scan_zaino, transparent_query_start_height,
+        is_invisible_format_or_bidi, max_compact_chunk_bytes, process_compact_block,
+        sanitize_memo_text, scan_zaino, transparent_query_start_height, validate_gap_limit,
         validate_lightd_info,
     };
     use crate::keys::derive_transparent_address_batch;
@@ -4070,6 +4092,32 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn f13_sanitize_memo_text_strips_invisible_format_and_bidi_chars() {
+        let raw = "\u{FEFF}Hello\u{200B} \u{202E}world\u{200E}\u{2060}\u{061C}\u{00AD}!\tline2";
+        assert_eq!(sanitize_memo_text(raw), "Hello world! line2");
+        assert!(is_invisible_format_or_bidi('\u{FEFF}'));
+        assert!(is_invisible_format_or_bidi('\u{200B}'));
+        assert!(is_invisible_format_or_bidi('\u{202E}'));
+        assert!(is_invisible_format_or_bidi('\u{2066}'));
+        assert!(!is_invisible_format_or_bidi('A'));
+    }
+
+    #[test]
+    fn f19_validate_gap_limit_enforces_upper_and_lower_bounds() {
+        assert!(validate_gap_limit(DEFAULT_TRANSPARENT_GAP_LIMIT).is_ok());
+        assert!(validate_gap_limit(MAX_GAP_LIMIT).is_ok());
+        assert!(matches!(
+            validate_gap_limit(DEFAULT_TRANSPARENT_GAP_LIMIT - 1),
+            Err(ScanError::InvalidGapLimit(19))
+        ));
+        let over = MAX_GAP_LIMIT + 1;
+        assert!(matches!(
+            validate_gap_limit(over),
+            Err(ScanError::InvalidGapLimit(v)) if v == over
+        ));
     }
 
     #[tokio::test]

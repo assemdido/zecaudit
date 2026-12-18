@@ -1,6 +1,6 @@
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,16 +12,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::keys::warn_if_permissive_key_file;
+use crate::keys::MAX_KEY_FILE_BYTES;
 use crate::scanner::{
     CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPool, MemoStatus,
-    PoolSummary, derive_verification_and_risk, format_zat_as_zec,
+    PoolSummary, derive_verification_and_risk, format_zat_as_zec, is_invisible_format_or_bidi,
 };
 use crate::store::{AuditStore, StoreError, StoredDonation};
 
 pub const REPORT_SCHEMA_VERSION: &str = "1.0.0";
 pub const SIGNATURE_ALGORITHM: &str = "Ed25519";
 pub const DEFAULT_MIN_CONFIRMATIONS: u64 = 1;
+pub const MAX_REPORT_JSON_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_REPORT_CSV_BYTES: u64 = 512 * 1024 * 1024;
+const CSV_HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +180,11 @@ pub enum ReportError {
     Store(StoreError),
     NoScanRunsFound,
     SigningKeyNotFound(String),
+    SymlinkNotAllowed(String),
+    NotRegularFile(String),
+    KeyFileTooLarge { max_bytes: u64 },
+    ReportFileTooLarge { max_bytes: u64 },
+    CsvFileTooLarge { max_bytes: u64 },
     KeyIoFailed,
     InvalidSigningKey,
     OutDirCreateFailed(String),
@@ -191,6 +199,7 @@ pub enum ReportError {
     InvalidPublicKey,
     InvalidExpectedPublicKey,
     PublicKeyMismatch { expected: String, actual: String },
+    KeyFingerprintMismatch { expected: String, claimed: String },
     InvalidSignatureEncoding,
     SignatureVerificationFailed,
     CsvEncodeFailed(String),
@@ -216,6 +225,30 @@ impl fmt::Display for ReportError {
             }
             ReportError::SigningKeyNotFound(path) => {
                 write!(f, "Ed25519 signing key file not found at '{path}'")
+            }
+            ReportError::SymlinkNotAllowed(path) => {
+                write!(f, "refusing to operate on symlink path '{path}'")
+            }
+            ReportError::NotRegularFile(path) => {
+                write!(f, "path '{path}' is not a regular file")
+            }
+            ReportError::KeyFileTooLarge { max_bytes } => {
+                write!(
+                    f,
+                    "key file exceeds maximum allowed size of {max_bytes} bytes"
+                )
+            }
+            ReportError::ReportFileTooLarge { max_bytes } => {
+                write!(
+                    f,
+                    "audit report JSON exceeds maximum allowed size of {max_bytes} bytes"
+                )
+            }
+            ReportError::CsvFileTooLarge { max_bytes } => {
+                write!(
+                    f,
+                    "CSV report file exceeds maximum allowed size of {max_bytes} bytes"
+                )
             }
             ReportError::KeyIoFailed => {
                 write!(f, "failed to read or write Ed25519 signing key file")
@@ -277,6 +310,12 @@ impl fmt::Display for ReportError {
                     "Ed25519 public key mismatch: expected '{expected}', but report was signed by '{actual}'"
                 )
             }
+            ReportError::KeyFingerprintMismatch { expected, claimed } => {
+                write!(
+                    f,
+                    "signing_key_fingerprint mismatch: metadata claims '{claimed}', but Ed25519 public key fingerprint is '{expected}'"
+                )
+            }
             ReportError::InvalidSignatureEncoding => {
                 write!(f, "invalid Ed25519 signature encoding in report")
             }
@@ -294,16 +333,61 @@ impl fmt::Display for ReportError {
     }
 }
 
+/// Reads a secret key file with symlink rejection, regular-file validation, permissive-mode
+/// warning on Unix (inspected on the open handle), and strict byte bounds into `Zeroizing<String>`.
+pub(crate) fn read_secret_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Zeroizing<String>, ReportError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ReportError::SymlinkNotAllowed(path.display().to_string()));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ReportError::SigningKeyNotFound(path.display().to_string()));
+        }
+        Err(_) => return Err(ReportError::KeyIoFailed),
+    }
+
+    let file = File::open(path).map_err(|_| ReportError::KeyIoFailed)?;
+    let meta = file.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+    if !meta.is_file() {
+        return Err(ReportError::NotRegularFile(path.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            eprintln!(
+                "warning: Ed25519 signing key file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect key material",
+                path.display()
+            );
+        }
+    }
+
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| ReportError::KeyIoFailed)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(ReportError::KeyFileTooLarge { max_bytes });
+    }
+    let raw_bytes = std::mem::take(&mut *buf);
+    match String::from_utf8(raw_bytes) {
+        Ok(s) => Ok(Zeroizing::new(s)),
+        Err(err) => {
+            let _zeroed = Zeroizing::new(err.into_bytes());
+            Err(ReportError::InvalidSigningKey)
+        }
+    }
+}
+
 /// Loads an existing Ed25519 signing key from `key_file`, zeroizing intermediate secret buffers.
 /// Never prints or includes raw private key bytes in errors or logs.
 pub fn load_existing_signing_key(key_file: &Path) -> Result<SigningKey, ReportError> {
-    if !key_file.exists() {
-        return Err(ReportError::SigningKeyNotFound(
-            key_file.display().to_string(),
-        ));
-    }
-    warn_if_permissive_key_file(key_file, "Ed25519 signing key");
-    let raw = Zeroizing::new(fs::read_to_string(key_file).map_err(|_| ReportError::KeyIoFailed)?);
+    let raw = read_secret_file_bounded(key_file, MAX_KEY_FILE_BYTES)?;
     let decoded =
         Zeroizing::new(hex::decode(raw.trim()).map_err(|_| ReportError::InvalidSigningKey)?);
     if decoded.len() != 32 {
@@ -318,16 +402,26 @@ pub fn load_existing_signing_key(key_file: &Path) -> Result<SigningKey, ReportEr
 /// All intermediate private key material is wrapped in `Zeroizing` and cleared on drop.
 /// Never prints or includes raw private key bytes in errors or logs.
 pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool), ReportError> {
-    if key_file.exists() {
-        return Ok((load_existing_signing_key(key_file)?, false));
+    match fs::symlink_metadata(key_file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ReportError::SymlinkNotAllowed(
+                key_file.display().to_string(),
+            ));
+        }
+        Ok(_) => return Ok((load_existing_signing_key(key_file)?, false)),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(ReportError::KeyIoFailed);
+        }
+        Err(_) => {}
     }
 
     if let Some(parent) = key_file.parent()
         && !parent.as_os_str().is_empty()
     {
+        let parent_existed = parent.exists();
         fs::create_dir_all(parent).map_err(|_| ReportError::KeyIoFailed)?;
         #[cfg(unix)]
-        {
+        if !parent_existed {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
@@ -345,28 +439,36 @@ pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool
     }
 
     let mut file = opts.open(key_file).map_err(|_| ReportError::KeyIoFailed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| ReportError::KeyIoFailed)?;
+    }
     file.write_all(key_hex.as_bytes())
         .map_err(|_| ReportError::KeyIoFailed)?;
     file.sync_all().map_err(|_| ReportError::KeyIoFailed)?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(key_file, fs::Permissions::from_mode(0o600))
-            .map_err(|_| ReportError::KeyIoFailed)?;
-    }
-
     Ok((signing_key, true))
 }
 
-/// Extracts the Ed25519 public key (hex) from `key_file` and writes it to `out_path` for
-/// independent out-of-band distribution and `--expected-pubkey` verification pinning.
+/// Extracts the Ed25519 public key (hex) from `key_file` and writes it atomically to `out_path`
+/// (with `0644` permissions on Unix) for independent out-of-band distribution and
+/// `--expected-pubkey` verification pinning.
 pub fn export_public_key(
     key_file: &Path,
     out_path: &Path,
 ) -> Result<PublicKeyExportResult, ReportError> {
     let signing_key = load_existing_signing_key(key_file)?;
     let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+    if let Ok(meta) = fs::symlink_metadata(out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ReportError::SymlinkNotAllowed(
+            out_path.display().to_string(),
+        ));
+    }
 
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -375,8 +477,7 @@ pub fn export_public_key(
     }
 
     let content = format!("{public_key_hex}\n");
-    fs::write(out_path, content.as_bytes())
-        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    write_file_atomic_with_mode(out_path, content.as_bytes(), 0o644)?;
 
     Ok(PublicKeyExportResult {
         public_key_path: out_path.display().to_string(),
@@ -582,13 +683,16 @@ fn pool_csv_name(pool: DetectedPool) -> &'static str {
     }
 }
 
-/// Neutralizes CSV formula injection (Excel/Calc/Sheets) for any cell whose first
-/// non-whitespace character is `=`, `+`, `-`, or `@`, or that starts with `\t` or `\r`.
+/// Neutralizes CSV formula injection (Excel/Calc/Sheets) for any cell whose first visible
+/// character (after skipping whitespace and invisible format/Bidi characters) is `=`, `+`, `-`,
+/// or `@`, or that starts with `=`, `+`, `-`, `@`, `\t`, `\r`, or `\n`.
 pub fn sanitize_csv_cell(value: &str) -> String {
     let first = value.chars().next();
-    let trimmed_first = value.trim_start().chars().next();
-    let dangerous = matches!(first, Some('=' | '+' | '-' | '@' | '\t' | '\r'))
-        || matches!(trimmed_first, Some('=' | '+' | '-' | '@'));
+    let first_visible = value
+        .chars()
+        .find(|c| !c.is_whitespace() && !is_invisible_format_or_bidi(*c));
+    let dangerous = matches!(first, Some('=' | '+' | '-' | '@' | '\t' | '\r' | '\n'))
+        || matches!(first_visible, Some('=' | '+' | '-' | '@'));
     if dangerous {
         format!("'{value}")
     } else {
@@ -682,10 +786,22 @@ fn is_world_writable_non_sticky(mode: u32) -> bool {
     (mode & 0o002) != 0 && (mode & 0o1000) == 0
 }
 
-/// Writes `bytes` to a sibling temporary file in the same directory (with `0600` permissions on
-/// Unix), calls `sync_all()`, and atomically renames it into place at `target`.
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+/// Normalizes bare filenames (whose `parent()` is `Some("")` or `None`) to `"."`.
+pub(crate) fn normalized_parent_dir(target: &Path) -> &Path {
+    match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Writes `bytes` to a sibling temporary file in the same directory (with `unix_mode` on Unix),
+/// calls `sync_all()`, and atomically renames it into place at `target`.
+fn write_file_atomic_with_mode(
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: u32,
+) -> Result<(), ReportError> {
+    let parent = normalized_parent_dir(target);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -693,11 +809,13 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
             && is_world_writable_non_sticky(meta.permissions().mode())
         {
             eprintln!(
-                "warning: report output directory '{}' is world-writable without the sticky bit; exported files are written with 0600 permissions, but a private directory (0700/0755) is recommended",
+                "warning: report output directory '{}' is world-writable without the sticky bit; exported files are written with {unix_mode:04o} permissions, but a private directory (0700/0755) is recommended",
                 parent.display()
             );
         }
     }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
 
     let file_name = target
         .file_name()
@@ -715,13 +833,13 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(unix_mode);
         }
         let mut f = opts.open(&tmp_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            f.set_permissions(fs::Permissions::from_mode(unix_mode))?;
         }
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -739,6 +857,21 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
     }
 
     Ok(())
+}
+
+/// Writes `bytes` atomically with `0600` permissions on Unix.
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
+    write_file_atomic_with_mode(target, bytes, 0o600)
+}
+
+/// Computes snapshot confirmations relative to `end_height`, returning `0` if a corrupted
+/// database row records `block_height > end_height`.
+pub(crate) fn compute_confirmations(block_height: u64, end_height: u64) -> u64 {
+    if block_height > end_height {
+        0
+    } else {
+        (end_height - block_height).saturating_add(1)
+    }
 }
 
 /// Builds and signs an audit report directly from an open `AuditStore`, returning
@@ -806,9 +939,7 @@ pub fn build_signed_report(
     let mut payments: Vec<ReportPayment> = Vec::with_capacity(stored_donations.len());
     let mut excluded_unconfirmed_count = 0usize;
     for donation in stored_donations {
-        let confirmations = cum_end
-            .saturating_sub(donation.block_height)
-            .saturating_add(1);
+        let confirmations = compute_confirmations(donation.block_height, cum_end);
         if confirmations < effective_min_conf {
             excluded_unconfirmed_count += 1;
             continue;
@@ -975,6 +1106,16 @@ pub fn verify_report_json(json_text: &str) -> Result<SignedAuditReport, ReportEr
     let verifying_key =
         VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ReportError::InvalidPublicKey)?;
 
+    if let Some(ref claimed_fp) = report.metadata.signing_key_fingerprint {
+        let actual_fp = signing_key_fingerprint(&verifying_key);
+        if claimed_fp != &actual_fp {
+            return Err(ReportError::KeyFingerprintMismatch {
+                expected: actual_fp,
+                claimed: claimed_fp.clone(),
+            });
+        }
+    }
+
     let sig_vec = hex::decode(&report.signature.signature_hex)
         .map_err(|_| ReportError::InvalidSignatureEncoding)?;
     let sig_bytes: [u8; 64] = sig_vec
@@ -989,9 +1130,85 @@ pub fn verify_report_json(json_text: &str) -> Result<SignedAuditReport, ReportEr
     Ok(report)
 }
 
+/// Reads an audit report JSON file with regular-file validation and a strict byte limit.
+pub(crate) fn read_report_json_bounded(path: &Path, max_bytes: u64) -> Result<String, ReportError> {
+    let file = File::open(path).map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ReportError::NotRegularFile(path.display().to_string()));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(ReportError::ReportFileTooLarge { max_bytes });
+    }
+    String::from_utf8(buf).map_err(|e| ReportError::ReadReportFailed(e.to_string()))
+}
+
+/// Reads an `--expected-pubkey` file with regular-file validation and a strict byte limit.
+pub(crate) fn read_expected_pubkey_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, ReportError> {
+    let file = File::open(path).map_err(|_| ReportError::InvalidExpectedPublicKey)?;
+    let meta = file
+        .metadata()
+        .map_err(|_| ReportError::InvalidExpectedPublicKey)?;
+    if !meta.is_file() {
+        return Err(ReportError::NotRegularFile(path.display().to_string()));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| ReportError::InvalidExpectedPublicKey)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(ReportError::KeyFileTooLarge { max_bytes });
+    }
+    String::from_utf8(buf).map_err(|_| ReportError::InvalidExpectedPublicKey)
+}
+
+/// Streams a file in fixed-size chunks to compute lowercase hex SHA-256 with O(1) memory,
+/// rejecting non-regular files and streams exceeding `max_bytes`.
+pub(crate) fn hash_file_sha256_streaming(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, ReportError> {
+    let mut file = File::open(path).map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ReportError::NotRegularFile(path.display().to_string()));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CSV_HASH_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_bytes {
+            return Err(ReportError::CsvFileTooLarge { max_bytes });
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    Ok(hex::encode(hasher.finalize()))
+}
+
 fn resolve_expected_pubkey(spec: &str) -> Result<String, ReportError> {
-    let raw = if Path::new(spec).is_file() {
-        fs::read_to_string(spec).map_err(|_| ReportError::InvalidExpectedPublicKey)?
+    let raw = if fs::metadata(spec).is_ok_and(|m| m.is_file()) {
+        read_expected_pubkey_file_bounded(Path::new(spec), MAX_KEY_FILE_BYTES)?
     } else {
         spec.to_string()
     };
@@ -1015,8 +1232,7 @@ pub fn verify_report_file(
     report_path: &Path,
     options: VerifyOptions<'_>,
 ) -> Result<SignedAuditReport, ReportError> {
-    let json_text = fs::read_to_string(report_path)
-        .map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
+    let json_text = read_report_json_bounded(report_path, MAX_REPORT_JSON_BYTES)?;
     let report = verify_report_json(&json_text)?;
 
     match options.expected_pubkey {
@@ -1051,9 +1267,7 @@ pub fn verify_report_file(
     };
 
     if let Some(csv_path) = csv_to_verify {
-        let csv_bytes =
-            fs::read(&csv_path).map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
-        let computed_csv_hash = sha256_hex(&csv_bytes);
+        let computed_csv_hash = hash_file_sha256_streaming(&csv_path, MAX_REPORT_CSV_BYTES)?;
         if computed_csv_hash != report.csv_sha256 {
             return Err(ReportError::CsvHashMismatch);
         }
@@ -2162,5 +2376,259 @@ mod tests {
         assert!(!is_world_writable_non_sticky(0o0775));
         assert!(!is_world_writable_non_sticky(0o1777));
         assert!(is_world_writable_non_sticky(0o0777));
+    }
+
+    #[test]
+    fn f11_bounded_report_readers_and_streaming_csv_hash() {
+        let dir = make_isolated_temp_dir("f11_bounded");
+
+        let json_path = dir.join("audit_report.json");
+        fs::write(&json_path, vec![b'{'; 128]).expect("write oversized json");
+        let err = read_report_json_bounded(&json_path, 64).expect_err("oversize json rejected");
+        assert!(matches!(
+            err,
+            ReportError::ReportFileTooLarge { max_bytes: 64 }
+        ));
+
+        let pk_path = dir.join("pub.hex");
+        fs::write(&pk_path, vec![b'a'; 128]).expect("write oversized pubkey");
+        let err =
+            read_expected_pubkey_file_bounded(&pk_path, 64).expect_err("oversize pubkey rejected");
+        assert!(matches!(
+            err,
+            ReportError::KeyFileTooLarge { max_bytes: 64 }
+        ));
+
+        let key_path = dir.join("signing.key");
+        fs::write(&key_path, vec![b'a'; 128]).expect("write oversized signing key");
+        let err = read_secret_file_bounded(&key_path, 64).expect_err("oversize key rejected");
+        assert!(matches!(
+            err,
+            ReportError::KeyFileTooLarge { max_bytes: 64 }
+        ));
+
+        let csv_path = dir.join("audit_report.csv");
+        let payload = vec![b'Z'; 150 * 1024 + 37];
+        fs::write(&csv_path, &payload).expect("write multi-chunk csv");
+        let expected = sha256_hex(&payload);
+        let actual = hash_file_sha256_streaming(&csv_path, 200 * 1024).expect("stream hash");
+        assert_eq!(actual, expected);
+
+        let err = hash_file_sha256_streaming(&csv_path, 64 * 1024)
+            .expect_err("oversize csv stream rejected");
+        assert!(matches!(
+            err,
+            ReportError::CsvFileTooLarge { max_bytes } if max_bytes == 64 * 1024
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f12_export_public_key_writes_0644_atomically_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = make_isolated_temp_dir("f12_export_pubkey");
+        let key_path = dir.join("signing.key");
+        let (sk, generated) = load_or_generate_signing_key(&key_path).expect("generate key");
+        assert!(generated);
+
+        let pub_path = dir.join("pub.hex");
+        let exported = export_public_key(&key_path, &pub_path).expect("export pubkey");
+        assert_eq!(
+            exported.public_key_hex,
+            hex::encode(sk.verifying_key().to_bytes())
+        );
+
+        let mode = fs::metadata(&pub_path)
+            .expect("stat pub.hex")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "pub.hex must have exact 0644 permissions");
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|n| n.contains(".tmp.")),
+            "no leftover .tmp. files may remain: {entries:?}"
+        );
+
+        let target = dir.join("target.txt");
+        let link = dir.join("link.hex");
+        symlink(&target, &link).expect("create symlink");
+        let err = export_public_key(&key_path, &link).expect_err("symlink dest must be rejected");
+        assert!(matches!(err, ReportError::SymlinkNotAllowed(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_f10b_sanitize_csv_cell_neutralizes_invisible_prefixes_and_newline() {
+        assert_eq!(
+            sanitize_csv_cell("\u{FEFF}=HYPERLINK(\"https://example.invalid\")"),
+            "'\u{FEFF}=HYPERLINK(\"https://example.invalid\")"
+        );
+        assert_eq!(sanitize_csv_cell("\u{200B}=CMD|test"), "'\u{200B}=CMD|test");
+        assert_eq!(sanitize_csv_cell("\u{202E}=1+1"), "'\u{202E}=1+1");
+        assert_eq!(sanitize_csv_cell("\n=1+1"), "'\n=1+1");
+        assert_eq!(sanitize_csv_cell("  \u{2066}+1"), "'  \u{2066}+1");
+        assert_eq!(sanitize_csv_cell("ordinary memo"), "ordinary memo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f14_signing_key_symlink_rejection_and_parent_mode_preservation() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
+
+        assert_eq!(
+            normalized_parent_dir(Path::new("audit_report.json")),
+            Path::new(".")
+        );
+
+        let base = make_isolated_temp_dir("f14_signing");
+
+        // Dangling symlink must be rejected before creation.
+        let dangling_target = base.join("does_not_exist.key");
+        let dangling_link = base.join("dangling.key");
+        symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+        let err =
+            load_or_generate_signing_key(&dangling_link).expect_err("dangling symlink rejected");
+        assert!(matches!(err, ReportError::SymlinkNotAllowed(_)));
+
+        // Pre-existing parent directory keeps its mode (0755).
+        let existing_parent = base.join("existing_parent");
+        fs::create_dir_all(&existing_parent).expect("create existing parent");
+        fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o755))
+            .expect("set parent 0755");
+        let key_in_existing = existing_parent.join("signing.key");
+        let (_, created) =
+            load_or_generate_signing_key(&key_in_existing).expect("create key in existing parent");
+        assert!(created);
+        assert_eq!(
+            fs::metadata(&existing_parent)
+                .expect("stat parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&key_in_existing)
+                .expect("stat key")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Newly created parent directory gets 0700 and key gets 0600.
+        let new_parent = base.join("new_private_parent");
+        let key_in_new = new_parent.join("signing.key");
+        let (_, created2) =
+            load_or_generate_signing_key(&key_in_new).expect("create key in new parent");
+        assert!(created2);
+        assert_eq!(
+            fs::metadata(&new_parent)
+                .expect("stat new parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&key_in_new)
+                .expect("stat new key")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f15_verify_report_json_rejects_spoofed_fingerprint_and_accepts_none() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let vk = sk.verifying_key();
+        let make_signed_json = |fp: Option<String>| {
+            let metadata = ReportMetadata {
+                tool_name: "zecaudit".to_string(),
+                tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
+                report_id: Some("zecaudit-00000000-0000-4000-8000-0000000000f5".to_string()),
+                signing_key_fingerprint: fp,
+                issuer: None,
+                network: "regtest".to_string(),
+                start_height: 1,
+                end_height: 10,
+                scanned_height_range: "1..=10".to_string(),
+                scanned_ranges: vec!["1..=10".to_string()],
+                unscanned_gaps: Some(Vec::new()),
+                coverage_complete: Some(true),
+                min_confirmations_applied: Some(1),
+                excluded_unconfirmed_count: Some(0),
+                end_block_hash: "00".repeat(32),
+                transparent_gap_limit: 20,
+                latest_scan_run_id: 1,
+                latest_scan_at_utc: "2026-01-01T00:00:00Z".to_string(),
+                total_scan_runs: 1,
+                memos_included: false,
+                generated_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            };
+            let methodology_and_limitations = default_methodology(&[]);
+            let summary = summarize_report_payments(&[]);
+            let payments: Vec<ReportPayment> = Vec::new();
+            let csv_sha256 = sha256_hex(b"");
+            let canonical = canonical_payload_bytes(
+                &metadata,
+                &methodology_and_limitations,
+                &summary,
+                &payments,
+                &csv_sha256,
+            )
+            .expect("canonical bytes");
+            let payload_sha256 = sha256_hex(&canonical);
+            let signature = sk.sign(&canonical);
+            let report = SignedAuditReport {
+                metadata,
+                methodology_and_limitations,
+                summary,
+                payments,
+                csv_sha256,
+                signature: ReportSignature {
+                    algorithm: SIGNATURE_ALGORITHM.to_string(),
+                    public_key_hex: hex::encode(vk.to_bytes()),
+                    payload_sha256,
+                    signature_hex: hex::encode(signature.to_bytes()),
+                },
+            };
+            serde_json::to_string(&report).expect("serialize report")
+        };
+
+        let spoofed_json = make_signed_json(Some("deadbeefdeadbeef".to_string()));
+        let err =
+            verify_report_json(&spoofed_json).expect_err("spoofed fingerprint must be rejected");
+        assert!(matches!(
+            err,
+            ReportError::KeyFingerprintMismatch { expected, claimed }
+            if expected == signing_key_fingerprint(&vk) && claimed == "deadbeefdeadbeef"
+        ));
+
+        let legacy_json = make_signed_json(None);
+        assert!(verify_report_json(&legacy_json).is_ok());
+    }
+
+    #[test]
+    fn f20a_compute_confirmations_returns_zero_when_block_exceeds_end() {
+        assert_eq!(compute_confirmations(105, 100), 0);
+        assert_eq!(compute_confirmations(100, 100), 1);
+        assert_eq!(compute_confirmations(95, 100), 6);
     }
 }

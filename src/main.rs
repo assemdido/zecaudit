@@ -11,14 +11,14 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use crate::keys::{decode_uivk_file, inspect_uivk_file};
+use crate::keys::{MAX_GAP_LIMIT, decode_uivk_file, inspect_uivk_file};
 use crate::network::CliNetwork;
 use crate::report::{
     DEFAULT_MIN_CONFIRMATIONS, VerifyOptions, export_public_key, export_reports, verify_report_file,
 };
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
-    connect_and_validate_zaino, scan_output_to_json, scan_zaino,
+    connect_and_validate_zaino, scan_output_to_json, scan_zaino, validate_gap_limit,
 };
 use crate::store::AuditStore;
 
@@ -61,8 +61,12 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         start_height: u64,
 
-        /// Number of transparent p2pkh receiving indices per dynamic gap-limit batch (minimum 20).
-        #[arg(long, default_value_t = DEFAULT_TRANSPARENT_GAP_LIMIT)]
+        /// Number of transparent p2pkh receiving indices per dynamic gap-limit batch (20..=10000).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_TRANSPARENT_GAP_LIMIT,
+            value_parser = clap::value_parser!(u32).range(i64::from(DEFAULT_TRANSPARENT_GAP_LIMIT)..=i64::from(MAX_GAP_LIMIT))
+        )]
         gap_limit: u32,
 
         /// Number of blocks to roll back and rescan if a chain reorg is detected at the last checkpoint.
@@ -177,6 +181,11 @@ async fn main() -> ExitCode {
             allow_insecure_remote,
             db,
         } => {
+            if let Err(err) = validate_gap_limit(gap_limit) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+
             let uivk = match decode_uivk_file(&uivk_file, network) {
                 Ok(key) => key,
                 Err(err) => {
@@ -322,12 +331,15 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use clap::Parser;
     use zcash_keys::keys::UnifiedIncomingViewingKey;
     use zcash_protocol::memo::{Memo, MemoBytes};
 
+    use super::Cli;
     use crate::keys::{
-        KeyError, decode_uivk_str, derive_transparent_address_batch, derive_transparent_addresses,
-        has_permissive_unix_permissions, inspect_uivk_to_json, warn_if_permissive_key_file,
+        KeyError, MAX_GAP_LIMIT, decode_uivk_str, derive_transparent_address_batch,
+        derive_transparent_addresses, has_permissive_unix_permissions, inspect_uivk_to_json,
+        warn_if_permissive_key_file,
     };
     use crate::network::CliNetwork;
     use crate::report::{
@@ -3013,5 +3025,36 @@ mod tests {
         assert!(!sanitized.contains('\x07'));
         assert!(sanitized.ends_with("..."));
         assert!(sanitized.len() <= 163);
+    }
+
+    #[test]
+    fn f19_derive_transparent_address_batch_and_cli_reject_excessive_gap_limit() {
+        let decoded = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("public example UIVK should decode cleanly");
+        let over = MAX_GAP_LIMIT + 1;
+        let err = derive_transparent_address_batch(&decoded, CliNetwork::Regtest, 0, over)
+            .expect_err("batch_size above MAX_GAP_LIMIT must fail without allocation");
+        assert_eq!(
+            err,
+            KeyError::InvalidGapLimit {
+                value: over,
+                max: MAX_GAP_LIMIT,
+            }
+        );
+
+        let cli_err = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "synthetic.uivk",
+            "--network",
+            "regtest",
+            "--endpoint",
+            "http://127.0.0.1:28137",
+            "--gap-limit",
+            "10001",
+        ])
+        .expect_err("CLI must reject --gap-limit above 10000");
+        assert_eq!(cli_err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 }

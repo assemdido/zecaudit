@@ -1,5 +1,6 @@
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use serde::Serialize;
@@ -12,6 +13,9 @@ use zcash_transparent::address::TransparentAddress;
 use zeroize::Zeroizing;
 
 use crate::network::{CliNetwork, network_type_label};
+
+pub const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+pub const MAX_GAP_LIMIT: u32 = 10_000;
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct PoolPresence {
@@ -29,6 +33,10 @@ pub struct KeyInspectionOutput {
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeyError {
     ReadFileFailed,
+    NotRegularFile,
+    FileTooLarge {
+        max_bytes: u64,
+    },
     EmptyKeyFile,
     UfvkNotSupported,
     InvalidEncoding,
@@ -37,6 +45,10 @@ pub enum KeyError {
         actual: &'static str,
     },
     InvalidKeyMaterial,
+    InvalidGapLimit {
+        value: u32,
+        max: u32,
+    },
     TransparentDerivationFailed,
     SerializeFailed,
 }
@@ -45,6 +57,13 @@ impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             KeyError::ReadFileFailed => write!(f, "failed to read UIVK file"),
+            KeyError::NotRegularFile => write!(f, "UIVK path is not a regular file"),
+            KeyError::FileTooLarge { max_bytes } => {
+                write!(
+                    f,
+                    "UIVK file exceeds maximum allowed size of {max_bytes} bytes"
+                )
+            }
             KeyError::EmptyKeyFile => write!(f, "UIVK file is empty"),
             KeyError::UfvkNotSupported => write!(
                 f,
@@ -63,6 +82,10 @@ impl fmt::Display for KeyError {
             KeyError::InvalidKeyMaterial => {
                 write!(f, "UIVK contains invalid pool key material")
             }
+            KeyError::InvalidGapLimit { value, max } => write!(
+                f,
+                "transparent gap limit batch size {value} exceeds maximum allowed limit of {max}"
+            ),
             KeyError::TransparentDerivationFailed => {
                 write!(
                     f,
@@ -104,6 +127,11 @@ pub fn warn_if_permissive_key_file(path: &Path, label: &str) -> bool {
     }
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 /// Decodes and validates a UIVK string locally without ever including key bytes in errors.
 pub fn decode_uivk_str(
     raw_key: &str,
@@ -114,14 +142,9 @@ pub fn decode_uivk_str(
         return Err(KeyError::EmptyKeyFile);
     }
 
-    let lower_prefix: String = trimmed
-        .chars()
-        .take(13)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if lower_prefix.starts_with("uview1")
-        || lower_prefix.starts_with("uviewtest1")
-        || lower_prefix.starts_with("uviewregtest1")
+    if starts_with_ignore_ascii_case(trimmed, "uview1")
+        || starts_with_ignore_ascii_case(trimmed, "uviewtest1")
+        || starts_with_ignore_ascii_case(trimmed, "uviewregtest1")
     {
         return Err(KeyError::UfvkNotSupported);
     }
@@ -138,6 +161,33 @@ pub fn decode_uivk_str(
         .map_err(|_| KeyError::InvalidKeyMaterial)
 }
 
+/// Reads a UIVK file with strict regular-file and byte-size bounds into a `Zeroizing<String>`.
+pub(crate) fn read_uivk_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Zeroizing<String>, KeyError> {
+    let file = File::open(path).map_err(|_| KeyError::ReadFileFailed)?;
+    let meta = file.metadata().map_err(|_| KeyError::ReadFileFailed)?;
+    if !meta.is_file() {
+        return Err(KeyError::NotRegularFile);
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| KeyError::ReadFileFailed)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(KeyError::FileTooLarge { max_bytes });
+    }
+    let raw_bytes = std::mem::take(&mut *buf);
+    match String::from_utf8(raw_bytes) {
+        Ok(s) => Ok(Zeroizing::new(s)),
+        Err(err) => {
+            let _zeroed = Zeroizing::new(err.into_bytes());
+            Err(KeyError::InvalidEncoding)
+        }
+    }
+}
+
 /// Reads and decodes a UIVK file locally without leaking key material.
 /// Raw file contents are wrapped in `Zeroizing<String>` and cleared on drop.
 pub fn decode_uivk_file(
@@ -145,7 +195,7 @@ pub fn decode_uivk_file(
     expected_network: CliNetwork,
 ) -> Result<UnifiedIncomingViewingKey, KeyError> {
     warn_if_permissive_key_file(path, "UIVK");
-    let raw_key = Zeroizing::new(fs::read_to_string(path).map_err(|_| KeyError::ReadFileFailed)?);
+    let raw_key = read_uivk_file_bounded(path, MAX_KEY_FILE_BYTES)?;
     decode_uivk_str(&raw_key, expected_network)
 }
 
@@ -174,7 +224,7 @@ pub fn inspect_uivk_to_json(
 
 pub fn inspect_uivk_file(path: &Path, expected_network: CliNetwork) -> Result<String, KeyError> {
     warn_if_permissive_key_file(path, "UIVK");
-    let raw_key = Zeroizing::new(fs::read_to_string(path).map_err(|_| KeyError::ReadFileFailed)?);
+    let raw_key = read_uivk_file_bounded(path, MAX_KEY_FILE_BYTES)?;
     inspect_uivk_to_json(&raw_key, expected_network)
 }
 
@@ -192,6 +242,13 @@ pub fn derive_transparent_address_batch(
     start_index: u32,
     batch_size: u32,
 ) -> Result<Vec<DerivedTransparentAddress>, KeyError> {
+    if batch_size > MAX_GAP_LIMIT {
+        return Err(KeyError::InvalidGapLimit {
+            value: batch_size,
+            max: MAX_GAP_LIMIT,
+        });
+    }
+
     let Some(ext_ivk) = uivk.p2pkh() else {
         return Ok(Vec::new());
     };
@@ -221,4 +278,53 @@ pub fn derive_transparent_addresses(
     gap_limit: u32,
 ) -> Result<Vec<DerivedTransparentAddress>, KeyError> {
     derive_transparent_address_batch(uivk, network, 0, gap_limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zecaudit_keys_test_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn f11_read_uivk_file_bounded_rejects_oversized_and_directory() {
+        let dir = make_temp_dir("bounded");
+        let path = dir.join("oversized.uivk");
+        fs::write(&path, vec![b'a'; 128]).expect("write oversized uivk fixture");
+
+        let err = read_uivk_file_bounded(&path, 64).expect_err("oversized file must be rejected");
+        assert_eq!(err, KeyError::FileTooLarge { max_bytes: 64 });
+
+        let dir_err = read_uivk_file_bounded(&dir, 64).expect_err("directory must be rejected");
+        assert_eq!(dir_err, KeyError::NotRegularFile);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f20c_decode_uivk_str_rejects_mixed_case_ufvk_prefixes() {
+        for sample in [
+            "UVIEW1SYNTHETICTESTKEY",
+            "UviewTest1SYNTHETICTESTKEY",
+            "uviewregtest1SYNTHETICTESTKEY",
+        ] {
+            let err =
+                decode_uivk_str(sample, CliNetwork::Mainnet).expect_err("UFVK must be rejected");
+            assert_eq!(err, KeyError::UfvkNotSupported);
+        }
+        assert!(starts_with_ignore_ascii_case("uview1abc", "uview1"));
+        assert!(!starts_with_ignore_ascii_case("uv", "uview1"));
+    }
 }
