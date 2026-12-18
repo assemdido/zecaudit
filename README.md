@@ -452,7 +452,11 @@ ZecAudit is explicit about what cryptographic viewing keys can and cannot prove:
 
 ## Roadmap
 
-- **Current Release (v0.2.2):**
+- **Current Release (v0.2.3):**
+  - **Confirmation Snapshot Clarification & Verifier Triage:** Clarified in PDF reports, `verifier/verifier.html`, and docs that `confirmations` are a static snapshot measured at `end_height` (not live chain tip height) while keeping `schema 1.0.0`, `ReportMetadata`, CSV output, and cryptographic logic unchanged, and included claimed report metadata (`tool_name`, `tool_version`, `report_id`) in verifier key-mismatch failures.
+  - **Offline Deterministic NU7 & NU8 Regression Vectors:** Added offline deterministic NU7 (`0x77190ad9`) and NU8 (`0x42e13092`) regression vectors in `src/nu7_nu8_vectors.rs` executed automatically in CI (`40` total tests: `39` default + `1` `#[ignore]`).
+  - **Standalone Verifier Release Asset Checksum Docs:** Documented verifying downloaded `verifier.html` release assets against `verifier.html.sha256` (`sha256sum -c` / `shasum -a 256 -c`).
+- **Previous Release (v0.2.2):**
   - **NU7 & NU8 Mainnet Transaction Support (v0.2.2):** Upgraded `librustzcash` stack (`zcash_protocol 0.12`, `zcash_primitives 0.32`, `zcash_keys 0.18`, `zcash_client_backend 0.26`, `orchard 0.17`, `sapling-crypto 0.10`) for full `NU7` (`0x77190ad9`, v5/v6) and `NU8` (`0x42e13092`, v7) Mainnet/Testnet transaction decoding, and surfaced sanitized decode error details in `ScanError::MalformedRawTransaction`.
   - **v0.2.1 Maintenance Hardening:** Preserved mid-chunk `pending_rollback_height` recovery across interrupted reorg rescans, deferred `max_used_transparent_index` persistence until final chunk completion, RFC-compliant SQLite URI percent-encoding for `immutable=1` read-only fallbacks, atomic `0600` pre-creation of new SQLite DB files on Unix, explicit `--min-confirmations` empty-section PDF disclosure, and multi-line donation header wrapping for up to 21M ZEC amounts.
   - **Orthogonal Verification & Risk Axes:** Separate `verification_status` and `risk_assessment` fields across JSON, CSV, and PDF while preserving `classification` and full backward verification of `v0.1.x` signed reports.
