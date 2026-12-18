@@ -626,6 +626,23 @@
   (function () {
     "use strict";
 
+    var MAX_PUBKEY_FILE_BYTES = 64 * 1024;
+    var MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024;
+    var MAX_REPORT_CSV_BYTES = 128 * 1024 * 1024;
+
+    var DISPLAY_STRIP_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+
+    function sanitizeDisplayText(val, preserveNewlines) {
+      if (val === null || val === undefined) {
+        return "";
+      }
+      var s = String(val).replace(DISPLAY_STRIP_RE, "");
+      if (preserveNewlines) {
+        return s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      }
+      return s.replace(/[\r\n\t]+/g, " ");
+    }
+
     // =========================================================================
     // 1. Hex & Byte Helpers
     // =========================================================================
@@ -691,6 +708,9 @@
 
     function sha256PureJs(bytes) {
       var len = bytes.length;
+      if (len > MAX_REPORT_CSV_BYTES) {
+        throw new Error("SHA-256 input exceeds maximum allowed size of " + MAX_REPORT_CSV_BYTES + " bytes");
+      }
       var bitLenHi = Math.floor(len / 0x20000000);
       var bitLenLo = (len << 3) >>> 0;
       var padLen = ((len + 9 + 63) & ~63);
@@ -1011,33 +1031,11 @@
     }
 
     async function verifyEd25519(pkBytes, sigBytes, msgBytes) {
-      // Always enforce ed25519-dalek verify_strict preconditions (canonical points, S < L, non-small-order).
-      var A = edDecompressStrict(pkBytes);
-      if (!A || edIsSmallOrder(A)) {
-        return { valid: false, backend: "Strict precondition check" };
-      }
-      var rBytes = sigBytes.slice(0, 32);
-      var sBytes = sigBytes.slice(32, 64);
-      var R = edDecompressStrict(rBytes);
-      if (!R || edIsSmallOrder(R)) {
-        return { valid: false, backend: "Strict precondition check" };
-      }
-      if (leBytesToBigInt(sBytes) >= ED_L) {
-        return { valid: false, backend: "Strict precondition check" };
-      }
-
-      if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.importKey === "function") {
-        try {
-          var key = await crypto.subtle.importKey("raw", pkBytes, { name: "Ed25519" }, false, ["verify"]);
-          var ok = await crypto.subtle.verify("Ed25519", key, sigBytes, msgBytes);
-          return { valid: Boolean(ok), backend: "WebCrypto (native Ed25519)" };
-        } catch (_err) {
-          // Fall back to pure-JS RFC 8032 strict Ed25519 verifier when WebCrypto lacks Ed25519.
-        }
-      }
+      // Authoritatively use the strict cofactorless pure-JS RFC 8032 verifier across all browsers
+      // so cofactored WebCrypto implementations cannot diverge from ed25519-dalek::verify_strict.
       return {
         valid: verifyEd25519StrictPureJs(pkBytes, sigBytes, msgBytes),
-        backend: "Pure-JS RFC 8032 fallback"
+        backend: "Pure-JS RFC 8032 strict (cofactorless)"
       };
     }
 
@@ -1045,8 +1043,9 @@
     // 4. BigInt-Exact Strict JSON Parser & serde_json Canonical Serializer
     // =========================================================================
 
-    function JsonInt(value) {
+    function JsonInt(value, negative) {
       this.value = value;
+      this.negative = Boolean(negative);
     }
 
     function parseStrictJson(text) {
@@ -1100,7 +1099,26 @@
                   throw new Error("Invalid \\u escape at position " + i);
                 }
                 i += 4;
-                out += String.fromCharCode(parseInt(hex, 16));
+                var codeUnit = parseInt(hex, 16);
+                if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+                  if (text.charCodeAt(i) !== 0x5c || text.charAt(i + 1) !== "u") {
+                    throw new Error("Unpaired high surrogate in JSON string at position " + (i - 4));
+                  }
+                  var lowHex = text.slice(i + 2, i + 6);
+                  if (!/^[0-9a-fA-F]{4}$/.test(lowHex)) {
+                    throw new Error("Invalid low surrogate \\u escape at position " + (i + 2));
+                  }
+                  var lowUnit = parseInt(lowHex, 16);
+                  if (lowUnit < 0xdc00 || lowUnit > 0xdfff) {
+                    throw new Error("Invalid low surrogate in JSON string at position " + (i + 2));
+                  }
+                  i += 6;
+                  out += String.fromCharCode(codeUnit, lowUnit);
+                } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+                  throw new Error("Unpaired low surrogate in JSON string at position " + (i - 4));
+                } else {
+                  out += String.fromCharCode(codeUnit);
+                }
                 break;
               }
               default:
@@ -1160,7 +1178,7 @@
         if (isFloat) {
           return Number(raw);
         }
-        return new JsonInt(BigInt(raw));
+        return new JsonInt(BigInt(raw), raw.charCodeAt(0) === 0x2d);
       }
 
       function parseArray() {
@@ -1352,6 +1370,9 @@
       if (!Object.prototype.hasOwnProperty.call(obj, key) || !(obj[key] instanceof JsonInt)) {
         throw new Error("Missing or non-integer field '" + key + "' in " + ctx);
       }
+      if (minVal >= 0n && obj[key].negative) {
+        throw new Error("Unsigned integer field '" + key + "' cannot be negative (including -0) in " + ctx);
+      }
       var v = obj[key].value;
       if (v < minVal || v > maxVal) {
         throw new Error("Integer field '" + key + "' out of range in " + ctx);
@@ -1365,6 +1386,9 @@
       }
       if (!(obj[key] instanceof JsonInt)) {
         throw new Error("Field '" + key + "' in " + ctx + " must be integer or null");
+      }
+      if (minVal >= 0n && obj[key].negative) {
+        throw new Error("Unsigned integer field '" + key + "' cannot be negative (including -0) in " + ctx);
       }
       var v = obj[key].value;
       if (v < minVal || v > maxVal) {
@@ -1420,7 +1444,7 @@
       );
 
       var scannedRanges = [];
-      if (Object.prototype.hasOwnProperty.call(rawMeta, "scanned_ranges") && rawMeta.scanned_ranges !== null) {
+      if (Object.prototype.hasOwnProperty.call(rawMeta, "scanned_ranges")) {
         scannedRanges = parseStringArray(rawMeta.scanned_ranges, "metadata.scanned_ranges");
       }
 
@@ -1729,6 +1753,24 @@
           derivedFingerprint: null
         };
       }
+      if (jsonBytes.length > MAX_REPORT_JSON_BYTES) {
+        addCheck(
+          "JSON Structure & Schema",
+          "FAIL",
+          "audit_report.json exceeds maximum allowed size of " + MAX_REPORT_JSON_BYTES + " bytes."
+        );
+        return {
+          valid: false,
+          statusCode: "INVALID",
+          statusTitle: "INVALID",
+          statusLevel: "fail",
+          summaryMessage: "Report JSON exceeds the maximum allowed size limit.",
+          warnings: warnings,
+          checks: checks,
+          report: null,
+          derivedFingerprint: null
+        };
+      }
 
       try {
         var jsonText = utf8DecodeStrict(jsonBytes);
@@ -1737,10 +1779,10 @@
         addCheck(
           "JSON Structure & Schema",
           "PASS",
-          "Valid SignedAuditReport schema (tool " + report.metadata.tool_name + " v" + report.metadata.tool_version + ", schema " + report.metadata.report_schema_version + ")."
+          "Valid SignedAuditReport schema (tool " + sanitizeDisplayText(report.metadata.tool_name) + " v" + sanitizeDisplayText(report.metadata.tool_version) + ", schema " + sanitizeDisplayText(report.metadata.report_schema_version) + ")."
         );
       } catch (err) {
-        addCheck("JSON Structure & Schema", "FAIL", "Invalid audit report JSON: " + err.message);
+        addCheck("JSON Structure & Schema", "FAIL", "Invalid audit report JSON: " + sanitizeDisplayText(err.message));
         return {
           valid: false,
           statusCode: "INVALID",
@@ -1761,7 +1803,7 @@
         addCheck(
           "Signature Algorithm",
           "FAIL",
-          "Unsupported signature algorithm: '" + report.signature.algorithm + "' (expected 'Ed25519')."
+          "Unsupported signature algorithm: '" + sanitizeDisplayText(report.signature.algorithm) + "' (expected 'Ed25519')."
         );
       }
 
@@ -1816,7 +1858,7 @@
             "Signing Key Fingerprint",
             "FAIL",
             "Mismatch: metadata.signing_key_fingerprint is '" +
-              report.metadata.signing_key_fingerprint +
+              sanitizeDisplayText(report.metadata.signing_key_fingerprint) +
               "', derived is '" + (derivedFingerprint || "unavailable") + "'."
           );
         }
@@ -1867,7 +1909,7 @@
               if (val === null || val === undefined) {
                 return "unknown";
               }
-              var s = String(val).trim();
+              var s = sanitizeDisplayText(val).trim();
               if (s.length === 0) {
                 return "unknown";
               }
@@ -1916,6 +1958,12 @@
           "FAIL",
           "Signed report requires companion audit_report.csv (csv_sha256 is present), but no CSV file was provided. Upload audit_report.csv or explicitly enable JSON-only mode."
         );
+      } else if (csvBytes.length > MAX_REPORT_CSV_BYTES) {
+        addCheck(
+          "Companion CSV SHA-256",
+          "FAIL",
+          "audit_report.csv exceeds maximum allowed size of " + MAX_REPORT_CSV_BYTES + " bytes."
+        );
       } else {
         var csvHashRes = await sha256(csvBytes);
         var computedCsvSha256 = bytesToHex(csvHashRes.bytes);
@@ -1938,7 +1986,7 @@
       // Coverage gap advisory warning (does not invalidate signature, but must be visible)
       if (report.metadata.coverage_complete === false) {
         var gapText = (report.metadata.unscanned_gaps && report.metadata.unscanned_gaps.length > 0)
-          ? report.metadata.unscanned_gaps.join(", ")
+          ? sanitizeDisplayText(report.metadata.unscanned_gaps.join(", "))
           : "unspecified";
         warnings.push(
           "Incomplete block coverage reported in metadata: unscanned gaps detected (" + gapText + ")."
@@ -2035,12 +2083,12 @@
       var banner = document.getElementById("verdict-banner");
       clearElement(banner);
       banner.className = "banner " + res.statusLevel;
-      banner.appendChild(createEl("div", "banner-title", res.statusTitle));
-      banner.appendChild(createEl("p", "banner-body", res.summaryMessage));
+      banner.appendChild(createEl("div", "banner-title", sanitizeDisplayText(res.statusTitle)));
+      banner.appendChild(createEl("p", "banner-body", sanitizeDisplayText(res.summaryMessage)));
       if (res.warnings.length > 0) {
         var ul = createEl("ul", "banner-warnings");
         for (var w = 0; w < res.warnings.length; w++) {
-          ul.appendChild(createEl("li", null, res.warnings[w]));
+          ul.appendChild(createEl("li", null, sanitizeDisplayText(res.warnings[w])));
         }
         banner.appendChild(ul);
       }
@@ -2055,7 +2103,7 @@
         var tdStat = document.createElement("td");
         tdStat.appendChild(createEl("span", pillClassForStatus(c.status), c.status));
         tr.appendChild(tdStat);
-        tr.appendChild(createEl("td", "mono", c.detail));
+        tr.appendChild(createEl("td", "mono", sanitizeDisplayText(c.detail)));
         checksTbody.appendChild(tr);
       }
 
@@ -2101,23 +2149,23 @@
       var metaGrid = document.getElementById("metadata-grid");
       clearElement(metaGrid);
       var metaEntries = [
-        ["Report ID", m.report_id !== null ? m.report_id : "(not present -- legacy v0.1.x)", true],
-        ["Signing Key Fingerprint", m.signing_key_fingerprint !== null ? m.signing_key_fingerprint : ("(not present; derived: " + (res.derivedFingerprint || "N/A") + ")"), true],
-        ["Issuer", m.issuer !== null ? m.issuer : "(not specified)", false],
-        ["Network", m.network, true],
-        ["Tool Version", m.tool_name + " v" + m.tool_version, true],
-        ["Report Schema Version", m.report_schema_version, true],
-        ["Scanned Height Range", m.scanned_height_range, true],
+        ["Report ID", m.report_id !== null ? sanitizeDisplayText(m.report_id) : "(not present -- legacy v0.1.x)", true],
+        ["Signing Key Fingerprint", m.signing_key_fingerprint !== null ? sanitizeDisplayText(m.signing_key_fingerprint) : ("(not present; derived: " + (res.derivedFingerprint || "N/A") + ")"), true],
+        ["Issuer", m.issuer !== null ? sanitizeDisplayText(m.issuer) : "(not specified)", false],
+        ["Network", sanitizeDisplayText(m.network), true],
+        ["Tool Version", sanitizeDisplayText(m.tool_name) + " v" + sanitizeDisplayText(m.tool_version), true],
+        ["Report Schema Version", sanitizeDisplayText(m.report_schema_version), true],
+        ["Scanned Height Range", sanitizeDisplayText(m.scanned_height_range), true],
         ["Confirmation Snapshot Height", (m.end_height !== null && m.end_height !== undefined) ? (m.end_height.toString() + " (confirmations measured at end_height, not live chain tip)") : "unknown", true],
         ["Coverage Complete", m.coverage_complete === null ? "(not specified -- legacy v0.1.x)" : (m.coverage_complete ? "true (contiguous)" : "false (GAPS DETECTED)"), false],
-        ["Unscanned Gaps", m.unscanned_gaps === null ? "(not specified)" : (m.unscanned_gaps.length === 0 ? "None" : m.unscanned_gaps.join(", ")), true],
+        ["Unscanned Gaps", m.unscanned_gaps === null ? "(not specified)" : (m.unscanned_gaps.length === 0 ? "None" : sanitizeDisplayText(m.unscanned_gaps.join(", "))), true],
         ["Min Confirmations Applied", m.min_confirmations_applied !== null ? m.min_confirmations_applied.toString() : "(not specified)", true],
         ["Excluded Unconfirmed Count", m.excluded_unconfirmed_count !== null ? m.excluded_unconfirmed_count.toString() : "(not specified)", true],
         ["Memos Included", m.memos_included ? "true (opt-in disclosed)" : "false (redacted by default)", false],
-        ["Latest Scan Run / Total Runs", "#" + m.latest_scan_run_id.toString() + " (" + m.total_scan_runs.toString() + " total) at " + m.latest_scan_at_utc, true],
-        ["Generated At (UTC)", m.generated_at_utc, true],
-        ["End Block Hash", m.end_block_hash, true],
-        ["Embedded Public Key (Hex)", r.signature.public_key_hex, true]
+        ["Latest Scan Run / Total Runs", "#" + m.latest_scan_run_id.toString() + " (" + m.total_scan_runs.toString() + " total) at " + sanitizeDisplayText(m.latest_scan_at_utc), true],
+        ["Generated At (UTC)", sanitizeDisplayText(m.generated_at_utc), true],
+        ["End Block Hash", sanitizeDisplayText(m.end_block_hash), true],
+        ["Embedded Public Key (Hex)", sanitizeDisplayText(r.signature.public_key_hex), true]
       ];
       for (var k = 0; k < metaEntries.length; k++) {
         var item = createEl("div", "meta-item");
@@ -2144,7 +2192,7 @@
         }
         trS.appendChild(createEl("td", null, pr[0]));
         trS.appendChild(createEl("td", "num", pr[1].count.toString()));
-        trS.appendChild(createEl("td", "num", pr[1].total_zec));
+        trS.appendChild(createEl("td", "num", sanitizeDisplayText(pr[1].total_zec)));
         trS.appendChild(createEl("td", "num", pr[1].total_zat.toString()));
         sumTbody.appendChild(trS);
       }
@@ -2173,19 +2221,19 @@
           head.appendChild(createEl(
             "span",
             "mono",
-            pay.amount_zec + " ZEC (" + pay.amount_zat.toString() + " zat)"
+            sanitizeDisplayText(pay.amount_zec) + " ZEC (" + pay.amount_zat.toString() + " zat)"
           ));
           card.appendChild(head);
 
           var grid = createEl("div", "payment-fields");
           var fields = [
-            ["TXID", pay.txid, true],
+            ["TXID", sanitizeDisplayText(pay.txid), true],
             ["Detected / Sender ID", "detected=" + String(pay.detected) + " | sender_identified=" + String(pay.sender_identified), true],
-            ["Verification Status", pay.verification_status !== null ? pay.verification_status : "(legacy v0.1.x -- see classification)", false],
-            ["Risk Assessment", pay.risk_assessment !== null ? pay.risk_assessment : "(legacy v0.1.x -- see classification)", false],
-            ["Classification", pay.classification, false],
-            ["Limitations", pay.limitations, false],
-            ["Memo Status", pay.memo_status, true]
+            ["Verification Status", pay.verification_status !== null ? sanitizeDisplayText(pay.verification_status) : "(legacy v0.1.x -- see classification)", false],
+            ["Risk Assessment", pay.risk_assessment !== null ? sanitizeDisplayText(pay.risk_assessment) : "(legacy v0.1.x -- see classification)", false],
+            ["Classification", sanitizeDisplayText(pay.classification), false],
+            ["Limitations", sanitizeDisplayText(pay.limitations), false],
+            ["Memo Status", sanitizeDisplayText(pay.memo_status), true]
           ];
           for (var f = 0; f < fields.length; f++) {
             grid.appendChild(createEl("div", "k", fields[f][0]));
@@ -2202,7 +2250,7 @@
               "memo-warning",
               "Notice: Decrypted memo content is self-declared free text written by the sender. It is NOT cryptographic proof of sender identity and is rendered strictly as plain text."
             ));
-            details.appendChild(createEl("pre", "memo-content", pay.memo));
+            details.appendChild(createEl("pre", "memo-content", sanitizeDisplayText(pay.memo, true)));
             card.appendChild(details);
           }
 
@@ -2222,15 +2270,15 @@
       ];
       for (var mb = 0; mb < methBlocks.length; mb++) {
         methRoot.appendChild(createEl("h3", null, methBlocks[mb][0]));
-        methRoot.appendChild(createEl("p", null, methBlocks[mb][1]));
+        methRoot.appendChild(createEl("p", null, sanitizeDisplayText(methBlocks[mb][1], true)));
       }
       if (meth.classification_definitions.length > 0) {
         methRoot.appendChild(createEl("h3", null, "Classification Definitions"));
         var ulDef = document.createElement("ul");
         for (var cd = 0; cd < meth.classification_definitions.length; cd++) {
           var li = document.createElement("li");
-          li.appendChild(createEl("strong", null, meth.classification_definitions[cd].label + ": "));
-          li.appendChild(document.createTextNode(meth.classification_definitions[cd].meaning));
+          li.appendChild(createEl("strong", null, sanitizeDisplayText(meth.classification_definitions[cd].label) + ": "));
+          li.appendChild(document.createTextNode(sanitizeDisplayText(meth.classification_definitions[cd].meaning, true)));
           ulDef.appendChild(li);
         }
         methRoot.appendChild(ulDef);
@@ -2264,28 +2312,109 @@
       var btnPrint = document.getElementById("btn-print");
       var btnClear = document.getElementById("btn-clear");
 
+      function clearResultsView() {
+        btnPrint.classList.add("hidden");
+        var root = document.getElementById("results-root");
+        root.classList.add("hidden");
+        clearElement(document.getElementById("verdict-banner"));
+        clearElement(document.getElementById("checks-tbody"));
+        clearElement(document.getElementById("metadata-grid"));
+        clearElement(document.getElementById("summary-tbody"));
+        clearElement(document.getElementById("payments-container"));
+        clearElement(document.getElementById("methodology-container"));
+      }
+
       async function loadJsonFile(file) {
         if (!file) return;
-        var buf = await file.arrayBuffer();
-        state.jsonBytes = new Uint8Array(buf);
-        state.jsonName = file.name;
-        statusJson.textContent = "Loaded: " + file.name + " (" + state.jsonBytes.length + " raw bytes)";
+        try {
+          if (file.size > MAX_REPORT_JSON_BYTES) {
+            state.jsonBytes = null;
+            state.jsonName = null;
+            inputJson.value = "";
+            clearResultsView();
+            statusJson.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_JSON_BYTES + " bytes).";
+            return;
+          }
+          var buf = await file.arrayBuffer();
+          if (buf.byteLength > MAX_REPORT_JSON_BYTES) {
+            state.jsonBytes = null;
+            state.jsonName = null;
+            inputJson.value = "";
+            clearResultsView();
+            statusJson.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_JSON_BYTES + " bytes).";
+            return;
+          }
+          state.jsonBytes = new Uint8Array(buf);
+          state.jsonName = file.name;
+          statusJson.textContent = "Loaded: " + sanitizeDisplayText(file.name) + " (" + state.jsonBytes.length + " raw bytes)";
+        } catch (err) {
+          state.jsonBytes = null;
+          state.jsonName = null;
+          inputJson.value = "";
+          clearResultsView();
+          statusJson.textContent = "Error reading JSON file: " + sanitizeDisplayText(err && err.message ? err.message : err);
+        }
       }
 
       async function loadCsvFile(file) {
         if (!file) return;
-        var buf = await file.arrayBuffer();
-        state.csvBytes = new Uint8Array(buf);
-        state.csvName = file.name;
-        statusCsv.textContent = "Loaded: " + file.name + " (" + state.csvBytes.length + " raw bytes)";
+        try {
+          if (file.size > MAX_REPORT_CSV_BYTES) {
+            state.csvBytes = null;
+            state.csvName = null;
+            inputCsv.value = "";
+            clearResultsView();
+            statusCsv.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_CSV_BYTES + " bytes).";
+            return;
+          }
+          var buf = await file.arrayBuffer();
+          if (buf.byteLength > MAX_REPORT_CSV_BYTES) {
+            state.csvBytes = null;
+            state.csvName = null;
+            inputCsv.value = "";
+            clearResultsView();
+            statusCsv.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_CSV_BYTES + " bytes).";
+            return;
+          }
+          state.csvBytes = new Uint8Array(buf);
+          state.csvName = file.name;
+          statusCsv.textContent = "Loaded: " + sanitizeDisplayText(file.name) + " (" + state.csvBytes.length + " raw bytes)";
+        } catch (err) {
+          state.csvBytes = null;
+          state.csvName = null;
+          inputCsv.value = "";
+          clearResultsView();
+          statusCsv.textContent = "Error reading CSV file: " + sanitizeDisplayText(err && err.message ? err.message : err);
+        }
       }
 
       async function loadPubkeyFile(file) {
         if (!file) return;
-        var buf = await file.arrayBuffer();
-        var text = new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(buf)).trim();
-        inputPubkeyText.value = text;
-        statusPubkey.textContent = "Loaded from file: " + file.name + " (" + text.length + " chars)";
+        try {
+          if (file.size > MAX_PUBKEY_FILE_BYTES) {
+            inputPubkeyText.value = "";
+            inputPubkeyFile.value = "";
+            clearResultsView();
+            statusPubkey.textContent = "Error: public key file exceeds maximum allowed size (" + MAX_PUBKEY_FILE_BYTES + " bytes).";
+            return;
+          }
+          var buf = await file.arrayBuffer();
+          if (buf.byteLength > MAX_PUBKEY_FILE_BYTES) {
+            inputPubkeyText.value = "";
+            inputPubkeyFile.value = "";
+            clearResultsView();
+            statusPubkey.textContent = "Error: public key file exceeds maximum allowed size (" + MAX_PUBKEY_FILE_BYTES + " bytes).";
+            return;
+          }
+          var text = new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(buf)).trim();
+          inputPubkeyText.value = text;
+          statusPubkey.textContent = "Loaded from file: " + sanitizeDisplayText(file.name) + " (" + text.length + " chars)";
+        } catch (err) {
+          inputPubkeyText.value = "";
+          inputPubkeyFile.value = "";
+          clearResultsView();
+          statusPubkey.textContent = "Error reading public key file: " + sanitizeDisplayText(err && err.message ? err.message : err);
+        }
       }
 
       function setupDropzone(elId, onFile) {
@@ -2336,13 +2465,31 @@
       });
 
       btnVerify.addEventListener("click", async function () {
-        var res = await verifyAuditBundle({
-          jsonBytes: state.jsonBytes,
-          csvBytes: state.csvBytes,
-          expectedPubkeyText: inputPubkeyText.value,
-          jsonOnly: inputJsonOnly.checked
-        });
-        renderResults(res);
+        try {
+          var res = await verifyAuditBundle({
+            jsonBytes: state.jsonBytes,
+            csvBytes: state.csvBytes,
+            expectedPubkeyText: inputPubkeyText.value,
+            jsonOnly: inputJsonOnly.checked
+          });
+          renderResults(res);
+        } catch (err) {
+          renderResults({
+            valid: false,
+            statusCode: "INVALID",
+            statusTitle: "INVALID",
+            statusLevel: "fail",
+            summaryMessage: "Unexpected verification error: " + sanitizeDisplayText(err && err.message ? err.message : err),
+            warnings: [],
+            checks: [{
+              name: "Verification Engine",
+              status: "FAIL",
+              detail: sanitizeDisplayText(err && err.message ? err.message : err)
+            }],
+            report: null,
+            derivedFingerprint: null
+          });
+        }
       });
 
       btnPrint.addEventListener("click", function () {
@@ -2362,20 +2509,16 @@
         statusJson.textContent = "No file selected";
         statusCsv.textContent = "No file selected";
         statusPubkey.textContent = "Not pinned (embedded report key only)";
-        btnPrint.classList.add("hidden");
-        var root = document.getElementById("results-root");
-        root.classList.add("hidden");
-        clearElement(document.getElementById("verdict-banner"));
-        clearElement(document.getElementById("checks-tbody"));
-        clearElement(document.getElementById("metadata-grid"));
-        clearElement(document.getElementById("summary-tbody"));
-        clearElement(document.getElementById("payments-container"));
-        clearElement(document.getElementById("methodology-container"));
+        clearResultsView();
       });
     }
 
     if (typeof window !== "undefined") {
       window.ZecAuditVerifier = {
+        MAX_PUBKEY_FILE_BYTES: MAX_PUBKEY_FILE_BYTES,
+        MAX_REPORT_JSON_BYTES: MAX_REPORT_JSON_BYTES,
+        MAX_REPORT_CSV_BYTES: MAX_REPORT_CSV_BYTES,
+        sanitizeDisplayText: sanitizeDisplayText,
         verifyAuditBundle: verifyAuditBundle,
         parseStrictJson: parseStrictJson,
         validateSignedReport: validateSignedReport,
