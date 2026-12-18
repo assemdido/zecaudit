@@ -418,6 +418,7 @@ pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool
     if let Some(parent) = key_file.parent()
         && !parent.as_os_str().is_empty()
     {
+        #[cfg(unix)]
         let parent_existed = parent.exists();
         fs::create_dir_all(parent).map_err(|_| ReportError::KeyIoFailed)?;
         #[cfg(unix)]
@@ -2278,7 +2279,6 @@ mod tests {
         assert!(pdf_text.contains("update automatically as later blocks are mined."));
     }
 
-    #[cfg(unix)]
     fn make_isolated_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -102,7 +102,7 @@ pub fn has_permissive_unix_permissions(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
+        std::fs::metadata(path)
             .map(|m| (m.permissions().mode() & 0o077) != 0)
             .unwrap_or(false)
     }
@@ -283,6 +283,7 @@ pub fn derive_transparent_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(label: &str) -> std::path::PathBuf {
