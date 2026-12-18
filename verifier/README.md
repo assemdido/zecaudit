@@ -6,12 +6,19 @@ A standalone, single-file, zero-dependency HTML verifier (`verifier.html`) for i
 
 ## Quick Start (100% Offline)
 
-1. Open `verifier.html` directly from your local filesystem (`file:///.../verifier/verifier.html`) in Firefox, Chrome, Brave, Edge, or Safari -- no web server, no build step, and no internet connection required.
-2. Drop or select `audit_report.json` (required).
-3. Drop or select `audit_report.csv` (required by default whenever `csv_sha256` is present in the JSON report).
-4. Paste the issuer's out-of-band Ed25519 public key (64 hex characters) or upload their `pub.hex` file (exported via `zecaudit export-pubkey`) to pin the issuer identity.
-5. Click **Verify Report**.
-6. Click **Clear / Reset** when finished to clear all loaded files and rendered fields from browser memory.
+1. If you downloaded `verifier.html` from [GitHub Releases](https://github.com/assemdido/zecaudit/releases), also download `verifier.html.sha256` into the same directory and verify its integrity before opening it:
+   ```bash
+   sha256sum -c verifier.html.sha256
+   # On macOS:
+   shasum -a 256 -c verifier.html.sha256
+   ```
+   Confirm the output prints `verifier.html: OK`.
+2. Open `verifier.html` directly from your local filesystem (`file:///.../verifier/verifier.html`) in Firefox, Chrome, Brave, Edge, or Safari -- no web server, no build step, and no internet connection required.
+3. Drop or select `audit_report.json` (required).
+4. Drop or select `audit_report.csv` (required by default whenever `csv_sha256` is present in the JSON report).
+5. Paste the issuer's out-of-band Ed25519 public key (64 hex characters) or upload their `pub.hex` file (exported via `zecaudit export-pubkey`) to pin the issuer identity.
+6. Click **Verify Report**.
+7. Click **Clear / Reset** when finished to clear all loaded files and rendered fields from browser memory.
 
 ---
 

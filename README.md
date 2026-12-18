@@ -113,9 +113,17 @@ Verify the installation:
 zecaudit --version
 ```
 
-### Prebuilt Binaries (GitHub Releases)
+### Prebuilt Binaries and Offline Verifier (GitHub Releases)
 
-Download prebuilt release archives and SHA-256 checksums directly from the [GitHub Releases](https://github.com/assemdido/zecaudit/releases) page, verify the archive checksum, and place the `zecaudit` binary on your `PATH`.
+Download prebuilt release archives, the standalone offline browser verifier (`verifier.html`), and their SHA-256 checksum files directly from the [GitHub Releases](https://github.com/assemdido/zecaudit/releases) page. Verify the archive checksum and place the `zecaudit` binary on your `PATH`.
+
+To verify the standalone offline verifier asset before opening it in a browser:
+
+```bash
+sha256sum -c verifier.html.sha256
+# On macOS:
+shasum -a 256 -c verifier.html.sha256
+```
 
 ---
 
@@ -135,7 +143,7 @@ cargo build --release
 cargo test -- --ignored
 ```
 
-All 27 automated tests (26 default + 1 `#[ignore]` live Mainnet TLS test) verify:
+All 40 automated tests (39 default + 1 `#[ignore]` live Mainnet TLS test) verify:
 - Zero key leakage in `inspect-key` outputs and error messages, `zeroize` buffer handling for raw UIVK and Ed25519 keys, permissive Unix key-file (`0644`) warnings, and explicit `UFVK` (`uview1...`/`uviewtest1...`) Least Privilege rejection.
 - `https://` WebPKI TLS endpoint configuration (client-only `tonic`, 64 MiB decoding limit, connect/request timeouts), local `http://` handling, invalid scheme rejection, non-local plaintext `http://` detection on Testnet/Mainnet, and live Mainnet TLS `GetLightdInfo` (`#[ignore]`).
 - `GetLightdInfo` `chain_name` validation across `mainnet`, `testnet`, and `regtest`, rejecting cross-network mismatches before database access.
