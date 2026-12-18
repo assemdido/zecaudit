@@ -1,6 +1,7 @@
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, params};
@@ -111,6 +112,8 @@ pub enum StoreError {
     DatabaseNotFound(String),
     CreateParentDirFailed(String),
     CreateDbFileFailed(String),
+    SymlinkNotAllowed(String),
+    UncheckpointedWalReadOnly(String),
     Sqlite(rusqlite::Error),
     InvalidStoredPool(String),
     InvalidStoredMemoStatus(String),
@@ -138,6 +141,18 @@ impl fmt::Display for StoreError {
                 write!(
                     f,
                     "failed to create database file with 0600 permissions: {msg}"
+                )
+            }
+            StoreError::SymlinkNotAllowed(path) => {
+                write!(
+                    f,
+                    "refusing to open symlinked SQLite database or sidecar path '{path}'"
+                )
+            }
+            StoreError::UncheckpointedWalReadOnly(path) => {
+                write!(
+                    f,
+                    "refusing immutable read-only fallback because non-empty WAL sidecar exists at '{path}'; open the database read-write or run a checkpoint first to avoid omitting uncheckpointed transactions"
                 )
             }
             StoreError::Sqlite(err) => write!(f, "SQLite error: {err}"),
@@ -187,9 +202,62 @@ fn i64_to_usize(val: i64, field: &str) -> Result<usize, StoreError> {
     usize::try_from(val).map_err(|_| StoreError::IntegerOverflow(field.to_string()))
 }
 
+/// Builds a sibling SQLite sidecar path (e.g., `<db>-wal` or `<db>-shm`) without requiring UTF-8.
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Rejects `path` if `symlink_metadata` identifies it as a symbolic link (including dangling links).
+fn reject_if_symlink(path: &Path) -> Result<(), StoreError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(StoreError::SymlinkNotAllowed(path.display().to_string()));
+    }
+    Ok(())
+}
+
+/// Emits a warning to `stderr` if an existing regular database or sidecar file has group or
+/// world permission bits enabled (`mode & 0o077 != 0`), without modifying existing permissions.
+#[cfg(unix)]
+fn warn_if_permissive_db_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+        && (meta.permissions().mode() & 0o077) != 0
+    {
+        eprintln!(
+            "warning: SQLite file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect audit data",
+            path.display()
+        );
+    }
+}
+
+/// Prevents silent `immutable=1` read-only fallback when a symlinked or non-empty `-wal` file
+/// exists, avoiding silent omission of uncheckpointed transactions.
+fn check_uncheckpointed_wal_before_immutable(path: &Path) -> Result<(), StoreError> {
+    let wal_path = sqlite_sidecar_path(path, "-wal");
+    if let Ok(meta) = fs::symlink_metadata(&wal_path) {
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::SymlinkNotAllowed(
+                wal_path.display().to_string(),
+            ));
+        }
+        if meta.len() > 0 {
+            return Err(StoreError::UncheckpointedWalReadOnly(
+                wal_path.display().to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Percent-encodes a filesystem path for safe embedding inside a SQLite `file:<path>?...` URI.
 /// Encodes `%` (`%25`), `?` (`%3f`), `#` (`%23`), and any other URI-unsafe bytes while
-/// preserving `/` path separators.
+/// preserving `/` path separators and collapsing repeated leading slashes to avoid `file://`
+/// authority misparsing.
 pub(crate) fn encode_sqlite_uri_path(path: &Path) -> String {
     #[cfg(unix)]
     let bytes = {
@@ -216,6 +284,10 @@ pub(crate) fn encode_sqlite_uri_path(path: &Path) -> String {
             }
         }
     }
+    if encoded.starts_with("//") {
+        let trimmed = encoded.trim_start_matches('/');
+        encoded = format!("/{trimmed}");
+    }
     encoded
 }
 
@@ -229,6 +301,12 @@ impl AuditStore {
     /// before SQLite opens them so no umask exposure window exists.
     /// Viewing keys (UIVK/UFVK) are never stored in the database.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let wal_path = sqlite_sidecar_path(path, "-wal");
+        let shm_path = sqlite_sidecar_path(path, "-shm");
+        reject_if_symlink(path)?;
+        reject_if_symlink(&wal_path)?;
+        reject_if_symlink(&shm_path)?;
+
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -250,8 +328,14 @@ impl AuditStore {
             }
         }
         let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let mut store = Self { conn };
         store.init_schema()?;
+        #[cfg(unix)]
+        {
+            warn_if_permissive_db_file(path);
+            warn_if_permissive_db_file(&wal_path);
+            warn_if_permissive_db_file(&shm_path);
+        }
         Ok(store)
     }
 
@@ -272,11 +356,13 @@ impl AuditStore {
                 if probe.is_ok() {
                     c
                 } else {
+                    check_uncheckpointed_wal_before_immutable(path)?;
                     let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
                     Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
                 }
             }
             Err(_) => {
+                check_uncheckpointed_wal_before_immutable(path)?;
                 let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
                 Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
             }
@@ -288,17 +374,18 @@ impl AuditStore {
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let mut store = Self { conn };
         store.init_schema()?;
         Ok(store)
     }
 
-    fn init_schema(&self) -> Result<(), StoreError> {
+    fn init_schema(&mut self) -> Result<(), StoreError> {
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
+            PRAGMA secure_delete = ON;
 
             CREATE TABLE IF NOT EXISTS scan_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -376,7 +463,7 @@ impl AuditStore {
     }
 
     /// Safely migrates existing databases created before `memo_status` and `memo_text` existed.
-    fn migrate_donations_memo_columns(&self) -> Result<(), StoreError> {
+    fn migrate_donations_memo_columns(&mut self) -> Result<(), StoreError> {
         let mut stmt = self.conn.prepare("PRAGMA table_info(donations)")?;
         let mut rows = stmt.query([])?;
         let mut has_memo_status = false;
@@ -392,19 +479,22 @@ impl AuditStore {
         drop(rows);
         drop(stmt);
 
-        if !has_memo_status {
-            self.conn.execute(
-                "ALTER TABLE donations ADD COLUMN memo_status TEXT NOT NULL DEFAULT 'not_fetched'",
-                [],
-            )?;
-            self.conn.execute(
-                "UPDATE donations SET memo_status = 'not_applicable' WHERE pool = 'transparent'",
-                [],
-            )?;
-        }
-        if !has_memo_text {
-            self.conn
-                .execute("ALTER TABLE donations ADD COLUMN memo_text TEXT", [])?;
+        if !has_memo_status || !has_memo_text {
+            let tx = self.conn.transaction()?;
+            if !has_memo_status {
+                tx.execute(
+                    "ALTER TABLE donations ADD COLUMN memo_status TEXT NOT NULL DEFAULT 'not_fetched'",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE donations SET memo_status = 'not_applicable' WHERE pool = 'transparent'",
+                    [],
+                )?;
+            }
+            if !has_memo_text {
+                tx.execute("ALTER TABLE donations ADD COLUMN memo_text TEXT", [])?;
+            }
+            tx.commit()?;
         }
         Ok(())
     }
@@ -986,5 +1076,186 @@ fn pool_from_str(pool: &str) -> Result<DetectedPool, StoreError> {
         "orchard" => Ok(DetectedPool::Orchard),
         "ironwood" => Ok(DetectedPool::Ironwood),
         other => Err(StoreError::InvalidStoredPool(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zecaudit_store_batch2_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create isolated temp dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f6_open_rejects_existing_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_store_test_dir("symlinks");
+
+        // 1. Dangling symlink must be rejected without creating target.
+        let dangling_target = dir.join("should_not_exist.db");
+        let dangling_link = dir.join("dangling.db");
+        symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+        let err = AuditStore::open(&dangling_link)
+            .err()
+            .expect("dangling symlink must be rejected");
+        assert!(matches!(err, StoreError::SymlinkNotAllowed(_)));
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must not be created"
+        );
+
+        // 2. Symlink to an existing file must be rejected.
+        let real_db = dir.join("real.db");
+        let real_store = AuditStore::open(&real_db).expect("create real db");
+        drop(real_store);
+        let existing_link = dir.join("existing.db");
+        symlink(&real_db, &existing_link).expect("create symlink to existing db");
+        let err = AuditStore::open(&existing_link)
+            .err()
+            .expect("existing symlink must be rejected");
+        assert!(matches!(err, StoreError::SymlinkNotAllowed(_)));
+
+        // 3. Symlinked `-wal` sidecar must be rejected.
+        let sidecar_db = dir.join("sidecar.db");
+        let wal_target = dir.join("wal_target");
+        let wal_link = sqlite_sidecar_path(&sidecar_db, "-wal");
+        symlink(&wal_target, &wal_link).expect("create symlinked -wal sidecar");
+        let err = AuditStore::open(&sidecar_db)
+            .err()
+            .expect("symlinked -wal sidecar must be rejected");
+        assert!(matches!(err, StoreError::SymlinkNotAllowed(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f7_open_read_only_rejects_uncheckpointed_wal_before_immutable_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_store_test_dir("wal_guard");
+        let sub = dir.join("ro_dir");
+        fs::create_dir_all(&sub).expect("create subdir");
+        let db_path = sub.join("audit.db");
+
+        let store = AuditStore::open(&db_path).expect("create db");
+        drop(store);
+
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        fs::write(&wal_path, b"non-empty-wal-bytes").expect("seed non-empty wal file");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).expect("chmod db 0444");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).expect("chmod dir 0555");
+
+        let err = AuditStore::open_read_only(&db_path)
+            .err()
+            .expect("non-empty -wal must block silent immutable=1 fallback");
+        assert!(matches!(err, StoreError::UncheckpointedWalReadOnly(_)));
+
+        // Restore permissions so temp directory cleanup succeeds.
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).expect("restore dir 0755");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f7_encode_sqlite_uri_path_normalizes_leading_double_slashes() {
+        assert_eq!(
+            encode_sqlite_uri_path(Path::new("//tmp/a#b.db")),
+            "/tmp/a%23b.db"
+        );
+        assert_eq!(
+            encode_sqlite_uri_path(Path::new("///var/db.sqlite")),
+            "/var/db.sqlite"
+        );
+        assert_eq!(
+            encode_sqlite_uri_path(Path::new("/tmp/normal.db")),
+            "/tmp/normal.db"
+        );
+    }
+
+    #[test]
+    fn f10a_open_enables_secure_delete_and_migrates_memo_columns_atomically() {
+        let dir = temp_store_test_dir("secure_delete_migrate");
+        let db_path = dir.join("legacy.db");
+
+        // 1. Seed a legacy database lacking memo_status and memo_text columns.
+        {
+            let conn = Connection::open(&db_path).expect("open legacy sqlite db");
+            conn.execute_batch(
+                "
+                CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    end_block_hash TEXT NOT NULL DEFAULT '',
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                    UNIQUE(network, txid, pool, output_index)
+                );
+                INSERT INTO scan_runs (
+                    network, endpoint, start_height, end_height, end_block_hash,
+                    transparent_gap_limit, detected_count, newly_inserted, already_recorded,
+                    scanned_at_unix
+                ) VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, '', 20, 2, 2, 0, 1700000000);
+                INSERT INTO donations (
+                    network, txid, pool, output_index, amount_zat, block_height,
+                    detected, sender_identified, classification, limitations, first_seen_run_id
+                ) VALUES
+                    ('regtest', 'aa', 'transparent', 0, 1000, 5, 1, 0, 'Insufficient information / Unverifiable', 'none', 1),
+                    ('regtest', 'bb', 'sapling', 0, 2000, 6, 1, 0, 'Insufficient information / Unverifiable', 'none', 1);
+                ",
+            )
+            .expect("seed legacy schema");
+        }
+
+        // 2. Reopen via AuditStore::open and verify PRAGMA secure_delete = 1 and memo migration.
+        let store = AuditStore::open(&db_path).expect("open and migrate legacy db");
+        let secure_delete: i64 = store
+            .conn
+            .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
+            .expect("query PRAGMA secure_delete");
+        assert_eq!(secure_delete, 1, "PRAGMA secure_delete must be ON");
+
+        let donations = store.list_donations("regtest").expect("list migrated rows");
+        assert_eq!(donations.len(), 2);
+        assert_eq!(donations[0].pool, DetectedPool::Transparent);
+        assert_eq!(donations[0].memo_status, MemoStatus::NotApplicable);
+        assert_eq!(donations[0].memo_text, None);
+        assert_eq!(donations[1].pool, DetectedPool::Sapling);
+        assert_eq!(donations[1].memo_status, MemoStatus::NotFetched);
+        assert_eq!(donations[1].memo_text, None);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

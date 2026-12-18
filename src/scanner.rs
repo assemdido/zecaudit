@@ -23,7 +23,9 @@ use zcash_client_backend::proto::service::{
 use zcash_keys::keys::UnifiedIncomingViewingKey;
 use zcash_note_encryption::{try_compact_note_decryption, try_note_decryption};
 use zcash_primitives::transaction::{Transaction, TxId, components::sapling::zip212_enforcement};
-use zcash_protocol::consensus::{BlockHeight, BranchId};
+use zcash_protocol::consensus::{
+    BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters, TEST_NETWORK,
+};
 use zcash_protocol::memo::Memo;
 use zcash_transparent::address::TransparentAddress;
 
@@ -768,13 +770,20 @@ pub fn classify_plaintext_http_policy(endpoint: &str, network: CliNetwork) -> Pl
         return PlaintextHttpPolicy::Allowed;
     }
     let Ok(uri) = endpoint.parse::<Uri>() else {
-        return PlaintextHttpPolicy::Allowed;
+        return PlaintextHttpPolicy::RejectRemote;
     };
-    let is_http = uri
-        .scheme_str()
-        .is_some_and(|s| s.eq_ignore_ascii_case("http"));
-    if !is_http {
-        return PlaintextHttpPolicy::Allowed;
+    let Some(scheme) = uri.scheme_str() else {
+        return PlaintextHttpPolicy::RejectRemote;
+    };
+    if scheme.eq_ignore_ascii_case("https") {
+        return if uri.host().is_some_and(|h| !h.is_empty()) {
+            PlaintextHttpPolicy::Allowed
+        } else {
+            PlaintextHttpPolicy::RejectRemote
+        };
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return PlaintextHttpPolicy::RejectRemote;
     }
     let Some(host) = uri.host() else {
         return PlaintextHttpPolicy::RejectRemote;
@@ -823,6 +832,14 @@ pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError
     let parsed_uri: Uri = endpoint
         .parse()
         .map_err(|_| ScanError::InvalidEndpoint("malformed URL".to_string()))?;
+    if parsed_uri
+        .authority()
+        .is_some_and(|auth| auth.as_str().contains('@'))
+    {
+        return Err(ScanError::InvalidEndpoint(
+            "endpoint URL must not contain embedded userinfo/credentials".to_string(),
+        ));
+    }
     let scheme = parsed_uri.scheme_str().ok_or_else(|| {
         ScanError::InvalidEndpoint("missing URL scheme (expected http:// or https://)".to_string())
     })?;
@@ -892,31 +909,66 @@ pub fn validate_lightd_chain_name(
     }
 }
 
+fn expected_sapling_activation_height(network: CliNetwork) -> Option<u64> {
+    match network {
+        CliNetwork::Mainnet => MAIN_NETWORK
+            .activation_height(NetworkUpgrade::Sapling)
+            .map(|h| u64::from(u32::from(h))),
+        CliNetwork::Testnet => TEST_NETWORK
+            .activation_height(NetworkUpgrade::Sapling)
+            .map(|h| u64::from(u32::from(h))),
+        CliNetwork::Regtest => None,
+    }
+}
+
 /// Validates `GetLightdInfo` (`chain_name` and `sapling_activation_height`) against `--network`.
-/// Zebra + Zaino Regtest servers report `chain_name = "test"` with a custom Sapling activation
-/// height below public Zcash Testnet's height (280,000), so `regtest` accepts `"test"` only when
-/// `sapling_activation_height < 280_000` while still rejecting public Testnet and Mainnet.
+/// - Mainnet and Testnet require both a matching `chain_name` and the exact `zcash_protocol`
+///   Sapling activation height (preventing Regtest servers reporting `chain_name = "test"` with
+///   height `1` from being accepted as public Testnet).
+/// - Zebra + Zaino Regtest servers report `chain_name = "test"` with a custom Sapling activation
+///   height below public Testnet's height, so `regtest` accepts `"test"`/`"testnet"` only when
+///   `sapling_activation_height < testnet_sapling_height` while still rejecting Testnet/Mainnet.
 pub fn validate_lightd_info(
     expected: CliNetwork,
     server_chain_name: &str,
     sapling_activation_height: u64,
 ) -> Result<(), ScanError> {
-    if validate_lightd_chain_name(expected, server_chain_name).is_ok() {
-        return Ok(());
-    }
-
     let normalized = server_chain_name.trim().to_ascii_lowercase();
-    if expected == CliNetwork::Regtest
-        && normalized == "test"
-        && sapling_activation_height < TESTNET_SAPLING_ACTIVATION_HEIGHT
-    {
-        return Ok(());
+    match expected {
+        CliNetwork::Mainnet | CliNetwork::Testnet => {
+            validate_lightd_chain_name(expected, server_chain_name)?;
+            if let Some(expected_sapling) = expected_sapling_activation_height(expected)
+                && sapling_activation_height != expected_sapling
+            {
+                return Err(ScanError::ChainMismatch {
+                    expected: expected.as_str(),
+                    actual: format!(
+                        "{} (sapling_activation_height={}, expected {})",
+                        sanitize_chain_name(server_chain_name),
+                        sapling_activation_height,
+                        expected_sapling
+                    ),
+                });
+            }
+            Ok(())
+        }
+        CliNetwork::Regtest => {
+            if validate_lightd_chain_name(expected, server_chain_name).is_ok() {
+                return Ok(());
+            }
+            let testnet_sapling = expected_sapling_activation_height(CliNetwork::Testnet)
+                .unwrap_or(TESTNET_SAPLING_ACTIVATION_HEIGHT);
+            if matches!(normalized.as_str(), "test" | "testnet")
+                && sapling_activation_height < testnet_sapling
+            {
+                return Ok(());
+            }
+            Err(ScanError::ChainMismatch {
+                expected: expected.as_str(),
+                actual: sanitize_chain_name(server_chain_name),
+            })
+        }
     }
-
-    Err(ScanError::ChainMismatch {
-        expected: expected.as_str(),
-        actual: sanitize_chain_name(server_chain_name),
-    })
 }
 
 /// Computes the starting block height for a transparent address query during Dynamic Gap Limit
@@ -1783,6 +1835,22 @@ fn apply_full_transaction_memos(
     Ok(())
 }
 
+/// Computes the next `pending_rollback_height` to persist for a scan chunk:
+/// clears to `None` on the final chunk or when no reorg is active, and during intermediate
+/// reorg-recovery chunks never lowers `pending_rollback_height` below `rollback_height` even
+/// if the user started scanning before `rollback_height`.
+pub(crate) fn compute_next_pending_rollback_height(
+    reorg_rollback_height: Option<u64>,
+    chunk_end: u64,
+    is_final_chunk: bool,
+) -> Option<u64> {
+    if is_final_chunk {
+        None
+    } else {
+        reorg_rollback_height.map(|rollback_h| chunk_end.saturating_add(1).max(rollback_h))
+    }
+}
+
 /// Scans Zaino gRPC locally in bounded block chunks (`chunk_size`) using the provided UIVK across
 /// Transparent, Sapling, Orchard, and Ironwood. Persists each chunk atomically to SQLite, performs
 /// pre-scan deep reorg checkpoint verification, dynamic gap-limit transparent discovery, unified
@@ -2215,13 +2283,11 @@ pub async fn scan_zaino(
         };
 
         let is_final_chunk = chunk_end == end_height;
-        // Preserve `pending_rollback_height` across intermediate reorg-recovery chunks (`Some(chunk_end + 1)`)
-        // and clear it atomically to `NULL` only on the final chunk so a mid-recovery crash resumes cleanly.
-        let next_pending_rollback_height = if reorg_detected && !is_final_chunk {
-            Some(chunk_end.saturating_add(1))
-        } else {
-            None
-        };
+        // Preserve `pending_rollback_height` across intermediate reorg-recovery chunks without
+        // ever lowering it below `rollback_height`, and clear it atomically to `NULL` only on
+        // the final chunk so a mid-recovery crash resumes cleanly.
+        let next_pending_rollback_height =
+            compute_next_pending_rollback_height(reorg_rollback_height, chunk_end, is_final_chunk);
         // Defer persisting `max_used_transparent_index` until the final chunk succeeds so an
         // interrupted mid-range scan never records an ahead-of-progress transparent high-water mark.
         let persisted_max_tidx = if is_final_chunk {
@@ -2328,9 +2394,10 @@ mod tests {
         MAX_TADDR_STREAM_TXS_PER_ADDRESS, MAX_TRANSPARENT_DERIVED_ADDRESSES, MemoStatus,
         PlaintextHttpOutcome, PlaintextHttpPolicy, ScanError, TransparentAddressStreamValidator,
         apply_full_transaction_memos, build_grpc_endpoint, classify_plaintext_http_policy,
-        connect_and_validate_zaino, enforce_plaintext_http_policy, estimate_compact_block_bytes,
-        get_transaction_with_retry, max_compact_chunk_bytes, process_compact_block, scan_zaino,
-        transparent_query_start_height, validate_lightd_info,
+        compute_next_pending_rollback_height, connect_and_validate_zaino,
+        enforce_plaintext_http_policy, estimate_compact_block_bytes, get_transaction_with_retry,
+        max_compact_chunk_bytes, process_compact_block, scan_zaino, transparent_query_start_height,
+        validate_lightd_info,
     };
     use crate::keys::derive_transparent_address_batch;
     use crate::network::CliNetwork;
@@ -3536,11 +3603,6 @@ mod tests {
         for (url, expected_net, net) in [
             ("http://192.0.2.1:9067", "mainnet", CliNetwork::Mainnet),
             ("http://198.51.100.1:9067", "testnet", CliNetwork::Testnet),
-            (
-                "http://secretuser:secretpass@example.com:9067",
-                "mainnet",
-                CliNetwork::Mainnet,
-            ),
         ] {
             let err = connect_and_validate_zaino(url, net, 1, false)
                 .await
@@ -3549,9 +3611,96 @@ mod tests {
                 err,
                 ScanError::InsecureRemoteEndpoint { network } if network == expected_net
             ));
-            let rendered = err.to_string();
-            assert!(!rendered.contains("secretuser"));
-            assert!(!rendered.contains("secretpass"));
+        }
+    }
+
+    #[test]
+    fn f5_validate_lightd_info_enforces_mainnet_and_testnet_sapling_heights() {
+        // Public network heights must match zcash_protocol consensus constants.
+        assert!(validate_lightd_info(CliNetwork::Mainnet, "main", 419_200).is_ok());
+        assert!(validate_lightd_info(CliNetwork::Mainnet, "mainnet", 419_200).is_ok());
+        assert!(matches!(
+            validate_lightd_info(CliNetwork::Mainnet, "main", 1),
+            Err(ScanError::ChainMismatch {
+                expected: "mainnet",
+                ref actual,
+            }) if actual.contains("sapling_activation_height=1") && actual.contains("expected 419200")
+        ));
+
+        assert!(validate_lightd_info(CliNetwork::Testnet, "test", 280_000).is_ok());
+        assert!(validate_lightd_info(CliNetwork::Testnet, "testnet", 280_000).is_ok());
+        // Regtest server reporting chain_name="test" with sapling=1 must be rejected as Testnet.
+        assert!(matches!(
+            validate_lightd_info(CliNetwork::Testnet, "test", 1),
+            Err(ScanError::ChainMismatch {
+                expected: "testnet",
+                ref actual,
+            }) if actual.contains("sapling_activation_height=1") && actual.contains("expected 280000")
+        ));
+
+        // Regtest accepts regtest or test/testnet with custom height below public Testnet.
+        assert!(validate_lightd_info(CliNetwork::Regtest, "regtest", 1).is_ok());
+        assert!(validate_lightd_info(CliNetwork::Regtest, "test", 1).is_ok());
+        assert!(validate_lightd_info(CliNetwork::Regtest, "testnet", 1).is_ok());
+    }
+
+    #[test]
+    fn f8_classify_plaintext_http_policy_fails_closed_on_unparseable_uris() {
+        for bad_uri in ["not a valid uri", "://bad"] {
+            for net in [CliNetwork::Mainnet, CliNetwork::Testnet] {
+                assert_eq!(
+                    classify_plaintext_http_policy(bad_uri, net),
+                    PlaintextHttpPolicy::RejectRemote,
+                    "unparseable URI '{bad_uri}' must fail closed on {}",
+                    net.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f9_compute_next_pending_rollback_height_never_lowers_below_rollback_height() {
+        assert_eq!(
+            compute_next_pending_rollback_height(Some(195), 119, false),
+            Some(195)
+        );
+        assert_eq!(
+            compute_next_pending_rollback_height(Some(195), 214, false),
+            Some(215)
+        );
+        assert_eq!(
+            compute_next_pending_rollback_height(Some(195), 250, true),
+            None
+        );
+        assert_eq!(compute_next_pending_rollback_height(None, 119, false), None);
+    }
+
+    #[tokio::test]
+    async fn f10c_endpoint_rejects_embedded_userinfo_without_leaking_credentials() {
+        for (url, net) in [
+            (
+                "https://secretuser:secretpass@example.com:443",
+                CliNetwork::Mainnet,
+            ),
+            (
+                "http://secretuser:secretpass@example.com:9067",
+                CliNetwork::Mainnet,
+            ),
+        ] {
+            let build_err = build_grpc_endpoint(url)
+                .expect_err("build_grpc_endpoint must reject embedded userinfo");
+            assert!(matches!(build_err, ScanError::InvalidEndpoint(_)));
+            let build_msg = build_err.to_string();
+            assert!(!build_msg.contains("secretuser"));
+            assert!(!build_msg.contains("secretpass"));
+
+            let conn_err = connect_and_validate_zaino(url, net, 1, false)
+                .await
+                .expect_err("connect_and_validate_zaino must reject embedded userinfo");
+            assert!(matches!(conn_err, ScanError::InvalidEndpoint(_)));
+            let conn_msg = conn_err.to_string();
+            assert!(!conn_msg.contains("secretuser"));
+            assert!(!conn_msg.contains("secretpass"));
         }
     }
 
