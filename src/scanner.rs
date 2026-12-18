@@ -244,6 +244,9 @@ pub enum ScanError {
     InvalidGapLimit(u32),
     InvalidChunkSize,
     InvalidEndpoint(String),
+    InsecureRemoteEndpoint {
+        network: &'static str,
+    },
     TlsConfigFailed(String),
     ConnectFailed(String),
     ChainMismatch {
@@ -308,6 +311,10 @@ impl fmt::Display for ScanError {
             }
             ScanError::InvalidChunkSize => write!(f, "--chunk-size must be at least 1"),
             ScanError::InvalidEndpoint(msg) => write!(f, "invalid Zaino gRPC endpoint: {msg}"),
+            ScanError::InsecureRemoteEndpoint { network } => write!(
+                f,
+                "refusing unencrypted remote http:// endpoint on {network}: plaintext http:// exposes transparent addresses, scan height ranges, and --fetch-memos shielded txids and permits MITM omissions; use https:// (TLS) instead, or pass --allow-insecure-remote explicitly to override"
+            ),
             ScanError::TlsConfigFailed(msg) => {
                 write!(f, "failed to configure TLS for Zaino gRPC endpoint: {msg}")
             }
@@ -624,9 +631,10 @@ where
     run_dynamic_gap_batches_with_floor(gap_limit, None, scan_batch)
 }
 
-/// Returns `true` if `host` refers to a loopback, link-local, RFC 1918 / ULA private address,
-/// or `localhost`. Public hostnames and public IP addresses return `false`.
-pub fn is_local_host(host: &str) -> bool {
+/// Returns `true` if `host` refers strictly to a loopback host (`localhost`, `*.localhost`,
+/// `127.0.0.0/8`, or `::1`). Fail-closed for `0.0.0.0`, `localhost.`, `::ffff:127.0.0.1`,
+/// private LAN IPs, and public hostnames/IPs.
+pub fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
     if bare.is_empty() {
         return false;
@@ -636,32 +644,110 @@ pub fn is_local_host(host: &str) -> bool {
         return true;
     }
     match bare.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` if `host` refers to a non-loopback RFC 1918 / ULA private or link-local IP
+/// (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `fc00::/7`, or `fe80::/10`).
+pub fn is_private_or_link_local_host(host: &str) -> bool {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare.is_empty() {
+        return false;
+    }
+    match bare.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => !v4.is_loopback() && (v4.is_private() || v4.is_link_local()),
         Ok(IpAddr::V6(v6)) => {
-            v6.is_loopback()
-                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+            !v6.is_loopback()
+                && (((v6.segments()[0] & 0xfe00) == 0xfc00)
+                    || ((v6.segments()[0] & 0xffc0) == 0xfe80))
         }
         Err(_) => false,
     }
 }
 
-/// Returns `true` when `endpoint` uses plaintext `http://` to a non-local host on
-/// `mainnet` or `testnet`.
-pub fn is_insecure_remote_endpoint(endpoint: &str, network: CliNetwork) -> bool {
+/// Returns `true` if `host` refers to a loopback, link-local, RFC 1918 / ULA private address,
+/// or `localhost`. Public hostnames and public IP addresses return `false`.
+#[cfg(test)]
+pub fn is_local_host(host: &str) -> bool {
+    is_loopback_host(host) || is_private_or_link_local_host(host)
+}
+
+/// Policy classification for plaintext `http://` Zaino endpoints on a target network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaintextHttpPolicy {
+    Allowed,
+    WarnPrivateLan,
+    RejectRemote,
+}
+
+/// Enforcement outcome returned after evaluating `PlaintextHttpPolicy` with
+/// `--allow-insecure-remote`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaintextHttpOutcome {
+    AllowSilently,
+    WarnPrivateLan,
+    WarnRemoteAllowed,
+}
+
+/// Classifies a plaintext `http://` endpoint according to network and host locality:
+/// - `regtest` and `https://` return `Allowed`.
+/// - `mainnet` / `testnet` loopback `http://` returns `Allowed`.
+/// - `mainnet` / `testnet` private/link-local LAN `http://` returns `WarnPrivateLan`.
+/// - `mainnet` / `testnet` remote/public or unrecognized `http://` returns `RejectRemote`.
+pub fn classify_plaintext_http_policy(endpoint: &str, network: CliNetwork) -> PlaintextHttpPolicy {
     if !matches!(network, CliNetwork::Mainnet | CliNetwork::Testnet) {
-        return false;
+        return PlaintextHttpPolicy::Allowed;
     }
     let Ok(uri) = endpoint.parse::<Uri>() else {
-        return false;
+        return PlaintextHttpPolicy::Allowed;
     };
     let is_http = uri
         .scheme_str()
         .is_some_and(|s| s.eq_ignore_ascii_case("http"));
+    if !is_http {
+        return PlaintextHttpPolicy::Allowed;
+    }
     let Some(host) = uri.host() else {
-        return false;
+        return PlaintextHttpPolicy::RejectRemote;
     };
-    is_http && !is_local_host(host)
+    if is_loopback_host(host) {
+        PlaintextHttpPolicy::Allowed
+    } else if is_private_or_link_local_host(host) {
+        PlaintextHttpPolicy::WarnPrivateLan
+    } else {
+        PlaintextHttpPolicy::RejectRemote
+    }
+}
+
+/// Enforces the plaintext `http://` policy before any TCP/gRPC connection or DB write occurs.
+pub fn enforce_plaintext_http_policy(
+    endpoint: &str,
+    network: CliNetwork,
+    allow_insecure_remote: bool,
+) -> Result<PlaintextHttpOutcome, ScanError> {
+    match classify_plaintext_http_policy(endpoint, network) {
+        PlaintextHttpPolicy::Allowed => Ok(PlaintextHttpOutcome::AllowSilently),
+        PlaintextHttpPolicy::WarnPrivateLan => Ok(PlaintextHttpOutcome::WarnPrivateLan),
+        PlaintextHttpPolicy::RejectRemote => {
+            if allow_insecure_remote {
+                Ok(PlaintextHttpOutcome::WarnRemoteAllowed)
+            } else {
+                Err(ScanError::InsecureRemoteEndpoint {
+                    network: network.as_str(),
+                })
+            }
+        }
+    }
+}
+
+/// Returns `true` when `endpoint` uses plaintext `http://` to a non-local host on
+/// `mainnet` or `testnet`.
+#[cfg(test)]
+pub fn is_insecure_remote_endpoint(endpoint: &str, network: CliNetwork) -> bool {
+    classify_plaintext_http_policy(endpoint, network) == PlaintextHttpPolicy::RejectRemote
 }
 
 /// Validates the gRPC endpoint URL and configures WebPKI TLS (`ClientTlsConfig::with_webpki_roots`)
@@ -787,22 +873,35 @@ pub fn transparent_query_start_height(
 }
 
 /// Connects to the Zaino / Lightwalletd gRPC endpoint (with automatic WebPKI TLS for `https://`,
-/// bounded decoding limits, and connect/request timeouts), warns on `stderr` for non-local
-/// plaintext `http://` on Testnet/Mainnet, verifies `GetLightdInfo`, and validates that
+/// bounded decoding limits, and connect/request timeouts), enforces plaintext `http://` policy on
+/// Testnet/Mainnet (rejecting remote plaintext `http://` unless `allow_insecure_remote` is true,
+/// and warning on private/link-local LAN `http://`), verifies `GetLightdInfo`, and validates that
 /// `start_height <= chain_tip_height` before any database access occurs.
 /// Returns `(client, tip_height, grpc_requests_made)`.
 pub async fn connect_and_validate_zaino(
     endpoint: &str,
     network: CliNetwork,
     start_height: u64,
+    allow_insecure_remote: bool,
 ) -> Result<(CompactTxStreamerClient<Channel>, u64, u64), ScanError> {
     let (grpc_endpoint, uses_tls) = build_grpc_endpoint(endpoint)?;
 
-    if !uses_tls && is_insecure_remote_endpoint(endpoint, network) {
-        eprintln!(
-            "warning: connecting over unencrypted http:// to a non-local {} endpoint; use https:// (TLS) for remote Zaino/Lightwalletd servers",
-            network.as_str()
-        );
+    if !uses_tls {
+        match enforce_plaintext_http_policy(endpoint, network, allow_insecure_remote)? {
+            PlaintextHttpOutcome::AllowSilently => {}
+            PlaintextHttpOutcome::WarnPrivateLan => {
+                eprintln!(
+                    "warning: connecting over unencrypted http:// to a private/link-local LAN {} endpoint; plaintext http:// exposes transparent addresses and (with --fetch-memos) shielded txids to LAN eavesdroppers or MITM attackers -- prefer https:// (TLS) or an encrypted tunnel",
+                    network.as_str()
+                );
+            }
+            PlaintextHttpOutcome::WarnRemoteAllowed => {
+                eprintln!(
+                    "warning: --allow-insecure-remote is enabled; connecting over unencrypted http:// to a remote {} endpoint exposes transparent addresses, scan height ranges, and (with --fetch-memos) shielded txids and permits MITM omissions -- strongly prefer https:// (TLS)",
+                    network.as_str()
+                );
+            }
+        }
     }
 
     let channel = grpc_endpoint
@@ -1895,8 +1994,10 @@ mod tests {
     use super::{
         CompactChunkStreamValidator, DEFAULT_SCAN_CHUNK_SIZE, GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE,
         GRPC_MAX_RAW_TX_DECODING_SIZE, MAX_COMPACT_CHUNK_BYTES_MAX, MAX_COMPACT_CHUNK_BYTES_MIN,
-        ScanError, build_grpc_endpoint, connect_and_validate_zaino, estimate_compact_block_bytes,
-        max_compact_chunk_bytes, scan_zaino, transparent_query_start_height, validate_lightd_info,
+        PlaintextHttpOutcome, PlaintextHttpPolicy, ScanError, build_grpc_endpoint,
+        classify_plaintext_http_policy, connect_and_validate_zaino, enforce_plaintext_http_policy,
+        estimate_compact_block_bytes, max_compact_chunk_bytes, scan_zaino,
+        transparent_query_start_height, validate_lightd_info,
     };
     use crate::keys::derive_transparent_address_batch;
     use crate::network::CliNetwork;
@@ -2204,7 +2305,7 @@ mod tests {
         // Pass 1: initial full scan (1..=100) discovering all 200 active addresses + 20 empty trailing gap.
         let t0 = Instant::now();
         let (mut client, tip, init_rpcs) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
                 .await
                 .expect("connect to local mock gRPC");
         let output1 = scan_zaino(
@@ -2241,7 +2342,7 @@ mod tests {
 
         let t1 = Instant::now();
         let (mut client2, tip2, init_rpcs2) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 101)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 101, false)
                 .await
                 .expect("reconnect to mock gRPC");
         let output2 = scan_zaino(
@@ -2325,7 +2426,7 @@ mod tests {
 
         // Scan 1..=100 with chunk_size = 25 => 4 chunks (1..=25, 26..=50, 51..=75, 76..=100) + 1 retry = 5 GetBlockRange RPCs.
         let (mut client, tip, init_rpcs) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
                 .await
                 .expect("connect to mock gRPC");
         let output = scan_zaino(
@@ -2363,7 +2464,7 @@ mod tests {
         // Subsequent incremental scan from 101..=105 checks reorg checkpoint at 100 cleanly.
         state.tip_height.store(105, Ordering::Relaxed);
         let (mut client2, tip2, init_rpcs2) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 101)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 101, false)
                 .await
                 .expect("reconnect");
         let output2 = scan_zaino(
@@ -2427,7 +2528,7 @@ mod tests {
 
         // 1. Initial normal chunked scan 1..=60 (chunk_size = 20): pending_rollback_height must stay None.
         let (mut client, tip, init_rpcs) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
                 .await
                 .expect("connect");
         let initial = scan_zaino(
@@ -2465,7 +2566,7 @@ mod tests {
             .store(49, Ordering::Relaxed);
 
         let (mut client2, tip2, init_rpcs2) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 60)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 60, false)
                 .await
                 .expect("reconnect for reorg");
         let interrupted = scan_zaino(
@@ -2503,7 +2604,7 @@ mod tests {
             .fail_block_range_at_or_above
             .store(u64::MAX, Ordering::Relaxed);
         let (mut client3, tip3, init_rpcs3) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 55)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 55, false)
                 .await
                 .expect("reconnect after recovery");
         let resumed = scan_zaino(
@@ -2610,7 +2711,7 @@ mod tests {
 
         // 1. Interrupted scan: chunk 1 (1..=20) commits, chunk 2 (21..=40) fails.
         let (mut client, tip, init_rpcs) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
                 .await
                 .expect("connect");
         let res = scan_zaino(
@@ -2645,7 +2746,7 @@ mod tests {
             .fail_block_range_at_or_above
             .store(u64::MAX, Ordering::Relaxed);
         let (mut client2, tip2, init_rpcs2) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 21)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 21, false)
                 .await
                 .expect("reconnect");
         let completed = scan_zaino(
@@ -2847,7 +2948,7 @@ mod tests {
         let mut store = AuditStore::open_in_memory().expect("open in-memory db");
 
         let (mut client, tip, init_rpcs) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
                 .await
                 .expect("connect to mock gRPC");
         let output = scan_zaino(
@@ -2880,7 +2981,7 @@ mod tests {
         state.stream_anomaly_mode.store(2, Ordering::Relaxed);
         state.tip_height.store(8, Ordering::Relaxed);
         let (mut client2, tip2, init_rpcs2) =
-            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 6)
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 6, false)
                 .await
                 .expect("reconnect to mock gRPC");
         let err = scan_zaino(
@@ -2915,6 +3016,139 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn plaintext_http_policy_enforces_loopback_private_lan_and_remote_rejection() {
+        // 1. Remote plaintext http:// on mainnet & testnet is rejected by default.
+        for (url, net, expected_net) in [
+            ("http://example.com:9067", CliNetwork::Mainnet, "mainnet"),
+            ("http://192.0.2.1:9067", CliNetwork::Mainnet, "mainnet"),
+            ("http://198.51.100.1:9067", CliNetwork::Testnet, "testnet"),
+        ] {
+            assert_eq!(
+                classify_plaintext_http_policy(url, net),
+                PlaintextHttpPolicy::RejectRemote
+            );
+            let err = enforce_plaintext_http_policy(url, net, false)
+                .expect_err("remote plaintext http:// must be rejected by default");
+            assert!(matches!(
+                err,
+                ScanError::InsecureRemoteEndpoint { network } if network == expected_net
+            ));
+            let rendered = err.to_string();
+            assert!(rendered.contains(expected_net));
+            assert!(rendered.contains("--allow-insecure-remote"));
+            assert!(rendered.contains("https://"));
+
+            // Explicit opt-in permits connection with remote warning outcome.
+            assert_eq!(
+                enforce_plaintext_http_policy(url, net, true)
+                    .expect("explicit opt-in must permit remote http://"),
+                PlaintextHttpOutcome::WarnRemoteAllowed
+            );
+        }
+
+        // 2. Regtest allows both local and remote http:// silently without opt-in.
+        for url in ["http://127.0.0.1:28137", "http://example.com:28137"] {
+            assert_eq!(
+                enforce_plaintext_http_policy(url, CliNetwork::Regtest, false).unwrap(),
+                PlaintextHttpOutcome::AllowSilently
+            );
+        }
+
+        // 3. Loopback http:// on mainnet/testnet is allowed silently without opt-in.
+        for url in [
+            "http://localhost:9067",
+            "http://LOCALHOST:9067",
+            "http://sub.localhost:9067",
+            "http://127.0.0.1:9067",
+            "http://127.0.0.2:9067",
+            "http://[::1]:9067",
+        ] {
+            for net in [CliNetwork::Mainnet, CliNetwork::Testnet] {
+                assert_eq!(
+                    enforce_plaintext_http_policy(url, net, false).unwrap(),
+                    PlaintextHttpOutcome::AllowSilently,
+                    "loopback {url} must be allowed silently on {}",
+                    net.as_str()
+                );
+            }
+        }
+
+        // 4. Private / link-local LAN http:// triggers warning (not silent allow, not hard reject).
+        for url in [
+            "http://10.0.0.5:9067",
+            "http://172.16.0.5:9067",
+            "http://192.168.1.10:9067",
+            "http://169.254.1.10:9067",
+            "http://[fd00::1]:9067",
+            "http://[fe80::1]:9067",
+        ] {
+            for net in [CliNetwork::Mainnet, CliNetwork::Testnet] {
+                assert_eq!(
+                    enforce_plaintext_http_policy(url, net, false).unwrap(),
+                    PlaintextHttpOutcome::WarnPrivateLan,
+                    "private LAN {url} must warn on {}",
+                    net.as_str()
+                );
+            }
+        }
+
+        // 5. Fail-closed spoof and edge-case hosts must be rejected by default.
+        for url in [
+            "http://0.0.0.0:9067",
+            "http://localhost.:9067",
+            "http://[::ffff:127.0.0.1]:9067",
+            "http://127.0.0.1.example.com:9067",
+            "http://localhost@example.com:9067",
+        ] {
+            for net in [CliNetwork::Mainnet, CliNetwork::Testnet] {
+                assert!(
+                    matches!(
+                        enforce_plaintext_http_policy(url, net, false),
+                        Err(ScanError::InsecureRemoteEndpoint { .. })
+                    ),
+                    "edge-case URL {url} must be rejected fail-closed on {}",
+                    net.as_str()
+                );
+            }
+        }
+
+        // 6. Sanitized error message must never leak userinfo credentials.
+        let cred_err = enforce_plaintext_http_policy(
+            "http://secretuser:secretpass@example.com:9067",
+            CliNetwork::Mainnet,
+            false,
+        )
+        .expect_err("userinfo URL must be rejected");
+        let cred_msg = cred_err.to_string();
+        assert!(!cred_msg.contains("secretuser"));
+        assert!(!cred_msg.contains("secretpass"));
+    }
+
+    #[tokio::test]
+    async fn connect_and_validate_zaino_rejects_remote_http_before_network_connect() {
+        for (url, expected_net, net) in [
+            ("http://192.0.2.1:9067", "mainnet", CliNetwork::Mainnet),
+            ("http://198.51.100.1:9067", "testnet", CliNetwork::Testnet),
+            (
+                "http://secretuser:secretpass@example.com:9067",
+                "mainnet",
+                CliNetwork::Mainnet,
+            ),
+        ] {
+            let err = connect_and_validate_zaino(url, net, 1, false)
+                .await
+                .expect_err("connect_and_validate_zaino must reject remote http:// immediately");
+            assert!(matches!(
+                err,
+                ScanError::InsecureRemoteEndpoint { network } if network == expected_net
+            ));
+            let rendered = err.to_string();
+            assert!(!rendered.contains("secretuser"));
+            assert!(!rendered.contains("secretpass"));
+        }
     }
 
     #[tokio::test]

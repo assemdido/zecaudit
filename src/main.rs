@@ -81,6 +81,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_gap: bool,
 
+        /// Explicitly allow connecting over unencrypted http:// to a remote mainnet/testnet endpoint (rejected by default).
+        #[arg(long, default_value_t = false)]
+        allow_insecure_remote: bool,
+
         /// Path to the local SQLite database for persisting scan runs and donations.
         #[arg(long, default_value = "zecaudit.db")]
         db: PathBuf,
@@ -170,6 +174,7 @@ async fn main() -> ExitCode {
             chunk_size,
             fetch_memos,
             allow_gap,
+            allow_insecure_remote,
             db,
         } => {
             let uivk = match decode_uivk_file(&uivk_file, network) {
@@ -180,14 +185,20 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let (mut client, tip_height, initial_grpc_requests) =
-                match connect_and_validate_zaino(&endpoint, network, start_height).await {
-                    Ok(res) => res,
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                };
+            let (mut client, tip_height, initial_grpc_requests) = match connect_and_validate_zaino(
+                &endpoint,
+                network,
+                start_height,
+                allow_insecure_remote,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
 
             let mut audit_store = match AuditStore::open(&db) {
                 Ok(s) => s,
@@ -1513,7 +1524,7 @@ mod tests {
         assert!(!is_local_host("mainnet.lightwalletd.com"));
         assert!(!is_local_host("8.8.8.8"));
 
-        // Non-local http:// on mainnet or testnet must trigger warning
+        // Non-local http:// on mainnet or testnet is classified as insecure remote (rejected by default)
         assert!(is_insecure_remote_endpoint(
             "http://mainnet.lightwalletd.com:9067",
             CliNetwork::Mainnet
@@ -1558,6 +1569,57 @@ mod tests {
             "http://remote-regtest.example:28137",
             CliNetwork::Regtest
         ));
+    }
+
+    #[test]
+    fn cli_scan_allow_insecure_remote_flag_defaults_false_and_accepts_opt_in() {
+        use super::{Cli, Commands};
+        use clap::Parser;
+
+        let default_cli = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "dummy.uivk",
+            "--network",
+            "mainnet",
+            "--endpoint",
+            "https://example.com:443",
+        ])
+        .expect("parse default scan CLI");
+        match default_cli.command {
+            Commands::Scan {
+                allow_insecure_remote,
+                ..
+            } => assert!(
+                !allow_insecure_remote,
+                "--allow-insecure-remote must default to false"
+            ),
+            _ => panic!("expected Scan subcommand"),
+        }
+
+        let opt_in_cli = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "dummy.uivk",
+            "--network",
+            "testnet",
+            "--endpoint",
+            "http://198.51.100.1:9067",
+            "--allow-insecure-remote",
+        ])
+        .expect("parse opt-in scan CLI");
+        match opt_in_cli.command {
+            Commands::Scan {
+                allow_insecure_remote,
+                ..
+            } => assert!(
+                allow_insecure_remote,
+                "--allow-insecure-remote must parse as true when passed"
+            ),
+            _ => panic!("expected Scan subcommand"),
+        }
     }
 
     #[test]
