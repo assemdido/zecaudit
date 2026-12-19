@@ -356,13 +356,13 @@ mod tests {
     };
     use crate::scanner::{
         CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus,
-        RISK_ASSESSMENT_NO_FLAGS, ScanError, ScanOutput, TESTNET_SAPLING_ACTIVATION_HEIGHT,
-        VERIFICATION_SHIELDED_FUNDED_TRANSPARENT, VERIFICATION_SHIELDED_UNVERIFIABLE,
-        VERIFICATION_TRANSPARENT_INSPECTED, build_grpc_endpoint, format_zat_as_zec,
-        is_insecure_remote_endpoint, is_local_host, parse_decrypted_memo,
-        resolve_reorg_and_recovery, run_dynamic_gap_batches, run_dynamic_gap_batches_with_floor,
-        scan_output_to_json, summarize_payments, validate_lightd_chain_name, validate_lightd_info,
-        validate_no_scan_gap,
+        RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY, RISK_ASSESSMENT_NO_FLAGS, ScanError, ScanOutput,
+        TESTNET_SAPLING_ACTIVATION_HEIGHT, VERIFICATION_SHIELDED_FUNDED_TRANSPARENT,
+        VERIFICATION_SHIELDED_UNVERIFIABLE, VERIFICATION_TRANSPARENT_INSPECTED,
+        build_grpc_endpoint, format_zat_as_zec, is_insecure_remote_endpoint, is_local_host,
+        parse_decrypted_memo, resolve_reorg_and_recovery, run_dynamic_gap_batches,
+        run_dynamic_gap_batches_with_floor, scan_output_to_json, summarize_payments,
+        validate_lightd_chain_name, validate_lightd_info, validate_no_scan_gap,
     };
     use crate::store::{AuditStore, PersistCounts, StoreError, encode_sqlite_uri_path};
 
@@ -793,7 +793,7 @@ mod tests {
         assert_eq!(&rows[0][8], "true");
         assert_eq!(&rows[0][9], "false");
         assert_eq!(&rows[0][10], VERIFICATION_SHIELDED_UNVERIFIABLE);
-        assert_eq!(&rows[0][11], RISK_ASSESSMENT_NO_FLAGS);
+        assert_eq!(&rows[0][11], RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY);
         // Row 1: block 108, confirmations 3, txid cc.. (ironwood, 1.50000000 ZEC)
         assert_eq!(&rows[1][1], "108");
         assert_eq!(&rows[1][2], "3");
@@ -2260,7 +2260,10 @@ mod tests {
             p_list[0]["verification_status"],
             VERIFICATION_SHIELDED_UNVERIFIABLE
         );
-        assert_eq!(p_list[0]["risk_assessment"], RISK_ASSESSMENT_NO_FLAGS);
+        assert_eq!(
+            p_list[0]["risk_assessment"],
+            RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY
+        );
         assert_eq!(
             p_list[0]["classification"],
             "Insufficient information / Unverifiable"
@@ -2276,7 +2279,10 @@ mod tests {
             p_list[3]["verification_status"],
             VERIFICATION_SHIELDED_FUNDED_TRANSPARENT
         );
-        assert_eq!(p_list[3]["risk_assessment"], RISK_ASSESSMENT_NO_FLAGS);
+        assert_eq!(
+            p_list[3]["risk_assessment"],
+            RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY
+        );
 
         // Backward compatibility: verify a legacy v0.1.0-shaped signed report (missing all v0.1.2 & v0.2.0 optional fields).
         let (sk, _) = load_or_generate_signing_key(&key_path).expect("load signing key");

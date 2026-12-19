@@ -44,17 +44,22 @@ pub const GRPC_REQUEST_TIMEOUT_SECS: u64 = 60;
 pub const GRPC_STREAM_MESSAGE_TIMEOUT_SECS: u64 = 30;
 pub const GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS: u64 = 600;
 pub const GRPC_TADDR_STREAM_TIMEOUT_SECS: u64 = 300;
+pub const GRPC_TADDR_SCAN_TOTAL_TIMEOUT_SECS: u64 = 1_800;
 pub const MAX_COMPACT_CHUNK_BYTES_MIN: usize = 16 * 1024 * 1024;
 pub const MAX_COMPACT_CHUNK_BYTES_PER_BLOCK: usize = 2 * 1024 * 1024;
 pub const MAX_COMPACT_CHUNK_BYTES_MAX: usize = 512 * 1024 * 1024;
 pub const MAX_TADDR_STREAM_TXS_PER_ADDRESS: usize = 100_000;
 pub const MAX_TADDR_STREAM_BYTES_PER_ADDRESS: usize = 512 * 1024 * 1024;
+pub const MAX_TADDR_SCAN_TOTAL_TXS: usize = 500_000;
+pub const MAX_TADDR_SCAN_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_TRANSPARENT_DERIVED_ADDRESSES: u32 = MAX_GAP_LIMIT;
 const GRPC_MAX_ATTEMPTS: usize = 3;
 
 pub const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
 pub const CLASSIFICATION_NO_RISK_INDICATORS: &str =
     "No automated risk flags triggered (not an AML/compliance clearance)";
+pub const CLASSIFICATION_POTENTIAL_RISK: &str = "Potential risk indicators detected";
+pub const CLASSIFICATION_HIGH_RISK: &str = "High-risk association detected";
 
 pub const VERIFICATION_SHIELDED_UNVERIFIABLE: &str =
     "Cryptographically Verified Receipt (Shielded Unverifiable Origin)";
@@ -63,6 +68,10 @@ pub const VERIFICATION_SHIELDED_FUNDED_TRANSPARENT: &str =
 pub const VERIFICATION_TRANSPARENT_INSPECTED: &str =
     "Cryptographically Verified Receipt (Transparent Inputs Inspected)";
 pub const RISK_ASSESSMENT_NO_FLAGS: &str = "No automated risk indicators triggered";
+pub const RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY: &str =
+    "Insufficient on-chain visibility for automated risk screening";
+pub const RISK_ASSESSMENT_POTENTIAL_FLAGS: &str = "Potential risk indicators detected";
+pub const RISK_ASSESSMENT_HIGH_RISK: &str = "High-risk association detected";
 
 /// Derives the orthogonal `verification_status` (what was cryptographically verified on-chain)
 /// and `risk_assessment` (automated risk flag outcome) from a payment's pool and inspection facts.
@@ -88,7 +97,22 @@ pub fn derive_verification_and_risk(
             }
         }
     };
-    (verification_status, RISK_ASSESSMENT_NO_FLAGS)
+    let risk_assessment =
+        if classification == CLASSIFICATION_HIGH_RISK || classification.contains("High-risk") {
+            RISK_ASSESSMENT_HIGH_RISK
+        } else if classification == CLASSIFICATION_POTENTIAL_RISK
+            || classification.contains("Potential risk")
+        {
+            RISK_ASSESSMENT_POTENTIAL_FLAGS
+        } else if classification == CLASSIFICATION_NO_RISK_INDICATORS
+            || classification.contains("No automated risk")
+            || classification.contains("No known risk")
+        {
+            RISK_ASSESSMENT_NO_FLAGS
+        } else {
+            RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY
+        };
+    (verification_status, risk_assessment)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1390,6 +1414,173 @@ impl TransparentAddressStreamValidator {
     }
 }
 
+/// Aggregate resource budget enforced across the entire transparent scan phase (all derived
+/// addresses combined) to bound total transactions, total raw bytes, and wall-clock duration.
+#[derive(Debug, Clone)]
+pub(crate) struct TransparentScanAggregateValidator {
+    txs_seen: usize,
+    cumulative_bytes: u64,
+    max_total_txs: usize,
+    max_total_bytes: u64,
+    deadline: tokio::time::Instant,
+    timeout_secs: u64,
+}
+
+impl TransparentScanAggregateValidator {
+    pub(crate) fn new(max_total_txs: usize, max_total_bytes: u64, timeout_secs: u64) -> Self {
+        Self::with_deadline(
+            max_total_txs,
+            max_total_bytes,
+            tokio::time::Instant::now() + Duration::from_secs(timeout_secs),
+            timeout_secs,
+        )
+    }
+
+    pub(crate) fn with_deadline(
+        max_total_txs: usize,
+        max_total_bytes: u64,
+        deadline: tokio::time::Instant,
+        timeout_secs: u64,
+    ) -> Self {
+        Self {
+            txs_seen: 0,
+            cumulative_bytes: 0,
+            max_total_txs,
+            max_total_bytes,
+            deadline,
+            timeout_secs,
+        }
+    }
+
+    pub(crate) fn remaining_time(&self) -> Result<Duration, ScanError> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ScanError::TaddrStreamLimitExceeded {
+                detail: format!(
+                    "aggregate transparent scan exceeded total deadline of {}s",
+                    self.timeout_secs
+                ),
+            });
+        }
+        Ok(remaining)
+    }
+
+    pub(crate) fn validate_tx(&mut self, raw_tx: &RawTransaction) -> Result<(), ScanError> {
+        self.remaining_time()?;
+        let next_txs = self.txs_seen.saturating_add(1);
+        if next_txs > self.max_total_txs {
+            return Err(ScanError::TaddrStreamLimitExceeded {
+                detail: format!(
+                    "aggregate transparent scan received more than {} transactions across all addresses",
+                    self.max_total_txs
+                ),
+            });
+        }
+        let next_bytes = self
+            .cumulative_bytes
+            .saturating_add(raw_tx.data.len() as u64);
+        if next_bytes > self.max_total_bytes {
+            return Err(ScanError::TaddrStreamLimitExceeded {
+                detail: format!(
+                    "aggregate transparent scan exceeded {} byte budget ({} bytes received)",
+                    self.max_total_bytes, next_bytes
+                ),
+            });
+        }
+        self.txs_seen = next_txs;
+        self.cumulative_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+/// Classifies the funding provenance of a transparent output from transaction input flags.
+/// Mixed transactions combining transparent inputs with shielded spends are treated as
+/// unverifiable because the shielded funding origin cannot be inspected on-chain.
+pub(crate) fn classify_transparent_funding(
+    is_coinbase: bool,
+    has_transparent_inputs: bool,
+    has_shielded_spends: bool,
+) -> (bool, &'static str, &'static str) {
+    if has_transparent_inputs && has_shielded_spends {
+        (
+            false,
+            CLASSIFICATION_UNVERIFIABLE,
+            "Transparent output in a mixed transaction combining transparent inputs with shielded spends: shielded funding origin is cryptographically hidden on-chain and full provenance cannot be verified.",
+        )
+    } else if has_transparent_inputs {
+        (
+            true,
+            CLASSIFICATION_NO_RISK_INDICATORS,
+            "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone.",
+        )
+    } else if is_coinbase {
+        (
+            false,
+            CLASSIFICATION_NO_RISK_INDICATORS,
+            "Coinbase reward output: generated by block mining with no sender address.",
+        )
+    } else if has_shielded_spends {
+        (
+            false,
+            CLASSIFICATION_UNVERIFIABLE,
+            "Transparent output funded from a shielded pool (no transparent inputs): sender address and origin are cryptographically hidden on-chain and cannot be verified.",
+        )
+    } else {
+        (
+            false,
+            CLASSIFICATION_UNVERIFIABLE,
+            "No transparent inputs observed; funding origin could not be verified from on-chain data.",
+        )
+    }
+}
+
+/// Computes the clamped minimum required end index for dynamic gap-limit scanning so rescans
+/// near `max_addresses` never require expanding past index `max_addresses - 1`.
+pub(crate) fn compute_min_required_transparent_end(
+    prior_max_used_tidx: Option<u32>,
+    gap_limit: u32,
+    max_addresses: u32,
+) -> u32 {
+    prior_max_used_tidx
+        .map_or(0, |idx| idx.saturating_add(1).saturating_add(gap_limit))
+        .min(max_addresses)
+}
+
+/// Computes the clamped batch size for the current `batch_start` so derived indices never reach
+/// or exceed `max_addresses`.
+pub(crate) fn compute_transparent_batch_size(
+    batch_start: u32,
+    gap_limit: u32,
+    max_addresses: u32,
+) -> Option<u32> {
+    if batch_start >= max_addresses || gap_limit == 0 {
+        return None;
+    }
+    Some(gap_limit.min(max_addresses - batch_start))
+}
+
+/// Determines whether dynamic gap expansion should continue, exit cleanly, or fail because
+/// active usage genuinely requires expanding past `max_addresses - 1`.
+pub(crate) fn should_continue_transparent_gap_scan(
+    batch_had_activity: bool,
+    next_start: u32,
+    min_required_end: u32,
+    max_addresses: u32,
+) -> Result<bool, ScanError> {
+    if !batch_had_activity && next_start >= min_required_end {
+        return Ok(false);
+    }
+    if next_start >= max_addresses {
+        if batch_had_activity {
+            return Err(ScanError::TransparentGapLimitExceeded { max_addresses });
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 #[derive(Default)]
 struct CompactChunkOutcome {
     payments: Vec<DetectedPayment>,
@@ -1971,16 +2162,29 @@ pub async fn scan_zaino(
         let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
         let taddr_msg_timeout = Duration::from_secs(GRPC_STREAM_MESSAGE_TIMEOUT_SECS);
         let taddr_total_timeout = Duration::from_secs(GRPC_TADDR_STREAM_TIMEOUT_SECS);
-        let min_required_end =
-            prior_max_used_tidx.map_or(0, |idx| idx.saturating_add(1).saturating_add(gap_limit));
+        let mut aggregate_taddr_validator = TransparentScanAggregateValidator::new(
+            MAX_TADDR_SCAN_TOTAL_TXS,
+            MAX_TADDR_SCAN_TOTAL_BYTES,
+            GRPC_TADDR_SCAN_TOTAL_TIMEOUT_SECS,
+        );
+        let min_required_end = compute_min_required_transparent_end(
+            prior_max_used_tidx,
+            gap_limit,
+            MAX_TRANSPARENT_DERIVED_ADDRESSES,
+        );
         let mut batch_start = 0u32;
         loop {
-            if batch_start >= MAX_TRANSPARENT_DERIVED_ADDRESSES {
+            let Some(effective_batch_size) = compute_transparent_batch_size(
+                batch_start,
+                gap_limit,
+                MAX_TRANSPARENT_DERIVED_ADDRESSES,
+            ) else {
                 return Err(ScanError::TransparentGapLimitExceeded {
                     max_addresses: MAX_TRANSPARENT_DERIVED_ADDRESSES,
                 });
-            }
-            let batch = derive_transparent_address_batch(uivk, network, batch_start, gap_limit)?;
+            };
+            let batch =
+                derive_transparent_address_batch(uivk, network, batch_start, effective_batch_size)?;
             if batch.is_empty() {
                 break;
             }
@@ -2014,31 +2218,49 @@ pub async fn scan_zaino(
                     }),
                 };
 
+                let open_timeout = req_timeout.min(aggregate_taddr_validator.remaining_time()?);
                 grpc_counter.fetch_add(1, Ordering::Relaxed);
-                let mut tx_stream = match tokio::time::timeout(
-                    req_timeout,
+                let open_res = match tokio::time::timeout(
+                    open_timeout,
                     client.get_taddress_transactions(filter.clone()),
                 )
                 .await
-                .map_err(|_| {
-                    ScanError::GrpcFailed(format!(
-                        "GetTaddressTransactions: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s opening stream"
-                    ))
-                })? {
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        aggregate_taddr_validator.remaining_time()?;
+                        return Err(ScanError::GrpcFailed(format!(
+                            "GetTaddressTransactions: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s opening stream"
+                        )));
+                    }
+                };
+                let mut tx_stream = match open_res {
                     Ok(resp) => resp.into_inner(),
                     Err(status) if status.code() == Code::Unimplemented => {
+                        let fallback_timeout =
+                            req_timeout.min(aggregate_taddr_validator.remaining_time()?);
                         grpc_counter.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::timeout(req_timeout, client.get_taddress_txids(filter))
-                            .await
-                            .map_err(|_| {
-                                ScanError::GrpcFailed(format!(
+                        match tokio::time::timeout(
+                            fallback_timeout,
+                            client.get_taddress_txids(filter),
+                        )
+                        .await
+                        {
+                            Ok(res) => res
+                                .map_err(|e| {
+                                    ScanError::GrpcFailed(format!(
+                                        "GetTaddressTxids: {}",
+                                        e.message()
+                                    ))
+                                })?
+                                .into_inner(),
+                            Err(_) => {
+                                aggregate_taddr_validator.remaining_time()?;
+                                return Err(ScanError::GrpcFailed(format!(
                                     "GetTaddressTxids: timed out after {GRPC_REQUEST_TIMEOUT_SECS}s opening stream"
-                                ))
-                            })?
-                            .map_err(|e| {
-                                ScanError::GrpcFailed(format!("GetTaddressTxids: {}", e.message()))
-                            })?
-                            .into_inner()
+                                )));
+                            }
+                        }
                     }
                     Err(status) => {
                         return Err(ScanError::GrpcFailed(format!(
@@ -2062,11 +2284,14 @@ pub async fn scan_zaino(
                             "GetTaddressTransactions stream: exceeded total stream deadline of {GRPC_TADDR_STREAM_TIMEOUT_SECS}s"
                         )));
                     }
-                    let step_timeout = taddr_msg_timeout.min(remaining);
+                    let agg_remaining = aggregate_taddr_validator.remaining_time()?;
+                    let step_timeout = taddr_msg_timeout.min(remaining).min(agg_remaining);
                     let next_msg = tokio::time::timeout(step_timeout, tx_stream.message())
                         .await
                         .map_err(|_| {
-                            if step_timeout == remaining {
+                            if let Err(agg_err) = aggregate_taddr_validator.remaining_time() {
+                                agg_err
+                            } else if step_timeout == remaining {
                                 ScanError::GrpcFailed(format!(
                                     "GetTaddressTransactions stream: exceeded total stream deadline of {GRPC_TADDR_STREAM_TIMEOUT_SECS}s"
                                 ))
@@ -2086,8 +2311,9 @@ pub async fn scan_zaino(
                         break;
                     };
 
-                    // Enforce per-address tx-count and cumulative-byte limits even on skipped heights.
+                    // Enforce per-address and aggregate tx-count / byte limits even on skipped heights.
                     taddr_validator.validate_tx(&raw_tx)?;
+                    aggregate_taddr_validator.validate_tx(&raw_tx)?;
 
                     if raw_tx.height == 0 || raw_tx.height == u64::MAX || raw_tx.height > end_height
                     {
@@ -2144,32 +2370,12 @@ pub async fn scan_zaino(
                             .ironwood_bundle()
                             .is_some_and(|b| b.flags().spends_enabled() && !b.actions().is_empty());
 
-                    let (sender_identified, classification, limitations) = if has_transparent_inputs
-                    {
-                        (
-                            true,
-                            CLASSIFICATION_NO_RISK_INDICATORS,
-                            "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone.",
-                        )
-                    } else if is_coinbase {
-                        (
-                            false,
-                            CLASSIFICATION_NO_RISK_INDICATORS,
-                            "Coinbase reward output: generated by block mining with no sender address.",
-                        )
-                    } else if has_shielded_spends {
-                        (
-                            false,
-                            CLASSIFICATION_UNVERIFIABLE,
-                            "Transparent output funded from a shielded pool (no transparent inputs): sender address and origin are cryptographically hidden on-chain and cannot be verified.",
-                        )
-                    } else {
-                        (
-                            false,
-                            CLASSIFICATION_UNVERIFIABLE,
-                            "No transparent inputs observed; funding origin could not be verified from on-chain data.",
-                        )
-                    };
+                    let (sender_identified, classification, limitations) =
+                        classify_transparent_funding(
+                            is_coinbase,
+                            has_transparent_inputs,
+                            has_shielded_spends,
+                        );
 
                     for (vout_idx, tx_out) in t_bundle.vout().iter().enumerate() {
                         let Some(recipient) = tx_out.recipient_address() else {
@@ -2209,8 +2415,13 @@ pub async fn scan_zaino(
                 }
             }
 
-            let next_start = batch_start.saturating_add(gap_limit);
-            if !batch_had_activity && next_start >= min_required_end {
+            let next_start = batch_start.saturating_add(effective_batch_size);
+            if !should_continue_transparent_gap_scan(
+                batch_had_activity,
+                next_start,
+                min_required_end,
+                MAX_TRANSPARENT_DERIVED_ADDRESSES,
+            )? {
                 break;
             }
             batch_start = next_start;
@@ -4051,10 +4262,242 @@ mod tests {
         const {
             assert!(MAX_TADDR_STREAM_TXS_PER_ADDRESS >= 10_000);
             assert!(MAX_TADDR_STREAM_BYTES_PER_ADDRESS >= 64 * 1024 * 1024);
+            assert!(super::MAX_TADDR_SCAN_TOTAL_TXS >= MAX_TADDR_STREAM_TXS_PER_ADDRESS);
+            assert!(super::MAX_TADDR_SCAN_TOTAL_BYTES >= MAX_TADDR_STREAM_BYTES_PER_ADDRESS as u64);
+            assert!(super::GRPC_TADDR_SCAN_TOTAL_TIMEOUT_SECS >= GRPC_TADDR_STREAM_TIMEOUT_SECS);
             assert!(MAX_TRANSPARENT_DERIVED_ADDRESSES >= 220);
             assert!(GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS > super::GRPC_REQUEST_TIMEOUT_SECS);
             assert!(GRPC_TADDR_STREAM_TIMEOUT_SECS > super::GRPC_REQUEST_TIMEOUT_SECS);
         }
+    }
+
+    #[test]
+    fn v026_mixed_funding_classification_and_risk_assessment_axes() {
+        // 1. Mixed transparent inputs + shielded spends must be unverifiable with sender_identified = false.
+        let (sender_id, class, lim) = super::classify_transparent_funding(false, true, true);
+        assert!(!sender_id);
+        assert_eq!(class, super::CLASSIFICATION_UNVERIFIABLE);
+        assert!(lim.contains("mixed transaction"));
+        assert!(lim.contains("shielded spends"));
+        assert_eq!(
+            super::derive_verification_and_risk(DetectedPool::Transparent, sender_id, class, lim),
+            (
+                super::VERIFICATION_SHIELDED_FUNDED_TRANSPARENT,
+                super::RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+            )
+        );
+
+        // 2. Pure transparent inputs remain inspected with no risk flags.
+        let (t_id, t_class, t_lim) = super::classify_transparent_funding(false, true, false);
+        assert!(t_id);
+        assert_eq!(t_class, super::CLASSIFICATION_NO_RISK_INDICATORS);
+        assert_eq!(
+            super::derive_verification_and_risk(DetectedPool::Transparent, t_id, t_class, t_lim),
+            (
+                super::VERIFICATION_TRANSPARENT_INSPECTED,
+                super::RISK_ASSESSMENT_NO_FLAGS,
+            )
+        );
+
+        // 3. Coinbase remains inspected with sender_identified = false and no risk flags.
+        let (cb_id, cb_class, cb_lim) = super::classify_transparent_funding(true, false, false);
+        assert!(!cb_id);
+        assert_eq!(cb_class, super::CLASSIFICATION_NO_RISK_INDICATORS);
+        assert_eq!(
+            super::derive_verification_and_risk(DetectedPool::Transparent, cb_id, cb_class, cb_lim,),
+            (
+                super::VERIFICATION_TRANSPARENT_INSPECTED,
+                super::RISK_ASSESSMENT_NO_FLAGS,
+            )
+        );
+
+        // 4. Pure shielded-funded transparent output is unverifiable with insufficient visibility.
+        let (sf_id, sf_class, sf_lim) = super::classify_transparent_funding(false, false, true);
+        assert!(!sf_id);
+        assert_eq!(sf_class, super::CLASSIFICATION_UNVERIFIABLE);
+        assert_eq!(
+            super::derive_verification_and_risk(DetectedPool::Transparent, sf_id, sf_class, sf_lim,),
+            (
+                super::VERIFICATION_SHIELDED_FUNDED_TRANSPARENT,
+                super::RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+            )
+        );
+
+        // 5. Distinct risk_assessment outputs across all classification labels (fail-closed default).
+        assert_eq!(
+            super::derive_verification_and_risk(
+                DetectedPool::Transparent,
+                true,
+                super::CLASSIFICATION_POTENTIAL_RISK,
+                "Transparent inputs are observable",
+            )
+            .1,
+            super::RISK_ASSESSMENT_POTENTIAL_FLAGS
+        );
+        assert_eq!(
+            super::derive_verification_and_risk(
+                DetectedPool::Transparent,
+                true,
+                super::CLASSIFICATION_HIGH_RISK,
+                "Transparent inputs are observable",
+            )
+            .1,
+            super::RISK_ASSESSMENT_HIGH_RISK
+        );
+        assert_eq!(
+            super::derive_verification_and_risk(
+                DetectedPool::Transparent,
+                true,
+                "No known risk indicators detected",
+                "Transparent inputs are observable",
+            )
+            .1,
+            super::RISK_ASSESSMENT_NO_FLAGS
+        );
+        assert_eq!(
+            super::derive_verification_and_risk(
+                DetectedPool::Ironwood,
+                false,
+                "Unknown custom label",
+                "Ironwood shielded",
+            ),
+            (
+                super::VERIFICATION_SHIELDED_UNVERIFIABLE,
+                super::RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+            )
+        );
+    }
+
+    #[test]
+    fn v026_transparent_cap_clamping_and_near_cap_rescan_completion() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        // 1. derive_transparent_address_batch strictly enforces start_index + batch_size <= 10_000.
+        let last_ten = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 9_990, 10)
+            .expect("indices 9990..10000 must succeed");
+        assert_eq!(last_ten.len(), 10);
+        assert_eq!(
+            derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 9_990, 11).unwrap_err(),
+            crate::keys::KeyError::InvalidGapLimit {
+                value: 10_001,
+                max: MAX_GAP_LIMIT,
+            }
+        );
+        assert_eq!(
+            derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 10_000, 1).unwrap_err(),
+            crate::keys::KeyError::InvalidGapLimit {
+                value: 10_001,
+                max: MAX_GAP_LIMIT,
+            }
+        );
+
+        let simulate = |gap_limit: u32, prior_max: Option<u32>, active: &[u32]| {
+            let min_required_end = super::compute_min_required_transparent_end(
+                prior_max,
+                gap_limit,
+                MAX_TRANSPARENT_DERIVED_ADDRESSES,
+            );
+            let mut batch_start = 0u32;
+            let mut batches = Vec::new();
+            loop {
+                let Some(size) = super::compute_transparent_batch_size(
+                    batch_start,
+                    gap_limit,
+                    MAX_TRANSPARENT_DERIVED_ADDRESSES,
+                ) else {
+                    return Err(ScanError::TransparentGapLimitExceeded {
+                        max_addresses: MAX_TRANSPARENT_DERIVED_ADDRESSES,
+                    });
+                };
+                let batch_end = batch_start + size;
+                assert!(
+                    batch_end <= MAX_TRANSPARENT_DERIVED_ADDRESSES,
+                    "derived index must never reach or exceed 10_000"
+                );
+                batches.push((batch_start, size));
+                let had_activity = active.iter().any(|&i| i >= batch_start && i < batch_end);
+                let next_start = batch_start.saturating_add(size);
+                if !super::should_continue_transparent_gap_scan(
+                    had_activity,
+                    next_start,
+                    min_required_end,
+                    MAX_TRANSPARENT_DERIVED_ADDRESSES,
+                )? {
+                    return Ok(batches);
+                }
+                batch_start = next_start;
+            }
+        };
+
+        // 2. Non-dividing gap_limit (6_000) clamps second batch to 4_000 (6_000..10_000) and exits cleanly.
+        let batches = simulate(6_000, None, &[10]).expect("clamped scan must exit cleanly");
+        assert_eq!(batches, vec![(0, 6_000), (6_000, 4_000)]);
+
+        // 3. Rescan near cap with high-water mark 9_985 and empty tail completes without error.
+        for gl in [20u32, 30u32] {
+            let near_cap = simulate(gl, Some(9_985), &[])
+                .expect("near-cap rescan with empty tail must succeed");
+            let (last_start, last_size) = *near_cap.last().unwrap();
+            assert_eq!(last_start + last_size, MAX_TRANSPARENT_DERIVED_ADDRESSES);
+        }
+
+        // 4. Genuine active usage in final batch reaching index 9_999 still fails with TransparentGapLimitExceeded.
+        let err = simulate(5_000, None, &[10, 9_995]).expect_err(
+            "active usage in final batch at cap must report TransparentGapLimitExceeded",
+        );
+        assert!(matches!(
+            err,
+            ScanError::TransparentGapLimitExceeded {
+                max_addresses: 10_000
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn v026_aggregate_transparent_scan_budget_enforces_tx_byte_and_deadline_caps() {
+        let small = RawTransaction {
+            data: vec![0xAA; 16],
+            height: 10,
+        };
+
+        // 1. Aggregate transaction count across multiple addresses.
+        let mut agg_txs = super::TransparentScanAggregateValidator::new(3, 1024, 60);
+        agg_txs.validate_tx(&small).expect("addr 0 tx 1");
+        agg_txs.validate_tx(&small).expect("addr 1 tx 2");
+        agg_txs.validate_tx(&small).expect("addr 2 tx 3");
+        assert!(matches!(
+            agg_txs.validate_tx(&small),
+            Err(ScanError::TaddrStreamLimitExceeded { ref detail })
+                if detail.contains("more than 3 transactions")
+        ));
+
+        // 2. Aggregate byte budget across multiple addresses.
+        let mut agg_bytes = super::TransparentScanAggregateValidator::new(10, 40, 60);
+        agg_bytes.validate_tx(&small).expect("addr 0 bytes 16");
+        agg_bytes.validate_tx(&small).expect("addr 1 bytes 32");
+        assert!(matches!(
+            agg_bytes.validate_tx(&small),
+            Err(ScanError::TaddrStreamLimitExceeded { ref detail })
+                if detail.contains("40 byte budget")
+        ));
+
+        // 3. Aggregate wall-clock deadline expiration.
+        let expired = tokio::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(tokio::time::Instant::now);
+        let mut agg_deadline =
+            super::TransparentScanAggregateValidator::with_deadline(10, 1024, expired, 1_800);
+        assert!(matches!(
+            agg_deadline.remaining_time(),
+            Err(ScanError::TaddrStreamLimitExceeded { ref detail })
+                if detail.contains("total deadline of 1800s")
+        ));
+        assert!(matches!(
+            agg_deadline.validate_tx(&small),
+            Err(ScanError::TaddrStreamLimitExceeded { ref detail })
+                if detail.contains("total deadline of 1800s")
+        ));
     }
 
     #[test]

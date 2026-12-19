@@ -249,13 +249,22 @@ pub fn derive_transparent_address_batch(
         });
     }
 
+    let end_index = start_index
+        .checked_add(batch_size)
+        .ok_or(KeyError::InvalidGapLimit {
+            value: u32::MAX,
+            max: MAX_GAP_LIMIT,
+        })?;
+    if end_index > MAX_GAP_LIMIT {
+        return Err(KeyError::InvalidGapLimit {
+            value: end_index,
+            max: MAX_GAP_LIMIT,
+        });
+    }
+
     let Some(ext_ivk) = uivk.p2pkh() else {
         return Ok(Vec::new());
     };
-
-    let end_index = start_index
-        .checked_add(batch_size)
-        .ok_or(KeyError::TransparentDerivationFailed)?;
 
     let mut derived = Vec::with_capacity(batch_size as usize);
     for index in start_index..end_index {
