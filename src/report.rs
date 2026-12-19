@@ -428,7 +428,9 @@ pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool
         }
     }
 
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    let signing_key = SigningKey::from_bytes(&seed);
     let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
     let mut opts = OpenOptions::new();
