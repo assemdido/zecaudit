@@ -25,8 +25,8 @@ use zcash_protocol::value::{ZatBalance, Zatoshis};
 use crate::network::CliNetwork;
 use crate::scanner::{
     CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPayment, DetectedPool,
-    MemoStatus, RISK_ASSESSMENT_NO_FLAGS, ScanError, ScanOutput,
-    VERIFICATION_SHIELDED_FUNDED_TRANSPARENT, VERIFICATION_SHIELDED_UNVERIFIABLE,
+    MemoStatus, RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY, RISK_ASSESSMENT_NO_FLAGS, ScanError,
+    ScanOutput, VERIFICATION_SHIELDED_FUNDED_TRANSPARENT, VERIFICATION_SHIELDED_UNVERIFIABLE,
     VERIFICATION_TRANSPARENT_INSPECTED, derive_verification_and_risk, sanitize_decode_error_detail,
     scan_output_to_json, summarize_payments,
 };
@@ -551,10 +551,16 @@ fn vector_deterministic_nu7_nu8_classification_and_scan_json_formatting() {
         (VERIFICATION_TRANSPARENT_INSPECTED, RISK_ASSESSMENT_NO_FLAGS),
         (
             VERIFICATION_SHIELDED_FUNDED_TRANSPARENT,
-            RISK_ASSESSMENT_NO_FLAGS,
+            RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
         ),
-        (VERIFICATION_SHIELDED_UNVERIFIABLE, RISK_ASSESSMENT_NO_FLAGS),
-        (VERIFICATION_SHIELDED_UNVERIFIABLE, RISK_ASSESSMENT_NO_FLAGS),
+        (
+            VERIFICATION_SHIELDED_UNVERIFIABLE,
+            RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+        ),
+        (
+            VERIFICATION_SHIELDED_UNVERIFIABLE,
+            RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+        ),
     ];
     for (payment, expected) in payments.iter().zip(expected_axes.iter()) {
         assert_eq!(
