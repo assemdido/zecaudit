@@ -8,12 +8,12 @@ description = "Local-first verifiable donation accounting and selective disclosu
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 csv = "1"
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
 hex = "0.4"
 orchard = "0.17"
 pdf-writer = "0.14"
 rand = "0.8"
-rusqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 sapling-crypto = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
