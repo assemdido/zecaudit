@@ -107,6 +107,16 @@ pub struct StoredDonation {
     pub memo_text: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportSnapshot {
+    pub latest_run: StoredScanRun,
+    pub total_scan_runs: usize,
+    pub donations: Vec<StoredDonation>,
+    pub coverage: ScanCoverage,
+    pub network_state: NetworkState,
+    pub end_block_hash: String,
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     DatabaseNotFound(String),
@@ -115,9 +125,23 @@ pub enum StoreError {
     SymlinkNotAllowed(String),
     UncheckpointedWalReadOnly(String),
     Sqlite(rusqlite::Error),
+    AmbiguousNetwork {
+        networks: Vec<String>,
+    },
+    PaymentValidationFailed(String),
+    ConflictingDonation {
+        network: String,
+        txid: String,
+        pool: String,
+        output_index: u32,
+        detail: String,
+    },
     InvalidStoredPool(String),
     InvalidStoredMemoStatus(String),
-    InvalidHeightRange { start_height: u64, end_height: u64 },
+    InvalidHeightRange {
+        start_height: u64,
+        end_height: u64,
+    },
     IntegerOverflow(String),
     TimeError,
 }
@@ -156,6 +180,28 @@ impl fmt::Display for StoreError {
                 )
             }
             StoreError::Sqlite(err) => write!(f, "SQLite error: {err}"),
+            StoreError::AmbiguousNetwork { networks } => {
+                write!(
+                    f,
+                    "database contains scan runs for multiple networks ({}); pass --network <mainnet|testnet|regtest> explicitly",
+                    networks.join(", ")
+                )
+            }
+            StoreError::PaymentValidationFailed(detail) => {
+                write!(f, "payment validation failed before write: {detail}")
+            }
+            StoreError::ConflictingDonation {
+                network,
+                txid,
+                pool,
+                output_index,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "conflicting donation record for ({network}, {txid}, {pool}, {output_index}): {detail}"
+                )
+            }
             StoreError::InvalidStoredPool(pool) => {
                 write!(f, "unrecognized pool value stored in database: '{pool}'")
             }
@@ -584,6 +630,24 @@ impl AuditStore {
             });
         }
 
+        for payment in payments {
+            if payment.network != network {
+                return Err(StoreError::PaymentValidationFailed(format!(
+                    "payment network '{}' does not match scan run network '{}' for txid '{}'",
+                    payment.network, network, payment.txid
+                )));
+            }
+            if payment.block_height == 0
+                || payment.block_height < start_height
+                || payment.block_height > end_height
+            {
+                return Err(StoreError::PaymentValidationFailed(format!(
+                    "payment block_height ({}) is outside scan run range {}..={} for txid '{}'",
+                    payment.block_height, start_height, end_height, payment.txid
+                )));
+            }
+        }
+
         let now_unix = u64_to_i64(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -655,13 +719,23 @@ impl AuditStore {
                    AND memo_status = 'not_fetched'",
             )?;
 
+            let mut conflict_check_stmt = tx.prepare(
+                "SELECT amount_zat, block_height, detected, sender_identified, classification
+                 FROM donations
+                 WHERE network = ?1
+                   AND txid = ?2
+                   AND pool = ?3
+                   AND output_index = ?4",
+            )?;
+
             for payment in payments {
                 let amount_i64 = u64_to_i64(payment.amount_zat, "amount_zat")?;
                 let height_i64 = u64_to_i64(payment.block_height, "block_height")?;
+                let pool_str = pool_as_str(payment.pool);
                 let inserted = stmt.execute(params![
                     payment.network,
                     payment.txid,
-                    pool_as_str(payment.pool),
+                    pool_str,
                     i64::from(payment.output_index),
                     amount_i64,
                     height_i64,
@@ -676,6 +750,77 @@ impl AuditStore {
                 if inserted == 1 {
                     newly_inserted += 1;
                 } else {
+                    let (
+                        existing_amount_i64,
+                        existing_height_i64,
+                        existing_detected_i64,
+                        existing_sender_i64,
+                        existing_classification,
+                    ): (i64, i64, i64, i64, String) = conflict_check_stmt.query_row(
+                        params![
+                            payment.network,
+                            payment.txid,
+                            pool_str,
+                            i64::from(payment.output_index),
+                        ],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )?;
+
+                    let existing_amount = i64_to_u64(existing_amount_i64, "amount_zat")?;
+                    let existing_height = i64_to_u64(existing_height_i64, "block_height")?;
+                    let existing_detected = existing_detected_i64 != 0;
+                    let existing_sender = existing_sender_i64 != 0;
+
+                    let mut mismatches = Vec::new();
+                    if existing_amount != payment.amount_zat {
+                        mismatches.push(format!(
+                            "amount_zat (stored {existing_amount}, incoming {})",
+                            payment.amount_zat
+                        ));
+                    }
+                    if existing_height != payment.block_height {
+                        mismatches.push(format!(
+                            "block_height (stored {existing_height}, incoming {})",
+                            payment.block_height
+                        ));
+                    }
+                    if existing_detected != payment.detected {
+                        mismatches.push(format!(
+                            "detected (stored {existing_detected}, incoming {})",
+                            payment.detected
+                        ));
+                    }
+                    if existing_sender != payment.sender_identified {
+                        mismatches.push(format!(
+                            "sender_identified (stored {existing_sender}, incoming {})",
+                            payment.sender_identified
+                        ));
+                    }
+                    if existing_classification != payment.classification {
+                        mismatches.push(format!(
+                            "classification (stored '{}', incoming '{}')",
+                            existing_classification, payment.classification
+                        ));
+                    }
+
+                    if !mismatches.is_empty() {
+                        return Err(StoreError::ConflictingDonation {
+                            network: payment.network.to_string(),
+                            txid: payment.txid.clone(),
+                            pool: pool_str.to_string(),
+                            output_index: payment.output_index,
+                            detail: mismatches.join("; "),
+                        });
+                    }
+
                     already_recorded += 1;
                     if payment.memo_status != MemoStatus::NotFetched {
                         upgrade_memo_stmt.execute(params![
@@ -684,7 +829,7 @@ impl AuditStore {
                             payment.limitations,
                             payment.network,
                             payment.txid,
-                            pool_as_str(payment.pool),
+                            pool_str,
                             i64::from(payment.output_index),
                         ])?;
                     }
@@ -833,6 +978,7 @@ impl AuditStore {
 
     /// Computes merged contiguous scan ranges and any disjoint unscanned gaps across all valid
     /// scan runs recorded for `network`.
+    #[cfg(test)]
     pub fn scan_coverage_for_network(
         &self,
         network: &str,
@@ -901,11 +1047,26 @@ impl AuditStore {
             params![network, rollback_i64],
         )?;
 
+        let restored_end_hash: String = if truncated_height > 0 {
+            let mut cp_stmt = tx.prepare(
+                "SELECT block_hash FROM block_checkpoints
+                 WHERE network = ?1 AND height = ?2 AND block_hash != ''",
+            )?;
+            let mut cp_rows = cp_stmt.query(params![network, truncated_height])?;
+            if let Some(row) = cp_rows.next()? {
+                row.get(0)?
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
         let truncated_scan_runs = tx.execute(
             "UPDATE scan_runs
-             SET end_height = ?1, end_block_hash = ''
-             WHERE network = ?2 AND end_height >= ?3",
-            params![truncated_height, network, rollback_i64],
+             SET end_height = ?1, end_block_hash = ?2
+             WHERE network = ?3 AND end_height >= ?4",
+            params![truncated_height, restored_end_hash, network, rollback_i64],
         )?;
 
         tx.commit()?;
@@ -917,35 +1078,207 @@ impl AuditStore {
         })
     }
 
-    /// Returns the most recent scan run recorded in `scan_runs`, if any.
-    pub fn latest_scan_run(&self) -> Result<Option<StoredScanRun>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT
-                id,
-                network,
-                start_height,
-                end_height,
-                end_block_hash,
-                transparent_gap_limit,
-                scanned_at_unix
-             FROM scan_runs
-             ORDER BY id DESC
-             LIMIT 1",
-        )?;
+    /// Loads a consistent read snapshot for report generation inside a single `BEGIN DEFERRED`
+    /// transaction. When `requested_network` is `None`, fails with `AmbiguousNetwork` if
+    /// `scan_runs` contains more than one distinct network.
+    pub fn load_report_snapshot(
+        &self,
+        requested_network: Option<&str>,
+    ) -> Result<Option<ReportSnapshot>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
 
-        let mut rows = stmt.query([])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
+        let target_network = match requested_network {
+            Some(net) => net.to_string(),
+            None => {
+                let mut stmt =
+                    tx.prepare("SELECT DISTINCT network FROM scan_runs ORDER BY network ASC")?;
+                let mut rows = stmt.query([])?;
+                let mut networks = Vec::new();
+                while let Some(row) = rows.next()? {
+                    networks.push(row.get::<_, String>(0)?);
+                }
+                match networks.len() {
+                    0 => return Ok(None),
+                    1 => networks.pop().unwrap_or_default(),
+                    _ => return Err(StoreError::AmbiguousNetwork { networks }),
+                }
+            }
         };
 
-        Ok(Some(StoredScanRun {
-            id: row.get(0)?,
-            network: row.get(1)?,
-            start_height: i64_to_u64(row.get::<_, i64>(2)?, "start_height")?,
-            end_height: i64_to_u64(row.get::<_, i64>(3)?, "end_height")?,
-            end_block_hash: row.get(4)?,
-            transparent_gap_limit: i64_to_u32(row.get::<_, i64>(5)?, "transparent_gap_limit")?,
-            scanned_at_unix: i64_to_u64(row.get::<_, i64>(6)?, "scanned_at_unix")?,
+        let latest_run = {
+            let mut stmt = tx.prepare(
+                "SELECT
+                    id,
+                    network,
+                    start_height,
+                    end_height,
+                    end_block_hash,
+                    transparent_gap_limit,
+                    scanned_at_unix
+                 FROM scan_runs
+                 WHERE network = ?1
+                 ORDER BY id DESC
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![target_network])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            StoredScanRun {
+                id: row.get(0)?,
+                network: row.get(1)?,
+                start_height: i64_to_u64(row.get::<_, i64>(2)?, "start_height")?,
+                end_height: i64_to_u64(row.get::<_, i64>(3)?, "end_height")?,
+                end_block_hash: row.get(4)?,
+                transparent_gap_limit: i64_to_u32(row.get::<_, i64>(5)?, "transparent_gap_limit")?,
+                scanned_at_unix: i64_to_u64(row.get::<_, i64>(6)?, "scanned_at_unix")?,
+            }
+        };
+
+        let has_table = |name: &str| -> Result<bool, StoreError> {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![name],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        };
+
+        let network_state = if has_table("network_state")? {
+            let mut stmt = tx.prepare(
+                "SELECT pending_rollback_height, max_used_transparent_index
+                 FROM network_state
+                 WHERE network = ?1",
+            )?;
+            let mut rows = stmt.query(params![target_network])?;
+            if let Some(row) = rows.next()? {
+                let pending: Option<i64> = row.get(0)?;
+                let max_tidx: Option<i64> = row.get(1)?;
+                NetworkState {
+                    pending_rollback_height: pending
+                        .map(|h| i64_to_u64(h, "pending_rollback_height"))
+                        .transpose()?,
+                    max_used_transparent_index: max_tidx
+                        .map(|i| i64_to_u32(i, "max_used_transparent_index"))
+                        .transpose()?,
+                }
+            } else {
+                NetworkState::default()
+            }
+        } else {
+            NetworkState::default()
+        };
+
+        let total_scan_runs = {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM scan_runs WHERE network = ?1",
+                params![target_network],
+                |row| row.get(0),
+            )?;
+            i64_to_usize(count, "scan_run_count")?
+        };
+
+        let donations = {
+            let mut stmt = tx.prepare(
+                "SELECT
+                    network,
+                    txid,
+                    pool,
+                    output_index,
+                    amount_zat,
+                    block_height,
+                    detected,
+                    sender_identified,
+                    classification,
+                    limitations,
+                    memo_status,
+                    memo_text
+                 FROM donations
+                 WHERE network = ?1
+                 ORDER BY block_height ASC, txid ASC, pool ASC, output_index ASC",
+            )?;
+            let mut rows = stmt.query(params![target_network])?;
+            let mut list = Vec::new();
+            while let Some(row) = rows.next()? {
+                let pool_str: String = row.get(2)?;
+                let pool = pool_from_str(&pool_str)?;
+                let memo_status_str: String = row.get(10)?;
+                let memo_status = MemoStatus::from_str_label(&memo_status_str)
+                    .ok_or_else(|| StoreError::InvalidStoredMemoStatus(memo_status_str))?;
+                list.push(StoredDonation {
+                    network: row.get(0)?,
+                    txid: row.get(1)?,
+                    pool,
+                    output_index: i64_to_u32(row.get::<_, i64>(3)?, "output_index")?,
+                    amount_zat: i64_to_u64(row.get::<_, i64>(4)?, "amount_zat")?,
+                    block_height: i64_to_u64(row.get::<_, i64>(5)?, "block_height")?,
+                    detected: row.get::<_, i64>(6)? != 0,
+                    sender_identified: row.get::<_, i64>(7)? != 0,
+                    classification: row.get(8)?,
+                    limitations: row.get(9)?,
+                    memo_status,
+                    memo_text: row.get(11)?,
+                });
+            }
+            list
+        };
+
+        let coverage = {
+            let mut stmt = tx.prepare(
+                "SELECT start_height, end_height
+                 FROM scan_runs
+                 WHERE network = ?1 AND start_height <= end_height
+                 ORDER BY start_height ASC, end_height ASC",
+            )?;
+            let mut rows = stmt.query(params![target_network])?;
+            let mut ranges = Vec::new();
+            while let Some(row) = rows.next()? {
+                let start = i64_to_u64(row.get::<_, i64>(0)?, "start_height")?;
+                let end = i64_to_u64(row.get::<_, i64>(1)?, "end_height")?;
+                ranges.push((start, end));
+            }
+            merge_scan_ranges(ranges).unwrap_or_else(|| ScanCoverage {
+                min_start_height: latest_run.start_height,
+                max_end_height: latest_run.end_height,
+                scanned_ranges: vec![(latest_run.start_height, latest_run.end_height)],
+                unscanned_gaps: Vec::new(),
+                coverage_complete: true,
+            })
+        };
+
+        let cum_end = coverage.max_end_height;
+        let cum_end_i64 = u64_to_i64(cum_end, "cum_end")?;
+        let mut end_block_hash = String::new();
+        if has_table("block_checkpoints")? {
+            let mut cp_stmt = tx.prepare(
+                "SELECT block_hash FROM block_checkpoints
+                 WHERE network = ?1 AND height = ?2 AND block_hash != ''",
+            )?;
+            let mut cp_rows = cp_stmt.query(params![target_network, cum_end_i64])?;
+            if let Some(row) = cp_rows.next()? {
+                end_block_hash = row.get(0)?;
+            }
+        }
+        if end_block_hash.is_empty() {
+            let mut run_stmt = tx.prepare(
+                "SELECT end_block_hash FROM scan_runs
+                 WHERE network = ?1 AND end_height = ?2 AND end_block_hash != ''
+                 ORDER BY id DESC
+                 LIMIT 1",
+            )?;
+            let mut run_rows = run_stmt.query(params![target_network, cum_end_i64])?;
+            if let Some(row) = run_rows.next()? {
+                end_block_hash = row.get(0)?;
+            }
+        }
+
+        Ok(Some(ReportSnapshot {
+            latest_run,
+            total_scan_runs,
+            donations,
+            coverage,
+            network_state,
+            end_block_hash,
         }))
     }
 
@@ -985,17 +1318,8 @@ impl AuditStore {
         }))
     }
 
-    /// Counts the total number of scan runs recorded for a network.
-    pub fn scan_run_count_for_network(&self, network: &str) -> Result<usize, StoreError> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM scan_runs WHERE network = ?1",
-            params![network],
-            |row| row.get(0),
-        )?;
-        i64_to_usize(count, "scan_run_count")
-    }
-
     /// Returns all persisted donations for `network` in deterministic canonical order.
+    #[cfg(test)]
     pub fn list_donations(&self, network: &str) -> Result<Vec<StoredDonation>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT
@@ -1257,5 +1581,188 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v026_payment_validation_and_conflicting_donation_rollback() {
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let base_payment = DetectedPayment {
+            network: "regtest",
+            txid: "aa".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 50_000_000,
+            block_height: 10,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: "Sapling shielded transaction.",
+            memo_status: MemoStatus::NotFetched,
+            memo_text: None,
+        };
+
+        // 1. Mismatched payment.network fails before writing anything.
+        let mut bad_net = base_payment.clone();
+        bad_net.network = "mainnet";
+        let err = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[bad_net],
+            )
+            .expect_err("mismatched payment network must fail");
+        assert!(matches!(err, StoreError::PaymentValidationFailed(_)));
+        assert_eq!(store.scan_run_count().unwrap(), 0);
+        assert_eq!(store.donation_count().unwrap(), 0);
+
+        // 2. Out-of-range block_height (0, below start_height, above end_height) fails before write.
+        for bad_height in [0u64, 4, 21] {
+            let mut bad_h = base_payment.clone();
+            bad_h.block_height = bad_height;
+            let err = store
+                .record_scan_run(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    5,
+                    20,
+                    &"11".repeat(32),
+                    20,
+                    &[bad_h],
+                )
+                .expect_err("out-of-range block_height must fail");
+            assert!(matches!(err, StoreError::PaymentValidationFailed(_)));
+        }
+        assert_eq!(store.scan_run_count().unwrap(), 0);
+        assert_eq!(store.donation_count().unwrap(), 0);
+
+        // Seed valid initial scan run with base_payment.
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                std::slice::from_ref(&base_payment),
+            )
+            .expect("seed valid scan run");
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        assert_eq!(store.donation_count().unwrap(), 1);
+
+        // 3. Conflicting rows (amount_zat, block_height, classification) must roll back entire tx.
+        let innocent_new = DetectedPayment {
+            network: "regtest",
+            txid: "bb".repeat(32),
+            pool: DetectedPool::Ironwood,
+            output_index: 0,
+            amount_zat: 10_000_000,
+            block_height: 15,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: "Ironwood shielded transaction.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+
+        let mut bad_amount = base_payment.clone();
+        bad_amount.amount_zat = 99_999_999;
+        let mut bad_height = base_payment.clone();
+        bad_height.block_height = 12;
+        let mut bad_class = base_payment.clone();
+        bad_class.classification =
+            "No automated risk flags triggered (not an AML/compliance clearance)";
+
+        for (label, conflicting) in [
+            ("amount_zat", bad_amount),
+            ("block_height", bad_height),
+            ("classification", bad_class),
+        ] {
+            let err = store
+                .record_scan_run(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    20,
+                    &"22".repeat(32),
+                    20,
+                    &[innocent_new.clone(), conflicting],
+                )
+                .expect_err(&format!("conflicting {label} must fail and roll back"));
+            assert!(
+                matches!(err, StoreError::ConflictingDonation { .. }),
+                "expected ConflictingDonation for {label}, got {err}"
+            );
+            assert!(
+                err.to_string().contains(label),
+                "error detail must name conflicting field '{label}': {err}"
+            );
+            assert_eq!(store.scan_run_count().unwrap(), 1);
+            assert_eq!(store.donation_count().unwrap(), 1);
+            let stored = store.list_donations("regtest").unwrap();
+            assert_eq!(stored[0].amount_zat, base_payment.amount_zat);
+            assert_eq!(stored[0].block_height, base_payment.block_height);
+            assert_eq!(stored[0].classification, base_payment.classification);
+        }
+    }
+
+    #[test]
+    fn v026_rollback_restores_checkpoint_hash_and_leaves_empty_when_absent() {
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let hash_99 = "99".repeat(32);
+        let hash_110 = "aa".repeat(32);
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &hash_110,
+                20,
+                &[],
+                &[(99, hash_99.clone())],
+                None,
+            )
+            .expect("record run with checkpoint at 99");
+
+        store
+            .rollback_from_height("regtest", 100)
+            .expect("rollback with checkpoint");
+        let run = store
+            .latest_scan_run_for_network("regtest")
+            .unwrap()
+            .expect("truncated run exists");
+        assert_eq!(run.end_height, 99);
+        assert_eq!(run.end_block_hash, hash_99);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            Some(100)
+        );
+
+        // Rolling back to height 50 where no checkpoint exists at 49 sets end_block_hash = ''.
+        store
+            .rollback_from_height("regtest", 50)
+            .expect("rollback without checkpoint");
+        let run2 = store
+            .latest_scan_run_for_network("regtest")
+            .unwrap()
+            .expect("truncated run exists");
+        assert_eq!(run2.end_height, 49);
+        assert_eq!(run2.end_block_hash, "");
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            Some(50)
+        );
     }
 }

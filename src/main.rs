@@ -119,6 +119,10 @@ enum Commands {
         /// Minimum block confirmations required to include a donation in the exported report (default: 1).
         #[arg(long, default_value_t = DEFAULT_MIN_CONFIRMATIONS)]
         min_confirmations: u64,
+
+        /// Optional Zcash network filter (required if the database contains scan runs for multiple networks).
+        #[arg(long, value_enum)]
+        network: Option<CliNetwork>,
     },
 
     /// Export the Ed25519 public key (hex) from a local signing key file for independent out-of-band distribution.
@@ -261,6 +265,7 @@ async fn main() -> ExitCode {
             include_memos,
             issuer,
             min_confirmations,
+            network,
         } => match export_reports(
             &db,
             &key_file,
@@ -268,6 +273,7 @@ async fn main() -> ExitCode {
             include_memos,
             issuer.as_deref(),
             min_confirmations,
+            network.map(CliNetwork::as_str),
         ) {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
@@ -640,6 +646,7 @@ mod tests {
             false,
             None,
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export reports");
         assert!(export1.signing_key_generated);
@@ -667,6 +674,7 @@ mod tests {
             false,
             None,
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("re-export reports");
         assert!(!export2.signing_key_generated);
@@ -1183,6 +1191,7 @@ mod tests {
             false,
             None,
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export redacted");
         assert!(!exp_redacted.memos_included);
@@ -1228,6 +1237,7 @@ mod tests {
             true,
             None,
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export disclosed");
         assert!(exp_disclosed.memos_included);
@@ -1336,6 +1346,7 @@ mod tests {
             false,
             Some(issuer_name),
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export with issuer");
         assert_eq!(export_with.issuer.as_deref(), Some(issuer_name));
@@ -1392,6 +1403,7 @@ mod tests {
             false,
             None,
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export without issuer");
         assert!(export_without.issuer.is_none());
@@ -1665,6 +1677,7 @@ mod tests {
             false,
             Some("Official Issuer"),
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export official report");
 
@@ -1728,6 +1741,7 @@ mod tests {
             false,
             Some("Forged Issuer"),
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export forged report");
         assert_ne!(forged.public_key_hex, exported.public_key_hex);
@@ -2001,9 +2015,15 @@ mod tests {
             .expect("run 2");
 
         let (signing_key, _) = load_or_generate_signing_key(&key_path).expect("signing key");
-        let (report, _) =
-            build_signed_report(&store, &signing_key, false, None, DEFAULT_MIN_CONFIRMATIONS)
-                .expect("build report");
+        let (report, _) = build_signed_report(
+            &store,
+            &signing_key,
+            false,
+            None,
+            DEFAULT_MIN_CONFIRMATIONS,
+            None,
+        )
+        .expect("build report");
         assert_eq!(report.metadata.start_height, 1);
         assert_eq!(report.metadata.end_height, 120);
         assert_eq!(report.metadata.scanned_height_range, "1..=120");
@@ -2078,6 +2098,7 @@ mod tests {
             false,
             Some("Gap Test Org"),
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export gap report");
 
@@ -2146,7 +2167,8 @@ mod tests {
             .unwrap();
         let (sk, _) = load_or_generate_signing_key(&key_path).unwrap();
         let (contiguous_report, _) =
-            build_signed_report(&store2, &sk, false, None, DEFAULT_MIN_CONFIRMATIONS).unwrap();
+            build_signed_report(&store2, &sk, false, None, DEFAULT_MIN_CONFIRMATIONS, None)
+                .unwrap();
         assert_eq!(contiguous_report.metadata.coverage_complete, Some(true));
         assert_eq!(contiguous_report.metadata.scanned_ranges, vec!["1..=200"]);
         assert_eq!(contiguous_report.metadata.unscanned_gaps, Some(Vec::new()));
@@ -2200,6 +2222,7 @@ mod tests {
             false,
             Some("Axes Verification Org"),
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export v0.2.0 report");
 
@@ -2369,8 +2392,8 @@ mod tests {
             .expect("record scan");
         drop(store);
 
-        let exported =
-            export_reports(&db_path, &key_path, &out_dir, false, None, 5).expect("export min_conf");
+        let exported = export_reports(&db_path, &key_path, &out_dir, false, None, 5, None)
+            .expect("export min_conf");
         assert_eq!(exported.min_confirmations_applied, 5);
         assert_eq!(exported.excluded_unconfirmed_count, 2);
         assert_eq!(exported.payments_count, 1);
@@ -2481,6 +2504,7 @@ mod tests {
             true,
             Some("MultiPage Audit Org"),
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export 35-donation report");
         assert_eq!(exported.payments_count, 35);
@@ -2583,6 +2607,7 @@ mod tests {
             false,
             None,
             DEFAULT_MIN_CONFIRMATIONS,
+            None,
         )
         .expect("export-report must succeed on a 0444 read-only SQLite database");
         assert_eq!(exported.payments_count, 3);
@@ -2656,7 +2681,7 @@ mod tests {
                 "regtest",
                 "http://127.0.0.1:28137",
                 1,
-                50,
+                110,
                 &"11".repeat(32),
                 20,
                 &sample_payments(),
@@ -2686,7 +2711,7 @@ mod tests {
             .latest_scan_run_for_network("regtest")
             .unwrap()
             .expect("latest scan run must be readable");
-        assert_eq!(latest.end_height, 50);
+        assert_eq!(latest.end_height, 110);
         assert_eq!(ro_store.donation_count().unwrap(), 3);
         drop(ro_store);
 
@@ -2728,6 +2753,7 @@ mod tests {
             false,
             Some("Threshold Audit Org"),
             5,
+            None,
         )
         .expect("export report with all payments excluded");
         assert_eq!(exported_filtered.payments_count, 0);
@@ -2775,7 +2801,7 @@ mod tests {
             )
             .expect("record empty scan");
         drop(empty_store);
-        let _ = export_reports(&db_empty, &key_path, &out_empty, false, None, 1)
+        let _ = export_reports(&db_empty, &key_path, &out_empty, false, None, 1, None)
             .expect("export truly empty report");
         let empty_pdf =
             String::from_utf8_lossy(&fs::read(out_empty.join("audit_report.pdf")).unwrap())
@@ -2824,6 +2850,7 @@ mod tests {
             false,
             Some("Max Supply Treasury"),
             1,
+            None,
         )
         .expect("export max-supply report");
         let report_huge: SignedAuditReport =
@@ -3056,5 +3083,169 @@ mod tests {
         ])
         .expect_err("CLI must reject --gap-limit above 10000");
         assert_eq!(cli_err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn v026_export_report_cli_network_filter_and_integrity_checks() {
+        use super::Commands;
+
+        // 1. CLI parses export-report with and without --network.
+        let cli_no_net = Cli::try_parse_from(["zecaudit", "export-report"])
+            .expect("parse export-report without --network");
+        match cli_no_net.command {
+            Commands::ExportReport { network, .. } => assert!(network.is_none()),
+            _ => panic!("expected ExportReport subcommand"),
+        }
+        let cli_with_net =
+            Cli::try_parse_from(["zecaudit", "export-report", "--network", "mainnet"])
+                .expect("parse export-report with --network");
+        match cli_with_net.command {
+            Commands::ExportReport { network, .. } => {
+                assert_eq!(network, Some(CliNetwork::Mainnet));
+            }
+            _ => panic!("expected ExportReport subcommand"),
+        }
+
+        let dir = temp_test_dir("v026_report_integrity");
+        let db_path = dir.join("multi.db");
+        let key_path = dir.join(".secrets").join("signing.key");
+        let (sk, _) = load_or_generate_signing_key(&key_path).expect("signing key");
+
+        // 2. Multi-network DB without --network fails with AmbiguousNetwork; explicit network succeeds.
+        let mut store = AuditStore::open(&db_path).expect("open multi db");
+        let hash_200 = "aa".repeat(32);
+        let hash_100 = "bb".repeat(32);
+        let hash_main = "cc".repeat(32);
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                200,
+                &hash_200,
+                20,
+                &sample_payments(),
+            )
+            .expect("seed regtest 1..=200");
+        // Rescan an older range 1..=100 on regtest so latest_run.end_height (100) != cum_end (200).
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                100,
+                &hash_100,
+                20,
+                &[],
+            )
+            .expect("seed regtest rescan 1..=100");
+        store
+            .record_scan_run(
+                "mainnet",
+                "https://zec.rocks:443",
+                3_000_000,
+                3_000_010,
+                &hash_main,
+                20,
+                &[],
+            )
+            .expect("seed mainnet run");
+
+        let amb_err = build_signed_report(&store, &sk, false, None, 1, None)
+            .expect_err("multi-network DB without --network must fail");
+        assert!(matches!(
+            amb_err,
+            ReportError::Store(StoreError::AmbiguousNetwork { .. })
+        ));
+
+        // 3. end_block_hash is bound to cum_end (200), NOT latest_run (100).
+        let (reg_report, _) = build_signed_report(&store, &sk, false, None, 1, Some("regtest"))
+            .expect("export regtest explicitly");
+        assert_eq!(reg_report.metadata.network, "regtest");
+        assert_eq!(reg_report.metadata.end_height, 200);
+        assert_eq!(reg_report.metadata.end_block_hash, hash_200);
+        let reg_json = serde_json::to_string(&reg_report).expect("serialize regtest report");
+        verify_report_json(&reg_json).expect("regtest report must verify VALID");
+
+        let (main_report, _) = build_signed_report(&store, &sk, false, None, 1, Some("mainnet"))
+            .expect("export mainnet explicitly");
+        assert_eq!(main_report.metadata.network, "mainnet");
+        assert_eq!(main_report.metadata.end_height, 3_000_010);
+        assert_eq!(main_report.metadata.end_block_hash, hash_main);
+
+        // 4. Missing network returns NoScanRunsForNetwork.
+        let miss_err = build_signed_report(&store, &sk, false, None, 1, Some("testnet"))
+            .expect_err("missing network must fail");
+        assert!(matches!(
+            miss_err,
+            ReportError::NoScanRunsForNetwork(ref net) if net == "testnet"
+        ));
+
+        // 5. Pending rollback blocks export even if end_block_hash is valid.
+        store
+            .rollback_from_height("regtest", 150)
+            .expect("trigger rollback on regtest");
+        let rb_err = build_signed_report(&store, &sk, false, None, 1, Some("regtest"))
+            .expect_err("pending rollback must block report export");
+        assert!(matches!(
+            rb_err,
+            ReportError::PendingRollbackRecovery {
+                rollback_height: 150,
+                ..
+            }
+        ));
+        drop(store);
+
+        // 6. Corrupted DB with empty end_block_hash fails with InvalidEndBlockHash.
+        let empty_hash_db = dir.join("empty_hash.db");
+        let mut s_empty = AuditStore::open(&empty_hash_db).expect("open empty_hash db");
+        s_empty
+            .record_scan_run("regtest", "http://127.0.0.1:28137", 1, 100, "", 20, &[])
+            .expect("record run with empty hash");
+        let eh_err = build_signed_report(&s_empty, &sk, false, None, 1, Some("regtest"))
+            .expect_err("empty end_block_hash must fail export");
+        assert!(matches!(
+            eh_err,
+            ReportError::InvalidEndBlockHash { end_height: 100 }
+        ));
+        drop(s_empty);
+
+        // 7. Corrupted donation row with block_height > cum_end fails with InconsistentDonationHeight.
+        let bad_height_db = dir.join("bad_height.db");
+        let mut s_bad = AuditStore::open(&bad_height_db).expect("open bad_height db");
+        s_bad
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                120,
+                &"dd".repeat(32),
+                20,
+                &sample_payments(),
+            )
+            .expect("seed bad_height db");
+        drop(s_bad);
+        {
+            let raw_conn = rusqlite::Connection::open(&bad_height_db).expect("open raw sqlite");
+            raw_conn
+                .execute(
+                    "UPDATE donations SET block_height = 150 WHERE block_height = 110",
+                    [],
+                )
+                .expect("corrupt donation height above cum_end");
+        }
+        let ro_bad = AuditStore::open_read_only(&bad_height_db).expect("open read-only");
+        let bh_err = build_signed_report(&ro_bad, &sk, false, None, 1, Some("regtest"))
+            .expect_err("donation height above cum_end must fail");
+        assert!(matches!(
+            bh_err,
+            ReportError::InconsistentDonationHeight {
+                block_height: 150,
+                end_height: 120,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

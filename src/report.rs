@@ -179,12 +179,32 @@ pub struct VerifyOptions<'a> {
 pub enum ReportError {
     Store(StoreError),
     NoScanRunsFound,
+    NoScanRunsForNetwork(String),
+    PendingRollbackRecovery {
+        network: String,
+        rollback_height: u64,
+    },
+    InvalidEndBlockHash {
+        end_height: u64,
+    },
+    InconsistentDonationHeight {
+        txid: String,
+        block_height: u64,
+        end_height: u64,
+    },
+    AmountOverflow,
     SigningKeyNotFound(String),
     SymlinkNotAllowed(String),
     NotRegularFile(String),
-    KeyFileTooLarge { max_bytes: u64 },
-    ReportFileTooLarge { max_bytes: u64 },
-    CsvFileTooLarge { max_bytes: u64 },
+    KeyFileTooLarge {
+        max_bytes: u64,
+    },
+    ReportFileTooLarge {
+        max_bytes: u64,
+    },
+    CsvFileTooLarge {
+        max_bytes: u64,
+    },
     KeyIoFailed,
     InvalidSigningKey,
     OutDirCreateFailed(String),
@@ -198,8 +218,14 @@ pub enum ReportError {
     CsvHashMismatch,
     InvalidPublicKey,
     InvalidExpectedPublicKey,
-    PublicKeyMismatch { expected: String, actual: String },
-    KeyFingerprintMismatch { expected: String, claimed: String },
+    PublicKeyMismatch {
+        expected: String,
+        actual: String,
+    },
+    KeyFingerprintMismatch {
+        expected: String,
+        claimed: String,
+    },
     InvalidSignatureEncoding,
     SignatureVerificationFailed,
     CsvEncodeFailed(String),
@@ -222,6 +248,40 @@ impl fmt::Display for ReportError {
                     f,
                     "no scan runs found in database; run 'zecaudit scan' before exporting a report"
                 )
+            }
+            ReportError::NoScanRunsForNetwork(network) => {
+                write!(
+                    f,
+                    "no scan runs found in database for network '{network}'; run 'zecaudit scan --network {network}' before exporting a report"
+                )
+            }
+            ReportError::PendingRollbackRecovery {
+                network,
+                rollback_height,
+            } => {
+                write!(
+                    f,
+                    "cannot export report for network '{network}': pending rollback recovery at height {rollback_height}; re-run 'zecaudit scan --network {network}' to complete recovery first"
+                )
+            }
+            ReportError::InvalidEndBlockHash { end_height } => {
+                write!(
+                    f,
+                    "missing or invalid end_block_hash for end_height {end_height} (expected 64 hex characters)"
+                )
+            }
+            ReportError::InconsistentDonationHeight {
+                txid,
+                block_height,
+                end_height,
+            } => {
+                write!(
+                    f,
+                    "inconsistent database state: donation '{txid}' has block_height {block_height} above scanned end_height {end_height}"
+                )
+            }
+            ReportError::AmountOverflow => {
+                write!(f, "integer overflow while aggregating report totals")
             }
             ReportError::SigningKeyNotFound(path) => {
                 write!(f, "Ed25519 signing key file not found at '{path}'")
@@ -547,7 +607,7 @@ fn default_methodology(unscanned_gaps: &[String]) -> MethodologyAndLimitations {
     }
 }
 
-fn summarize_report_payments(payments: &[ReportPayment]) -> ReportSummary {
+fn summarize_report_payments(payments: &[ReportPayment]) -> Result<ReportSummary, ReportError> {
     let mut transparent = (0usize, 0u64);
     let mut sapling = (0usize, 0u64);
     let mut orchard = (0usize, 0u64);
@@ -557,19 +617,31 @@ fn summarize_report_payments(payments: &[ReportPayment]) -> ReportSummary {
         match payment.pool {
             DetectedPool::Transparent => {
                 transparent.0 += 1;
-                transparent.1 = transparent.1.saturating_add(payment.amount_zat);
+                transparent.1 = transparent
+                    .1
+                    .checked_add(payment.amount_zat)
+                    .ok_or(ReportError::AmountOverflow)?;
             }
             DetectedPool::Sapling => {
                 sapling.0 += 1;
-                sapling.1 = sapling.1.saturating_add(payment.amount_zat);
+                sapling.1 = sapling
+                    .1
+                    .checked_add(payment.amount_zat)
+                    .ok_or(ReportError::AmountOverflow)?;
             }
             DetectedPool::Orchard => {
                 orchard.0 += 1;
-                orchard.1 = orchard.1.saturating_add(payment.amount_zat);
+                orchard.1 = orchard
+                    .1
+                    .checked_add(payment.amount_zat)
+                    .ok_or(ReportError::AmountOverflow)?;
             }
             DetectedPool::Ironwood => {
                 ironwood.0 += 1;
-                ironwood.1 = ironwood.1.saturating_add(payment.amount_zat);
+                ironwood.1 = ironwood
+                    .1
+                    .checked_add(payment.amount_zat)
+                    .ok_or(ReportError::AmountOverflow)?;
             }
         }
     }
@@ -577,9 +649,10 @@ fn summarize_report_payments(payments: &[ReportPayment]) -> ReportSummary {
     let total_count = transparent.0 + sapling.0 + orchard.0 + ironwood.0;
     let total_zat = transparent
         .1
-        .saturating_add(sapling.1)
-        .saturating_add(orchard.1)
-        .saturating_add(ironwood.1);
+        .checked_add(sapling.1)
+        .and_then(|v| v.checked_add(orchard.1))
+        .and_then(|v| v.checked_add(ironwood.1))
+        .ok_or(ReportError::AmountOverflow)?;
 
     let make = |(count, zat)| PoolSummary {
         count,
@@ -587,13 +660,13 @@ fn summarize_report_payments(payments: &[ReportPayment]) -> ReportSummary {
         total_zec: format_zat_as_zec(zat),
     };
 
-    ReportSummary {
+    Ok(ReportSummary {
         transparent: make(transparent),
         sapling: make(sapling),
         orchard: make(orchard),
         ironwood: make(ironwood),
         total: make((total_count, total_zat)),
-    }
+    })
 }
 
 fn generate_report_id() -> String {
@@ -867,13 +940,26 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
     write_file_atomic_with_mode(target, bytes, 0o600)
 }
 
-/// Computes snapshot confirmations relative to `end_height`, returning `0` if a corrupted
-/// database row records `block_height > end_height`.
-pub(crate) fn compute_confirmations(block_height: u64, end_height: u64) -> u64 {
+/// Returns `true` when `hash` is a valid 64-character ASCII hexadecimal block hash.
+pub(crate) fn is_valid_block_hash_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Computes snapshot confirmations relative to `end_height`, returning an inconsistency error
+/// if a database row records `block_height > end_height`.
+pub(crate) fn compute_confirmations(
+    txid: &str,
+    block_height: u64,
+    end_height: u64,
+) -> Result<u64, ReportError> {
     if block_height > end_height {
-        0
+        Err(ReportError::InconsistentDonationHeight {
+            txid: txid.to_string(),
+            block_height,
+            end_height,
+        })
     } else {
-        (end_height - block_height).saturating_add(1)
+        Ok((end_height - block_height).saturating_add(1))
     }
 }
 
@@ -885,50 +971,53 @@ pub fn build_signed_report(
     include_memos: bool,
     issuer: Option<&str>,
     min_confirmations: u64,
+    network: Option<&str>,
 ) -> Result<(SignedAuditReport, Vec<u8>), ReportError> {
-    let latest_run = store
-        .latest_scan_run()?
-        .ok_or(ReportError::NoScanRunsFound)?;
-    let total_scan_runs = store.scan_run_count_for_network(&latest_run.network)?;
-    let stored_donations = store.list_donations(&latest_run.network)?;
+    let snapshot = store.load_report_snapshot(network)?.ok_or_else(|| {
+        if let Some(net) = network {
+            ReportError::NoScanRunsForNetwork(net.to_string())
+        } else {
+            ReportError::NoScanRunsFound
+        }
+    })?;
+
+    if let Some(rollback_height) = snapshot.network_state.pending_rollback_height {
+        return Err(ReportError::PendingRollbackRecovery {
+            network: snapshot.latest_run.network,
+            rollback_height,
+        });
+    }
 
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ReportError::TimeError)?
         .as_secs();
 
-    let (cum_start, cum_end, scanned_ranges, unscanned_gaps, coverage_complete) =
-        match store.scan_coverage_for_network(&latest_run.network)? {
-            Some(cov) => {
-                let ranges: Vec<String> = cov
-                    .scanned_ranges
-                    .into_iter()
-                    .map(|(s, e)| format!("{s}..={e}"))
-                    .collect();
-                let gaps: Vec<String> = cov
-                    .unscanned_gaps
-                    .into_iter()
-                    .map(|(s, e)| format!("{s}..={e}"))
-                    .collect();
-                (
-                    cov.min_start_height,
-                    cov.max_end_height,
-                    ranges,
-                    gaps,
-                    cov.coverage_complete,
-                )
-            }
-            None => (
-                latest_run.start_height,
-                latest_run.end_height,
-                vec![format!(
-                    "{}..={}",
-                    latest_run.start_height, latest_run.end_height
-                )],
-                Vec::new(),
-                true,
-            ),
-        };
+    let latest_run = snapshot.latest_run;
+    let total_scan_runs = snapshot.total_scan_runs;
+    let stored_donations = snapshot.donations;
+    let cum_start = snapshot.coverage.min_start_height;
+    let cum_end = snapshot.coverage.max_end_height;
+    let scanned_ranges: Vec<String> = snapshot
+        .coverage
+        .scanned_ranges
+        .into_iter()
+        .map(|(s, e)| format!("{s}..={e}"))
+        .collect();
+    let unscanned_gaps: Vec<String> = snapshot
+        .coverage
+        .unscanned_gaps
+        .into_iter()
+        .map(|(s, e)| format!("{s}..={e}"))
+        .collect();
+    let coverage_complete = snapshot.coverage.coverage_complete;
+
+    if !is_valid_block_hash_hex(&snapshot.end_block_hash) {
+        return Err(ReportError::InvalidEndBlockHash {
+            end_height: cum_end,
+        });
+    }
+
     let scanned_height_range = if coverage_complete {
         format!("{cum_start}..={cum_end}")
     } else {
@@ -942,7 +1031,7 @@ pub fn build_signed_report(
     let mut payments: Vec<ReportPayment> = Vec::with_capacity(stored_donations.len());
     let mut excluded_unconfirmed_count = 0usize;
     for donation in stored_donations {
-        let confirmations = compute_confirmations(donation.block_height, cum_end);
+        let confirmations = compute_confirmations(&donation.txid, donation.block_height, cum_end)?;
         if confirmations < effective_min_conf {
             excluded_unconfirmed_count += 1;
             continue;
@@ -956,7 +1045,7 @@ pub fn build_signed_report(
             .then_with(|| pool_csv_name(a.pool).cmp(pool_csv_name(b.pool)))
             .then_with(|| a.output_index.cmp(&b.output_index))
     });
-    let summary = summarize_report_payments(&payments);
+    let summary = summarize_report_payments(&payments)?;
 
     let report_id = generate_report_id();
     let fingerprint = signing_key_fingerprint(&signing_key.verifying_key());
@@ -977,7 +1066,7 @@ pub fn build_signed_report(
         coverage_complete: Some(coverage_complete),
         min_confirmations_applied: Some(effective_min_conf),
         excluded_unconfirmed_count: Some(excluded_unconfirmed_count),
-        end_block_hash: latest_run.end_block_hash,
+        end_block_hash: snapshot.end_block_hash,
         transparent_gap_limit: latest_run.transparent_gap_limit,
         latest_scan_run_id: latest_run.id,
         latest_scan_at_utc: format_unix_utc(latest_run.scanned_at_unix),
@@ -1027,6 +1116,7 @@ pub fn export_reports(
     include_memos: bool,
     issuer: Option<&str>,
     min_confirmations: u64,
+    network: Option<&str>,
 ) -> Result<ExportResult, ReportError> {
     let store = AuditStore::open_read_only(db_path)?;
     let (signing_key, signing_key_generated) = load_or_generate_signing_key(key_file)?;
@@ -1036,6 +1126,7 @@ pub fn export_reports(
         include_memos,
         issuer,
         min_confirmations,
+        network,
     )?;
 
     fs::create_dir_all(out_dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
@@ -1129,6 +1220,17 @@ pub fn verify_report_json(json_text: &str) -> Result<SignedAuditReport, ReportEr
     verifying_key
         .verify_strict(&canonical_bytes, &signature)
         .map_err(|_| ReportError::SignatureVerificationFailed)?;
+
+    let is_non_legacy =
+        report.metadata.report_id.is_some() || report.metadata.signing_key_fingerprint.is_some();
+    if (report.metadata.end_block_hash.is_empty() && is_non_legacy)
+        || (!report.metadata.end_block_hash.is_empty()
+            && !is_valid_block_hash_hex(&report.metadata.end_block_hash))
+    {
+        return Err(ReportError::InvalidEndBlockHash {
+            end_height: report.metadata.end_height,
+        });
+    }
 
     Ok(report)
 }
@@ -2260,7 +2362,8 @@ mod tests {
         let report = SignedAuditReport {
             metadata,
             methodology_and_limitations: default_methodology(&[]),
-            summary: summarize_report_payments(std::slice::from_ref(&payment)),
+            summary: summarize_report_payments(std::slice::from_ref(&payment))
+                .expect("summarize test payment"),
             payments: vec![payment],
             csv_sha256: "cc".repeat(32),
             signature: ReportSignature {
@@ -2585,7 +2688,7 @@ mod tests {
                 generated_at_utc: "2026-01-01T00:00:00Z".to_string(),
             };
             let methodology_and_limitations = default_methodology(&[]);
-            let summary = summarize_report_payments(&[]);
+            let summary = summarize_report_payments(&[]).expect("summarize empty payments");
             let payments: Vec<ReportPayment> = Vec::new();
             let csv_sha256 = sha256_hex(b"");
             let canonical = canonical_payload_bytes(
@@ -2628,9 +2731,147 @@ mod tests {
     }
 
     #[test]
-    fn f20a_compute_confirmations_returns_zero_when_block_exceeds_end() {
-        assert_eq!(compute_confirmations(105, 100), 0);
-        assert_eq!(compute_confirmations(100, 100), 1);
-        assert_eq!(compute_confirmations(95, 100), 6);
+    fn f20a_compute_confirmations_rejects_block_exceeding_end() {
+        let txid = "aa".repeat(32);
+        let err = compute_confirmations(&txid, 105, 100)
+            .expect_err("block_height > end_height must fail");
+        assert!(matches!(
+            err,
+            ReportError::InconsistentDonationHeight {
+                block_height: 105,
+                end_height: 100,
+                ..
+            }
+        ));
+        assert_eq!(compute_confirmations(&txid, 100, 100).unwrap(), 1);
+        assert_eq!(compute_confirmations(&txid, 95, 100).unwrap(), 6);
+    }
+
+    #[test]
+    fn v026_summarize_report_payments_returns_overflow_error() {
+        let make_payment = |pool: DetectedPool, amount_zat: u64| ReportPayment {
+            network: "regtest".to_string(),
+            txid: "aa".repeat(32),
+            pool,
+            output_index: 0,
+            amount_zat,
+            amount_zec: format_zat_as_zec(amount_zat),
+            block_height: 10,
+            confirmations: Some(1),
+            detected: true,
+            sender_identified: false,
+            verification_status: None,
+            risk_assessment: None,
+            classification: CLASSIFICATION_UNVERIFIABLE.to_string(),
+            limitations: "test".to_string(),
+            memo_status: MemoStatus::Empty,
+            memo: None,
+        };
+
+        // Single-pool overflow: u64::MAX + 1.
+        let single_pool = vec![
+            make_payment(DetectedPool::Sapling, u64::MAX),
+            make_payment(DetectedPool::Sapling, 1),
+        ];
+        assert!(matches!(
+            summarize_report_payments(&single_pool),
+            Err(ReportError::AmountOverflow)
+        ));
+
+        // Cross-pool overflow: Sapling u64::MAX + Orchard 1.
+        let cross_pool = vec![
+            make_payment(DetectedPool::Sapling, u64::MAX),
+            make_payment(DetectedPool::Orchard, 1),
+        ];
+        assert!(matches!(
+            summarize_report_payments(&cross_pool),
+            Err(ReportError::AmountOverflow)
+        ));
+    }
+
+    #[test]
+    fn v026_verify_report_json_rejects_empty_or_invalid_end_block_hash() {
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let vk = sk.verifying_key();
+        let make_signed = |report_id: Option<String>, fp: Option<String>, end_hash: String| {
+            let metadata = ReportMetadata {
+                tool_name: "zecaudit".to_string(),
+                tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
+                report_id,
+                signing_key_fingerprint: fp,
+                issuer: None,
+                network: "regtest".to_string(),
+                start_height: 1,
+                end_height: 10,
+                scanned_height_range: "1..=10".to_string(),
+                scanned_ranges: vec!["1..=10".to_string()],
+                unscanned_gaps: Some(Vec::new()),
+                coverage_complete: Some(true),
+                min_confirmations_applied: Some(1),
+                excluded_unconfirmed_count: Some(0),
+                end_block_hash: end_hash,
+                transparent_gap_limit: 20,
+                latest_scan_run_id: 1,
+                latest_scan_at_utc: "2026-01-01T00:00:00Z".to_string(),
+                total_scan_runs: 1,
+                memos_included: false,
+                generated_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            };
+            let methodology_and_limitations = default_methodology(&[]);
+            let summary = summarize_report_payments(&[]).expect("empty summary");
+            let payments: Vec<ReportPayment> = Vec::new();
+            let csv_sha256 = sha256_hex(b"");
+            let canonical = canonical_payload_bytes(
+                &metadata,
+                &methodology_and_limitations,
+                &summary,
+                &payments,
+                &csv_sha256,
+            )
+            .expect("canonical bytes");
+            let payload_sha256 = sha256_hex(&canonical);
+            let signature = sk.sign(&canonical);
+            let report = SignedAuditReport {
+                metadata,
+                methodology_and_limitations,
+                summary,
+                payments,
+                csv_sha256,
+                signature: ReportSignature {
+                    algorithm: SIGNATURE_ALGORITHM.to_string(),
+                    public_key_hex: hex::encode(vk.to_bytes()),
+                    payload_sha256,
+                    signature_hex: hex::encode(signature.to_bytes()),
+                },
+            };
+            serde_json::to_string(&report).expect("serialize report")
+        };
+
+        let non_legacy_empty = make_signed(
+            Some("zecaudit-00000000-0000-4000-8000-000000000020".to_string()),
+            Some(signing_key_fingerprint(&vk)),
+            String::new(),
+        );
+        assert!(matches!(
+            verify_report_json(&non_legacy_empty),
+            Err(ReportError::InvalidEndBlockHash { end_height: 10 })
+        ));
+
+        let non_legacy_bad_hex = make_signed(
+            Some("zecaudit-00000000-0000-4000-8000-000000000020".to_string()),
+            Some(signing_key_fingerprint(&vk)),
+            "not-a-valid-hash".to_string(),
+        );
+        assert!(matches!(
+            verify_report_json(&non_legacy_bad_hex),
+            Err(ReportError::InvalidEndBlockHash { end_height: 10 })
+        ));
+
+        let legacy_empty = make_signed(None, None, String::new());
+        assert!(
+            verify_report_json(&legacy_empty).is_ok(),
+            "legacy v0.1.0 report with empty end_block_hash must remain valid"
+        );
     }
 }
