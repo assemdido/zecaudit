@@ -229,6 +229,7 @@ async fn main() -> ExitCode {
                 &endpoint,
                 start_height,
                 tip_height,
+                tip_height,
                 gap_limit,
                 reorg_window,
                 chunk_size,
@@ -997,7 +998,7 @@ mod tests {
         assert_eq!(store.donation_count().unwrap(), 4);
 
         // Matching hash at height 110 -> no reorg detected.
-        let no_reorg = resolve_reorg_and_recovery(&mut store, "regtest", 110, 10, {
+        let no_reorg = resolve_reorg_and_recovery(&mut store, "regtest", 110, 110, 10, {
             let expected = old_hash_110.clone();
             move |_| {
                 let h = expected.clone();
@@ -1009,13 +1010,30 @@ mod tests {
         assert!(no_reorg.is_none());
         assert_eq!(store.donation_count().unwrap(), 4);
 
+        // Record a proven common ancestor checkpoint at height 99 before triggering rollback.
+        let ancestor_hash_99 = "98".repeat(32);
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                99,
+                &ancestor_hash_99,
+                20,
+                &[],
+                &[(99, ancestor_hash_99.clone())],
+                None,
+            )
+            .expect("record ancestor checkpoint at 99");
+
         // Diverging hash at height 110 -> reorg detected! Rollback window 10 => cutoff height 100.
         let reorged_hash_110 = "bb".repeat(32);
         let (rollback_height, rollback_counts) =
-            resolve_reorg_and_recovery(&mut store, "regtest", 110, 10, {
+            resolve_reorg_and_recovery(&mut store, "regtest", 110, 110, 10, {
                 let h = reorged_hash_110.clone();
-                move |_| {
-                    let v = h.clone();
+                let a = ancestor_hash_99.clone();
+                move |height| {
+                    let v = if height <= 99 { a.clone() } else { h.clone() };
                     async move { Ok(Some(v)) }
                 }
             })
@@ -1809,7 +1827,7 @@ mod tests {
         // Simulate a 19-block deep reorg: blocks 1..=91 match chain A, blocks 92..=110 diverged to chain B.
         // With reorg_window = 10, initial anchor 99 diverges, forcing backward walk until common ancestor <= 91!
         let (rollback_height, counts) =
-            resolve_reorg_and_recovery(&mut store, "regtest", 110, 10, |h| async move {
+            resolve_reorg_and_recovery(&mut store, "regtest", 110, 110, 10, |h| async move {
                 if h <= 91 {
                     Ok(Some(format!("chainA_{h:058}")))
                 } else {
@@ -1880,16 +1898,17 @@ mod tests {
             .expect("record scan 1");
 
         // 1. Trigger rollback and simulate crash BEFORE record_scan_run_with_state completes.
-        let (rb1, _) = resolve_reorg_and_recovery(&mut store, "regtest", 110, 10, |h| async move {
-            if h < 105 {
-                Ok(Some(format!("canon_{h:059}")))
-            } else {
-                Ok(Some(format!("fork_{h:060}")))
-            }
-        })
-        .await
-        .expect("rollback 1")
-        .expect("reorg detected");
+        let (rb1, _) =
+            resolve_reorg_and_recovery(&mut store, "regtest", 110, 110, 10, |h| async move {
+                if h < 105 {
+                    Ok(Some(format!("canon_{h:059}")))
+                } else {
+                    Ok(Some(format!("fork_{h:060}")))
+                }
+            })
+            .await
+            .expect("rollback 1")
+            .expect("reorg detected");
         assert_eq!(rb1, 100);
         assert_eq!(
             store
@@ -1901,7 +1920,7 @@ mod tests {
 
         // Next run after crash MUST still detect pending_rollback_height == 100 and recover automatically!
         let (rb_recover, _) =
-            resolve_reorg_and_recovery(&mut store, "regtest", 112, 10, |h| async move {
+            resolve_reorg_and_recovery(&mut store, "regtest", 112, 112, 10, |h| async move {
                 if h < 105 {
                     Ok(Some(format!("canon_{h:059}")))
                 } else {
@@ -1940,7 +1959,7 @@ mod tests {
 
         // 2. Chain tip shorter than stored end_height (tip=92 < stored=112) rolls back cleanly to <= 92.
         let (rb_short, _) =
-            resolve_reorg_and_recovery(&mut store, "regtest", 92, 10, |h| async move {
+            resolve_reorg_and_recovery(&mut store, "regtest", 92, 92, 10, |h| async move {
                 Ok(Some(format!("canon_{h:059}")))
             })
             .await

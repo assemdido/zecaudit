@@ -187,6 +187,10 @@ pub enum ReportError {
     InvalidEndBlockHash {
         end_height: u64,
     },
+    CorruptCoverage {
+        start_height: u64,
+        end_height: u64,
+    },
     InconsistentDonationHeight {
         txid: String,
         block_height: u64,
@@ -268,6 +272,15 @@ impl fmt::Display for ReportError {
                 write!(
                     f,
                     "missing or invalid end_block_hash for end_height {end_height} (expected 64 hex characters)"
+                )
+            }
+            ReportError::CorruptCoverage {
+                start_height,
+                end_height,
+            } => {
+                write!(
+                    f,
+                    "corrupt or inverted scan coverage range: start_height ({start_height}), end_height ({end_height})"
                 )
             }
             ReportError::InconsistentDonationHeight {
@@ -998,6 +1011,20 @@ pub fn build_signed_report(
     let stored_donations = snapshot.donations;
     let cum_start = snapshot.coverage.min_start_height;
     let cum_end = snapshot.coverage.max_end_height;
+    if cum_start == 0
+        || cum_start > cum_end
+        || snapshot.coverage.scanned_ranges.is_empty()
+        || snapshot
+            .coverage
+            .scanned_ranges
+            .iter()
+            .any(|&(s, e)| s == 0 || s > e)
+    {
+        return Err(ReportError::CorruptCoverage {
+            start_height: cum_start,
+            end_height: cum_end,
+        });
+    }
     let scanned_ranges: Vec<String> = snapshot
         .coverage
         .scanned_ranges
@@ -2873,5 +2900,142 @@ mod tests {
             verify_report_json(&legacy_empty).is_ok(),
             "legacy v0.1.0 report with empty end_block_hash must remain valid"
         );
+    }
+
+    #[test]
+    fn issue24_inverted_coverage_fails_export() {
+        let dir = make_isolated_temp_dir("issue24_inverted_cov");
+        let db_path = dir.join("corrupt_cov.db");
+        let key_path = dir.join("signing.key");
+        let (sk, _) = load_or_generate_signing_key(&key_path).expect("generate key");
+
+        // Case 1: Only an inverted scan_runs row exists (must never fall back to coverage_complete = true).
+        {
+            let store = AuditStore::open(&db_path).expect("open db");
+            drop(store);
+            let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            raw.execute(
+                "INSERT INTO scan_runs (
+                    network, endpoint, start_height, end_height, end_block_hash,
+                    transparent_gap_limit, detected_count, newly_inserted, already_recorded,
+                    scanned_at_unix
+                ) VALUES ('regtest', 'http://127.0.0.1:28137', 200, 100, ?1, 20, 0, 0, 0, 1700000000)",
+                rusqlite::params!["aa".repeat(32)],
+            )
+            .expect("insert inverted run");
+        }
+        let store1 = AuditStore::open_read_only(&db_path).expect("open ro");
+        let err1 = build_signed_report(&store1, &sk, false, None, 1, Some("regtest"))
+            .expect_err("inverted-only coverage must fail export");
+        assert!(matches!(
+            err1,
+            ReportError::Store(StoreError::CorruptScanRunCoverage {
+                start_height: 200,
+                end_height: 100,
+                ..
+            })
+        ));
+        drop(store1);
+
+        // Case 2: Valid run alongside an inverted scan_runs row must still fail export.
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            raw.execute(
+                "INSERT INTO scan_runs (
+                    network, endpoint, start_height, end_height, end_block_hash,
+                    transparent_gap_limit, detected_count, newly_inserted, already_recorded,
+                    scanned_at_unix
+                ) VALUES ('regtest', 'http://127.0.0.1:28137', 1, 50, ?1, 20, 0, 0, 0, 1700000001)",
+                rusqlite::params!["bb".repeat(32)],
+            )
+            .expect("insert valid run alongside inverted run");
+        }
+        let store2 = AuditStore::open_read_only(&db_path).expect("open ro");
+        let err2 = build_signed_report(&store2, &sk, false, None, 1, Some("regtest"))
+            .expect_err("mixed valid + inverted coverage must fail export");
+        assert!(matches!(
+            err2,
+            ReportError::Store(StoreError::CorruptScanRunCoverage {
+                start_height: 200,
+                end_height: 100,
+                ..
+            })
+        ));
+
+        drop(store2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue24_disagreeing_end_hash_sources_fail_export() {
+        let dir = make_isolated_temp_dir("issue24_end_hash_conflict");
+        let db_path = dir.join("conflict.db");
+        let key_path = dir.join("signing.key");
+        let (sk, _) = load_or_generate_signing_key(&key_path).expect("generate key");
+
+        let hash_a = "aa".repeat(32);
+        let hash_b = "bb".repeat(32);
+
+        // Case 1: block_checkpoints disagrees with scan_runs at cum_end.
+        {
+            let mut store = AuditStore::open(&db_path).expect("open db");
+            store
+                .record_scan_run_with_state(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    100,
+                    &hash_a,
+                    20,
+                    &[],
+                    &[],
+                    None,
+                )
+                .expect("seed run");
+            drop(store);
+            let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            raw.execute(
+                "UPDATE block_checkpoints SET block_hash = ?1 WHERE network = 'regtest' AND height = 100",
+                rusqlite::params![hash_b],
+            )
+            .expect("corrupt checkpoint hash");
+        }
+        let store1 = AuditStore::open_read_only(&db_path).expect("open ro");
+        let err1 = build_signed_report(&store1, &sk, false, None, 1, Some("regtest"))
+            .expect_err("checkpoint vs scan_run hash conflict must fail export");
+        assert!(matches!(
+            err1,
+            ReportError::Store(StoreError::BlockHashConflict { height: 100, .. })
+        ));
+        drop(store1);
+
+        // Case 2: Two scan_runs rows ending at cum_end disagree (no checkpoint row present).
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            raw.execute(
+                "DELETE FROM block_checkpoints WHERE network = 'regtest' AND height = 100",
+                [],
+            )
+            .expect("delete checkpoint");
+            raw.execute(
+                "INSERT INTO scan_runs (
+                    network, endpoint, start_height, end_height, end_block_hash,
+                    transparent_gap_limit, detected_count, newly_inserted, already_recorded,
+                    scanned_at_unix
+                ) VALUES ('regtest', 'http://127.0.0.1:28137', 50, 100, ?1, 20, 0, 0, 0, 1700000002)",
+                rusqlite::params![hash_b],
+            )
+            .expect("insert conflicting scan_runs row");
+        }
+        let store2 = AuditStore::open_read_only(&db_path).expect("open ro");
+        let err2 = build_signed_report(&store2, &sk, false, None, 1, Some("regtest"))
+            .expect_err("disagreeing scan_runs hashes at cum_end must fail export");
+        assert!(matches!(
+            err2,
+            ReportError::Store(StoreError::BlockHashConflict { height: 100, .. })
+        ));
+
+        drop(store2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
