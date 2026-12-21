@@ -303,6 +303,19 @@ pub enum ScanError {
         start_height: u64,
         tip_height: u64,
     },
+    EndHeightExceedsTip {
+        requested_end_height: u64,
+        tip_height: u64,
+    },
+    NoCommonAncestor {
+        network: String,
+        search_start_height: u64,
+    },
+    BlockHashMismatch {
+        height: u64,
+        expected_hash: String,
+        actual_hash: String,
+    },
     ScanRangeGap {
         prior_end_height: u64,
         requested_start_height: u64,
@@ -401,6 +414,34 @@ impl fmt::Display for ScanError {
                 write!(
                     f,
                     "requested --start-height ({start_height}) exceeds current chain tip height ({tip_height})"
+                )
+            }
+            ScanError::EndHeightExceedsTip {
+                requested_end_height,
+                tip_height,
+            } => {
+                write!(
+                    f,
+                    "requested end height ({requested_end_height}) exceeds current chain tip height ({tip_height})"
+                )
+            }
+            ScanError::NoCommonAncestor {
+                network,
+                search_start_height,
+            } => {
+                write!(
+                    f,
+                    "cannot roll back {network} from height {search_start_height}: no matching common ancestor checkpoint could be proven"
+                )
+            }
+            ScanError::BlockHashMismatch {
+                height,
+                expected_hash,
+                actual_hash,
+            } => {
+                write!(
+                    f,
+                    "block hash mismatch at height {height}: GetBlock returned '{expected_hash}', but GetBlockRange stream returned '{actual_hash}'"
                 )
             }
             ScanError::ScanRangeGap {
@@ -597,16 +638,20 @@ pub fn compute_reorg_rollback_height(prior_end_height: u64, reorg_window: u64) -
     prior_end_height.saturating_sub(reorg_window).max(1)
 }
 
-/// Checks whether the prior scan watermark diverged, whether a previous rollback was interrupted
-/// (`pending_rollback_height` or empty `end_block_hash`), or whether the chain tip is shorter
-/// than the stored `end_height`.
+/// Checks whether the highest prior scan watermark diverged, whether a previous rollback was
+/// interrupted (`pending_rollback_height` or empty `end_block_hash`), or whether the chain tip is
+/// shorter than the stored `end_height`.
 ///
-/// When a reorg is deeper than `reorg_window`, walks backwards verifying stored ancestor block
-/// checkpoints until a matching common ancestor is found (or height `1`), then atomically marks
-/// `pending_rollback_height` and rolls back `>= rollback_height`.
+/// `requested_end_height` and `chain_tip` are validated separately so historical rescans
+/// (`requested_end_height < prior_end_height <= chain_tip`) never trigger destructive rollbacks.
+///
+/// When a rollback is needed, walks backwards verifying stored ancestor block checkpoints until a
+/// matching common ancestor is cryptographically proven, failing closed with
+/// `ScanError::NoCommonAncestor` if no common ancestor can be proven.
 pub async fn resolve_reorg_and_recovery<F, Fut>(
     store: &mut AuditStore,
     network: &str,
+    requested_end_height: u64,
     chain_tip: u64,
     reorg_window: u64,
     mut fetch_chain_hash: F,
@@ -615,25 +660,50 @@ where
     F: FnMut(u64) -> Fut,
     Fut: Future<Output = Result<Option<String>, ScanError>>,
 {
+    if requested_end_height == 0 {
+        return Err(ScanError::InvalidBlockHeight(0));
+    }
+    if chain_tip == 0 {
+        return Err(ScanError::InvalidBlockHeight(0));
+    }
+    if u32::try_from(requested_end_height).is_err() {
+        return Err(ScanError::InvalidBlockHeight(requested_end_height));
+    }
+    if u32::try_from(chain_tip).is_err() {
+        return Err(ScanError::InvalidBlockHeight(chain_tip));
+    }
+    if requested_end_height > chain_tip {
+        return Err(ScanError::EndHeightExceedsTip {
+            requested_end_height,
+            tip_height: chain_tip,
+        });
+    }
+
     let net_state = store.get_network_state(network)?;
-    let prior_run = store.latest_scan_run_for_network(network)?;
+    let prior_run = store.highest_scan_run_for_network(network)?;
 
     let mut candidate_rollback: Option<u64> = None;
 
     // 1. Recover from an interrupted rollback (`pending_rollback_height` set or truncated `end_block_hash`).
     if let Some(pending_h) = net_state.pending_rollback_height {
-        candidate_rollback = Some(pending_h.max(1).min(chain_tip.max(1)));
+        if pending_h == 0 {
+            return Err(ScanError::InvalidBlockHeight(0));
+        }
+        candidate_rollback = Some(pending_h.min(chain_tip));
     } else if let Some(prior) = &prior_run {
         if prior.end_block_hash.is_empty() {
             let resume_h = prior.end_height.saturating_add(1).max(1);
-            candidate_rollback = Some(resume_h.min(chain_tip.max(1)));
+            candidate_rollback = Some(resume_h.min(chain_tip));
         } else if prior.end_height > chain_tip {
             // Chain tip is shorter than stored watermark (chain reset or deep reorg).
-            let base = chain_tip.max(1);
-            candidate_rollback = Some(compute_reorg_rollback_height(base, reorg_window));
+            candidate_rollback = Some(compute_reorg_rollback_height(chain_tip, reorg_window));
         } else {
+            let stored_hash = store.stored_block_hash_at(network, prior.end_height)?;
+            let expected_hash = stored_hash
+                .as_deref()
+                .unwrap_or(prior.end_block_hash.as_str());
             let chain_hash = fetch_chain_hash(prior.end_height).await?;
-            if chain_hash.as_deref() != Some(prior.end_block_hash.as_str()) {
+            if chain_hash.as_deref() != Some(expected_hash) {
                 candidate_rollback = Some(compute_reorg_rollback_height(
                     prior.end_height,
                     reorg_window,
@@ -642,40 +712,89 @@ where
         }
     }
 
-    let Some(mut rollback_height) = candidate_rollback else {
+    let Some(initial_rollback) = candidate_rollback else {
         return Ok(None);
     };
 
-    // 2. Walk backwards while ancestor checkpoints below `rollback_height` still diverge,
-    // handling reorgs deeper than `reorg_window` down to the true common ancestor (or height 1).
+    // If an interrupted rollback already cleared everything down to height 1 with no stored
+    // checkpoints remaining, allow resuming from height 1 directly.
+    if net_state.pending_rollback_height == Some(1)
+        && store
+            .latest_block_checkpoint_at_or_below(network, u64::MAX)?
+            .is_none()
+    {
+        let counts = store.rollback_from_height(network, 1)?;
+        return Ok(Some((1, counts)));
+    }
+
+    // 2. Walk backwards until a matching common ancestor checkpoint is proven.
+    // Never assume an unchecked height is safe when no stored checkpoint exists.
+    let mut rollback_height = if initial_rollback > 1 {
+        initial_rollback
+    } else {
+        prior_run.as_ref().map_or(1, |r| r.end_height)
+    };
     let step = reorg_window.max(1);
+    let mut proven_ancestor: Option<u64> = None;
+
     while rollback_height > 1 {
         let anchor = rollback_height - 1;
         if let Some(stored_anchor_hash) = store.stored_block_hash_at(network, anchor)? {
             let chain_anchor_hash = fetch_chain_hash(anchor).await?;
             if chain_anchor_hash.as_deref() == Some(stored_anchor_hash.as_str()) {
+                proven_ancestor = Some(anchor);
                 break;
             }
-            rollback_height = anchor.saturating_sub(step).max(1);
+            if anchor <= 1 {
+                break;
+            }
+            let stepped = anchor.saturating_sub(step);
+            if stepped > 1
+                && store
+                    .latest_block_checkpoint_at_or_below(network, stepped - 1)?
+                    .is_some()
+            {
+                rollback_height = stepped;
+            } else {
+                rollback_height = anchor;
+            }
         } else if let Some((cp_height, cp_hash)) =
             store.latest_block_checkpoint_at_or_below(network, anchor)?
         {
             let chain_cp_hash = fetch_chain_hash(cp_height).await?;
             if chain_cp_hash.as_deref() == Some(cp_hash.as_str()) {
-                rollback_height = cp_height.saturating_add(1).min(rollback_height);
+                proven_ancestor = Some(cp_height);
                 break;
             }
             if cp_height <= 1 {
-                rollback_height = 1;
                 break;
             }
-            rollback_height = cp_height.saturating_sub(step).max(1);
+            let stepped = cp_height.saturating_sub(step);
+            if stepped > 1
+                && store
+                    .latest_block_checkpoint_at_or_below(network, stepped - 1)?
+                    .is_some()
+            {
+                rollback_height = stepped;
+            } else {
+                rollback_height = cp_height;
+            }
         } else {
             break;
         }
     }
 
-    rollback_height = rollback_height.max(1).min(chain_tip.max(1));
+    let Some(ancestor_height) = proven_ancestor else {
+        return Err(ScanError::NoCommonAncestor {
+            network: network.to_string(),
+            search_start_height: initial_rollback,
+        });
+    };
+
+    let rollback_height = ancestor_height
+        .checked_add(1)
+        .ok_or(ScanError::InvalidBlockHeight(ancestor_height))?
+        .min(chain_tip);
     let counts = store.rollback_from_height(network, rollback_height)?;
     Ok(Some((rollback_height, counts)))
 }
@@ -1118,6 +1237,104 @@ pub async fn connect_and_validate_zaino(
     Ok((client, tip_height, init_rpcs))
 }
 
+fn block_hash_bytes_to_hex(raw: &[u8; 32]) -> String {
+    let mut display = *raw;
+    display.reverse();
+    hex::encode(display)
+}
+
+fn extract_compact_block_hash_hex(block: &CompactBlock) -> Result<String, ScanError> {
+    if let Some(header) = block.header() {
+        let header_hash = header.hash().to_string();
+        if !block.hash.is_empty() {
+            let raw: [u8; 32] = block
+                .hash
+                .as_slice()
+                .try_into()
+                .map_err(|_| ScanError::MalformedBlockHash(block.height))?;
+            let field_hash = block_hash_bytes_to_hex(&raw);
+            if field_hash != header_hash {
+                return Err(ScanError::BlockHashMismatch {
+                    height: block.height,
+                    expected_hash: header_hash,
+                    actual_hash: field_hash,
+                });
+            }
+        }
+        Ok(header_hash)
+    } else if block.hash.len() == 32 {
+        Ok(block.hash().to_string())
+    } else {
+        Err(ScanError::MalformedBlockHash(block.height))
+    }
+}
+
+fn extract_compact_block_prev_hash_hex(
+    block: &CompactBlock,
+    chunk_start: u64,
+    chunk_end: u64,
+) -> Result<Option<String>, ScanError> {
+    if let Some(header) = block.header() {
+        let header_prev = header.prev_block.to_string();
+        if !block.prev_hash.is_empty() {
+            let raw: [u8; 32] = block.prev_hash.as_slice().try_into().map_err(|_| {
+                ScanError::StreamProtocolViolation {
+                    chunk_start,
+                    chunk_end,
+                    detail: format!(
+                        "malformed prev_hash length {} at height {}",
+                        block.prev_hash.len(),
+                        block.height
+                    ),
+                }
+            })?;
+            let field_prev = block_hash_bytes_to_hex(&raw);
+            if field_prev != header_prev {
+                return Err(ScanError::StreamProtocolViolation {
+                    chunk_start,
+                    chunk_end,
+                    detail: format!(
+                        "header prev_hash mismatch at height {}: header '{header_prev}', prev_hash field '{field_prev}'",
+                        block.height
+                    ),
+                });
+            }
+        }
+        Ok(Some(header_prev))
+    } else if block.prev_hash.len() == 32 {
+        let raw: [u8; 32] = block.prev_hash.as_slice().try_into().map_err(|_| {
+            ScanError::StreamProtocolViolation {
+                chunk_start,
+                chunk_end,
+                detail: format!("malformed prev_hash at height {}", block.height),
+            }
+        })?;
+        Ok(Some(block_hash_bytes_to_hex(&raw)))
+    } else if block.prev_hash.is_empty() && block.header.len() >= 36 {
+        let raw: [u8; 32] =
+            block.header[4..36]
+                .try_into()
+                .map_err(|_| ScanError::StreamProtocolViolation {
+                    chunk_start,
+                    chunk_end,
+                    detail: format!("malformed header prev_hash at height {}", block.height),
+                })?;
+        Ok(Some(block_hash_bytes_to_hex(&raw)))
+    } else if block.prev_hash.is_empty() {
+        Ok(None)
+    } else {
+        Err(ScanError::StreamProtocolViolation {
+            chunk_start,
+            chunk_end,
+            detail: format!(
+                "malformed prev_hash length {} at height {}",
+                block.prev_hash.len(),
+                block.height
+            ),
+        })
+    }
+}
+
 async fn fetch_block_hash_hex(
     client: &mut CompactTxStreamerClient<Channel>,
     height: u64,
@@ -1138,10 +1355,7 @@ async fn fetch_block_hash_hex(
     })?
     .map_err(|e| ScanError::GrpcFailed(format!("GetBlock({height}): {}", e.message())))?
     .into_inner();
-    if block.hash.len() != 32 && block.header.is_empty() {
-        return Err(ScanError::MalformedBlockHash(height));
-    }
-    Ok(block.hash().to_string())
+    extract_compact_block_hash_hex(&block)
 }
 
 fn is_transient_grpc_code(code: Code) -> bool {
@@ -1283,6 +1497,8 @@ pub(crate) struct CompactChunkStreamValidator {
     blocks_seen: u64,
     cumulative_bytes: usize,
     max_bytes: usize,
+    expected_prev_hash: Option<String>,
+    last_block_hash: Option<String>,
 }
 
 impl CompactChunkStreamValidator {
@@ -1290,6 +1506,7 @@ impl CompactChunkStreamValidator {
         chunk_start: u64,
         chunk_end: u64,
         max_bytes: usize,
+        expected_prev_hash: Option<String>,
     ) -> Result<Self, ScanError> {
         let Some(expected_count) = chunk_end
             .checked_sub(chunk_start)
@@ -1310,6 +1527,8 @@ impl CompactChunkStreamValidator {
             blocks_seen: 0,
             cumulative_bytes: 0,
             max_bytes,
+            expected_prev_hash,
+            last_block_hash: None,
         })
     }
 
@@ -1336,6 +1555,35 @@ impl CompactChunkStreamValidator {
             });
         }
 
+        let block_hash_hex = extract_compact_block_hash_hex(block)?;
+        let prev_hash_hex =
+            extract_compact_block_prev_hash_hex(block, self.chunk_start, self.chunk_end)?;
+        if let Some(expected_prev) = &self.expected_prev_hash {
+            match prev_hash_hex {
+                Some(actual_prev) if actual_prev == *expected_prev => {}
+                Some(actual_prev) => {
+                    return Err(ScanError::StreamProtocolViolation {
+                        chunk_start: self.chunk_start,
+                        chunk_end: self.chunk_end,
+                        detail: format!(
+                            "broken prev_hash chain at height {}: expected '{expected_prev}', got '{actual_prev}'",
+                            block.height
+                        ),
+                    });
+                }
+                None => {
+                    return Err(ScanError::StreamProtocolViolation {
+                        chunk_start: self.chunk_start,
+                        chunk_end: self.chunk_end,
+                        detail: format!(
+                            "missing prev_hash at height {} (expected '{expected_prev}')",
+                            block.height
+                        ),
+                    });
+                }
+            }
+        }
+
         let block_bytes = estimate_compact_block_bytes(block);
         let next_total = self.cumulative_bytes.saturating_add(block_bytes);
         if next_total > self.max_bytes {
@@ -1350,6 +1598,8 @@ impl CompactChunkStreamValidator {
         self.cumulative_bytes = next_total;
         self.blocks_seen = self.blocks_seen.saturating_add(1);
         self.expected_next_height = self.expected_next_height.saturating_add(1);
+        self.expected_prev_hash = Some(block_hash_hex.clone());
+        self.last_block_hash = Some(block_hash_hex);
         Ok(block_bytes)
     }
 
@@ -1755,7 +2005,7 @@ fn process_compact_block(
         }
     }
 
-    let has_hash = block.hash.len() == 32 || !block.header.is_empty();
+    let has_hash = block.hash.len() == 32 || block.header().is_some();
     if has_hash {
         let keep_checkpoint = block_height == chunk_start
             || block_height == chunk_end
@@ -1786,6 +2036,7 @@ async fn stream_and_process_compact_chunk_with_retry(
     chunk_start: u64,
     chunk_end: u64,
     end_height: u64,
+    expected_prev_hash: Option<&str>,
     prepared_sapling: Option<&sapling_crypto::note_encryption::PreparedIncomingViewingKey>,
     prepared_orchard: Option<&orchard::keys::PreparedIncomingViewingKey>,
     fetch_memos: bool,
@@ -1829,8 +2080,12 @@ async fn stream_and_process_compact_chunk_with_retry(
         match tokio::time::timeout(req_timeout, compact_client.get_block_range(range_req)).await {
             Ok(Ok(resp)) => {
                 let mut stream = resp.into_inner();
-                let mut validator =
-                    CompactChunkStreamValidator::new(chunk_start, chunk_end, max_bytes)?;
+                let mut validator = CompactChunkStreamValidator::new(
+                    chunk_start,
+                    chunk_end,
+                    max_bytes,
+                    expected_prev_hash.map(ToString::to_string),
+                )?;
                 let mut outcome = CompactChunkOutcome::default();
                 let chunk_deadline = tokio::time::Instant::now() + chunk_total_timeout;
 
@@ -2041,18 +2296,23 @@ fn apply_full_transaction_memos(
 }
 
 /// Computes the next `pending_rollback_height` to persist for a scan chunk:
-/// clears to `None` on the final chunk or when no reorg is active, and during intermediate
-/// reorg-recovery chunks never lowers `pending_rollback_height` below `rollback_height` even
-/// if the user started scanning before `rollback_height`.
+/// clears to `None` only when `is_final_chunk` is true AND this chunk covered the pending
+/// rollback height. During intermediate recovery chunks, advances to `chunk_end + 1` only when
+/// the chunk covered `pending`; otherwise leaves `pending` unchanged.
 pub(crate) fn compute_next_pending_rollback_height(
-    reorg_rollback_height: Option<u64>,
+    active_pending_rollback_height: Option<u64>,
+    chunk_start: u64,
     chunk_end: u64,
     is_final_chunk: bool,
 ) -> Option<u64> {
-    if is_final_chunk {
+    let pending = active_pending_rollback_height?;
+    let covered_pending = chunk_start <= pending && chunk_end >= pending;
+    if is_final_chunk && covered_pending {
         None
+    } else if covered_pending {
+        Some(chunk_end.saturating_add(1))
     } else {
-        reorg_rollback_height.map(|rollback_h| chunk_end.saturating_add(1).max(rollback_h))
+        Some(pending)
     }
 }
 
@@ -2068,6 +2328,8 @@ pub fn validate_gap_limit(gap_limit: u32) -> Result<(), ScanError> {
 /// Transparent, Sapling, Orchard, and Ironwood. Persists each chunk atomically to SQLite, performs
 /// pre-scan deep reorg checkpoint verification, dynamic gap-limit transparent discovery, unified
 /// 4-pool in-memory deduplication, and optional local full-transaction encrypted memo decryption.
+/// `requested_end_height` and `chain_tip` are distinct parameters so historical rescans never
+/// trigger destructive rollbacks.
 /// The UIVK never leaves local memory and is never logged or transmitted.
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_zaino(
@@ -2077,7 +2339,8 @@ pub async fn scan_zaino(
     network: CliNetwork,
     endpoint: &str,
     start_height: u64,
-    end_height: u64,
+    requested_end_height: u64,
+    chain_tip: u64,
     gap_limit: u32,
     reorg_window: u64,
     chunk_size: u64,
@@ -2089,26 +2352,52 @@ pub async fn scan_zaino(
     if chunk_size == 0 {
         return Err(ScanError::InvalidChunkSize);
     }
-    if start_height > end_height {
+    if start_height == 0 {
+        return Err(ScanError::InvalidBlockHeight(0));
+    }
+    if requested_end_height == 0 {
+        return Err(ScanError::InvalidBlockHeight(0));
+    }
+    if chain_tip == 0 {
+        return Err(ScanError::InvalidBlockHeight(0));
+    }
+    if u32::try_from(start_height).is_err() {
+        return Err(ScanError::InvalidBlockHeight(start_height));
+    }
+    if u32::try_from(requested_end_height).is_err() {
+        return Err(ScanError::InvalidBlockHeight(requested_end_height));
+    }
+    if u32::try_from(chain_tip).is_err() {
+        return Err(ScanError::InvalidBlockHeight(chain_tip));
+    }
+    if requested_end_height > chain_tip {
+        return Err(ScanError::EndHeightExceedsTip {
+            requested_end_height,
+            tip_height: chain_tip,
+        });
+    }
+    if start_height > requested_end_height {
         return Err(ScanError::StartHeightExceedsTip {
             start_height,
-            tip_height: end_height,
+            tip_height: requested_end_height,
         });
     }
 
+    let end_height = requested_end_height;
     let grpc_counter = Arc::new(AtomicU64::new(initial_grpc_requests));
 
     grpc_counter.fetch_add(1, Ordering::Relaxed);
-    let end_block_hash = fetch_block_hash_hex(client, end_height).await?;
+    let end_block_hash = fetch_block_hash_hex(client, requested_end_height).await?;
 
     // 0. Pre-scan checkpoint verification: detect shallow or deep reorgs, interrupted rollbacks
-    // (`pending_rollback_height`), or shorter chain tips, and roll back atomically to the common ancestor.
+    // (`pending_rollback_height`), or shorter chain tips, and roll back atomically to the proven
+    // common ancestor.
     let mut reorg_detected = false;
     let mut reorg_rollback_height = None;
     let mut effective_start_height = start_height;
 
     let prior_end_before_reorg = store
-        .latest_scan_run_for_network(network.as_str())?
+        .highest_scan_run_for_network(network.as_str())?
         .map(|r| r.end_height);
 
     let reorg_outcome = {
@@ -2117,13 +2406,14 @@ pub async fn scan_zaino(
         resolve_reorg_and_recovery(
             store,
             network.as_str(),
-            end_height,
+            requested_end_height,
+            chain_tip,
             reorg_window,
             move |height| {
                 let mut c = rpc_client.clone();
                 let counter = Arc::clone(&rpc_counter);
                 async move {
-                    if height > end_height {
+                    if height > chain_tip {
                         Ok(None)
                     } else {
                         counter.fetch_add(1, Ordering::Relaxed);
@@ -2441,6 +2731,13 @@ pub async fn scan_zaino(
     let mut total_newly_inserted = 0usize;
     let mut total_already_recorded = 0usize;
 
+    let mut expected_prev_hash: Option<String> = if effective_start_height > 1 {
+        store.stored_block_hash_at(network.as_str(), effective_start_height - 1)?
+    } else {
+        None
+    };
+    let mut active_pending_rollback_height = reorg_rollback_height;
+
     let mut chunk_start = effective_start_height;
     while chunk_start <= end_height {
         let chunk_end = chunk_start
@@ -2450,11 +2747,7 @@ pub async fn scan_zaino(
         let mut chunk_payments: Vec<DetectedPayment> = Vec::new();
         let mut chunk_memo_targets: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
         let mut chunk_checkpoints: Vec<(u64, String)> = Vec::new();
-        let mut chunk_end_hash_opt: Option<String> = if chunk_end == end_height {
-            Some(end_block_hash.clone())
-        } else {
-            None
-        };
+        let mut stream_end_hash_opt: Option<String> = None;
 
         if prepared_sapling.is_some() || prepared_orchard.is_some() {
             let outcome = stream_and_process_compact_chunk_with_retry(
@@ -2463,6 +2756,7 @@ pub async fn scan_zaino(
                 chunk_start,
                 chunk_end,
                 end_height,
+                expected_prev_hash.as_deref(),
                 prepared_sapling.as_ref(),
                 prepared_orchard.as_ref(),
                 fetch_memos,
@@ -2475,9 +2769,7 @@ pub async fn scan_zaino(
             chunk_payments = outcome.payments;
             chunk_memo_targets = outcome.memo_targets;
             chunk_checkpoints = outcome.checkpoints;
-            if let Some(h) = outcome.chunk_end_hash {
-                chunk_end_hash_opt = Some(h);
-            }
+            stream_end_hash_opt = outcome.chunk_end_hash;
         }
 
         // 2b. Local encrypted memo decryption: fetch each detected tx once with bounded retry,
@@ -2505,20 +2797,34 @@ pub async fn scan_zaino(
             }
         }
 
-        let chunk_end_hash = match chunk_end_hash_opt {
-            Some(h) => h,
-            None => {
-                grpc_counter.fetch_add(1, Ordering::Relaxed);
-                fetch_block_hash_hex(client, chunk_end).await?
-            }
+        let is_final_chunk = chunk_end == end_height;
+        let expected_chunk_end_hash = if is_final_chunk {
+            end_block_hash.clone()
+        } else {
+            grpc_counter.fetch_add(1, Ordering::Relaxed);
+            fetch_block_hash_hex(client, chunk_end).await?
         };
 
-        let is_final_chunk = chunk_end == end_height;
+        if let Some(stream_end_hash) = stream_end_hash_opt
+            && stream_end_hash != expected_chunk_end_hash
+        {
+            return Err(ScanError::BlockHashMismatch {
+                height: chunk_end,
+                expected_hash: expected_chunk_end_hash,
+                actual_hash: stream_end_hash,
+            });
+        }
+        let chunk_end_hash = expected_chunk_end_hash;
+
         // Preserve `pending_rollback_height` across intermediate reorg-recovery chunks without
-        // ever lowering it below `rollback_height`, and clear it atomically to `NULL` only on
-        // the final chunk so a mid-recovery crash resumes cleanly.
-        let next_pending_rollback_height =
-            compute_next_pending_rollback_height(reorg_rollback_height, chunk_end, is_final_chunk);
+        // ever lowering it below `rollback_height`, and clear it atomically to `NULL` only when
+        // the final chunk proved coverage of the pending rollback height.
+        let next_pending_rollback_height = compute_next_pending_rollback_height(
+            active_pending_rollback_height,
+            chunk_start,
+            chunk_end,
+            is_final_chunk,
+        );
         // Defer persisting `max_used_transparent_index` until the final chunk succeeds so an
         // interrupted mid-range scan never records an ahead-of-progress transparent high-water mark.
         let persisted_max_tidx = if is_final_chunk {
@@ -2545,6 +2851,9 @@ pub async fn scan_zaino(
 
         all_payments.extend(chunk_payments);
         all_checkpoints.extend(chunk_checkpoints);
+
+        active_pending_rollback_height = next_pending_rollback_height;
+        expected_prev_hash = Some(chunk_end_hash);
 
         if is_final_chunk {
             break;
@@ -2629,8 +2938,8 @@ mod tests {
         compute_next_pending_rollback_height, connect_and_validate_zaino,
         enforce_plaintext_http_policy, estimate_compact_block_bytes, get_transaction_with_retry,
         is_invisible_format_or_bidi, max_compact_chunk_bytes, process_compact_block,
-        sanitize_memo_text, scan_zaino, transparent_query_start_height, validate_gap_limit,
-        validate_lightd_info,
+        resolve_reorg_and_recovery, sanitize_memo_text, scan_zaino, transparent_query_start_height,
+        validate_gap_limit, validate_lightd_info,
     };
     use crate::keys::derive_transparent_address_batch;
     use crate::network::CliNetwork;
@@ -2656,6 +2965,8 @@ mod tests {
         get_tx_calls: Arc<AtomicU64>,
         mock_get_tx_bytes: Arc<Vec<u8>>,
         mock_get_tx_height: Arc<AtomicU64>,
+        corrupt_prev_hash_at_height: Arc<AtomicU64>,
+        corrupt_stream_hash_at_height: Arc<AtomicU64>,
     }
 
     impl Default for MockStreamerState {
@@ -2676,6 +2987,8 @@ mod tests {
                 get_tx_calls: Arc::new(AtomicU64::new(0)),
                 mock_get_tx_bytes: Arc::new(Vec::new()),
                 mock_get_tx_height: Arc::new(AtomicU64::new(0)),
+                corrupt_prev_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
+                corrupt_stream_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
             }
         }
     }
@@ -2789,6 +3102,11 @@ mod tests {
                 Ok(Response::new(CompactBlock {
                     height,
                     hash: state.block_hash_for_height(height),
+                    prev_hash: if height > 0 {
+                        state.block_hash_for_height(height - 1)
+                    } else {
+                        vec![0u8; 32]
+                    },
                     ..Default::default()
                 }))
             })
@@ -2819,17 +3137,33 @@ mod tests {
                     ));
                 }
                 let anomaly = state.stream_anomaly_mode.load(Ordering::Relaxed);
+                let corrupt_prev = state.corrupt_prev_hash_at_height.load(Ordering::Relaxed);
+                let corrupt_hash = state.corrupt_stream_hash_at_height.load(Ordering::Relaxed);
+                let make_block = |h: u64| {
+                    let mut hash = state.block_hash_for_height(h);
+                    if h == corrupt_hash {
+                        hash[30] ^= 0x55;
+                    }
+                    let mut prev_hash = if h > 0 {
+                        state.block_hash_for_height(h - 1)
+                    } else {
+                        vec![0u8; 32]
+                    };
+                    if h == corrupt_prev {
+                        prev_hash[30] ^= 0xAA;
+                    }
+                    CompactBlock {
+                        height: h,
+                        hash,
+                        prev_hash,
+                        ..Default::default()
+                    }
+                };
                 let blocks: Vec<Result<CompactBlock, Status>> = if anomaly == 1 && call_idx == 0 {
                     // Yield two valid blocks then fail mid-stream with a retryable transient error.
                     let mut partial: Vec<Result<CompactBlock, Status>> = (start
                         ..=start.saturating_add(1).min(end))
-                        .map(|h| {
-                            Ok(CompactBlock {
-                                height: h,
-                                hash: state.block_hash_for_height(h),
-                                ..Default::default()
-                            })
-                        })
+                        .map(|h| Ok(make_block(h)))
                         .collect();
                     partial.push(Err(Status::unavailable(
                         "simulated mid-stream transient disconnect",
@@ -2838,24 +3172,10 @@ mod tests {
                 } else if anomaly == 2 {
                     // Yield an excess block beyond `end` to trigger a non-retryable protocol error.
                     (start..=end.saturating_add(1))
-                        .map(|h| {
-                            Ok(CompactBlock {
-                                height: h,
-                                hash: state.block_hash_for_height(h),
-                                ..Default::default()
-                            })
-                        })
+                        .map(|h| Ok(make_block(h)))
                         .collect()
                 } else {
-                    (start..=end)
-                        .map(|h| {
-                            Ok(CompactBlock {
-                                height: h,
-                                hash: state.block_hash_for_height(h),
-                                ..Default::default()
-                            })
-                        })
-                        .collect()
+                    (start..=end).map(|h| Ok(make_block(h))).collect()
                 };
                 let stream: Self::ResponseStream = Box::pin(tokio_stream::iter(blocks));
                 Ok(Response::new(stream))
@@ -3051,6 +3371,7 @@ mod tests {
             &endpoint,
             1,
             tip,
+            tip,
             20,
             10,
             DEFAULT_SCAN_CHUNK_SIZE,
@@ -3087,6 +3408,7 @@ mod tests {
             CliNetwork::Regtest,
             &endpoint,
             101,
+            tip2,
             tip2,
             20,
             10,
@@ -3164,6 +3486,7 @@ mod tests {
             &endpoint,
             1,
             tip,
+            tip,
             20,
             10,
             25,
@@ -3201,6 +3524,7 @@ mod tests {
             CliNetwork::Regtest,
             &endpoint,
             101,
+            tip2,
             tip2,
             20,
             10,
@@ -3257,6 +3581,7 @@ mod tests {
             &endpoint,
             1,
             tip,
+            tip,
             20,
             10,
             20,
@@ -3295,6 +3620,7 @@ mod tests {
             &endpoint,
             60,
             tip2,
+            tip2,
             20,
             10,
             10,
@@ -3332,6 +3658,7 @@ mod tests {
             CliNetwork::Regtest,
             &endpoint,
             55,
+            tip3,
             tip3,
             20,
             10,
@@ -3434,6 +3761,7 @@ mod tests {
             &endpoint,
             1,
             tip,
+            tip,
             20,
             10,
             20,
@@ -3469,6 +3797,7 @@ mod tests {
             &endpoint,
             21,
             tip2,
+            tip2,
             20,
             10,
             20,
@@ -3491,18 +3820,38 @@ mod tests {
         server_handle.abort();
     }
 
-    fn synthetic_compact_block(height: u64, extra_header_bytes: usize) -> CompactBlock {
+    fn synthetic_compact_hash(height: u64) -> Vec<u8> {
+        let mut h = [0u8; 32];
+        h[0..8].copy_from_slice(&height.to_le_bytes());
+        h.to_vec()
+    }
+
+    fn synthetic_compact_block(height: u64, extra_payload_bytes: usize) -> CompactBlock {
+        let vtx = if extra_payload_bytes > 0 {
+            vec![CompactTx {
+                outputs: vec![
+                    zcash_client_backend::proto::compact_formats::CompactSaplingOutput {
+                        ciphertext: vec![0x11; extra_payload_bytes],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        };
         CompactBlock {
             height,
-            hash: vec![0x42; 32],
-            header: vec![0x11; extra_header_bytes],
+            hash: synthetic_compact_hash(height),
+            prev_hash: synthetic_compact_hash(height.saturating_sub(1)),
+            vtx,
             ..Default::default()
         }
     }
 
     #[test]
     fn compact_stream_validator_accepts_exact_contiguous_chunk() {
-        let mut validator = CompactChunkStreamValidator::new(100, 102, 1024 * 1024)
+        let mut validator = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None)
             .expect("valid range must initialize");
         let mut expected_bytes = 0usize;
         for h in 100..=102 {
@@ -3526,7 +3875,7 @@ mod tests {
     #[test]
     fn compact_stream_validator_rejects_excess_duplicate_order_range_and_truncation() {
         // 1. Excess block (4th block on [100..=102])
-        let mut v_excess = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        let mut v_excess = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
         for h in 100..=102 {
             v_excess
                 .validate_block(&synthetic_compact_block(h, 0))
@@ -3542,7 +3891,7 @@ mod tests {
         ));
 
         // 2. Duplicate height (100, 100)
-        let mut v_dup = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        let mut v_dup = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
         v_dup
             .validate_block(&synthetic_compact_block(100, 0))
             .unwrap();
@@ -3556,7 +3905,7 @@ mod tests {
         ));
 
         // 3. Out-of-order / skipped height (100, 102)
-        let mut v_skip = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        let mut v_skip = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
         v_skip
             .validate_block(&synthetic_compact_block(100, 0))
             .unwrap();
@@ -3570,19 +3919,19 @@ mod tests {
         ));
 
         // 4. Out-of-range height (99 or 103 on [100..=102])
-        let mut v_low = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        let mut v_low = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
         assert!(matches!(
             v_low.validate_block(&synthetic_compact_block(99, 0)),
             Err(ScanError::StreamProtocolViolation { .. })
         ));
-        let mut v_high = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        let mut v_high = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
         assert!(matches!(
             v_high.validate_block(&synthetic_compact_block(103, 0)),
             Err(ScanError::StreamProtocolViolation { .. })
         ));
 
         // 5. Truncated EOF (100, 101 on [100..=102])
-        let mut v_trunc = CompactChunkStreamValidator::new(100, 102, 1024 * 1024).unwrap();
+        let mut v_trunc = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
         v_trunc
             .validate_block(&synthetic_compact_block(100, 0))
             .unwrap();
@@ -3605,7 +3954,7 @@ mod tests {
         let single_size = estimate_compact_block_bytes(&block);
         // Allow exactly 1 block, reject the 2nd block immediately.
         let mut validator =
-            CompactChunkStreamValidator::new(100, 102, single_size).expect("init validator");
+            CompactChunkStreamValidator::new(100, 102, single_size, None).expect("init validator");
         validator
             .validate_block(&block)
             .expect("first block fits exact budget");
@@ -3663,6 +4012,7 @@ mod tests {
             &endpoint,
             1,
             tip,
+            tip,
             20,
             10,
             5,
@@ -3695,6 +4045,7 @@ mod tests {
             CliNetwork::Regtest,
             &endpoint,
             6,
+            tip2,
             tip2,
             20,
             10,
@@ -3894,18 +4245,26 @@ mod tests {
     #[test]
     fn f9_compute_next_pending_rollback_height_never_lowers_below_rollback_height() {
         assert_eq!(
-            compute_next_pending_rollback_height(Some(195), 119, false),
+            compute_next_pending_rollback_height(Some(195), 100, 119, false),
             Some(195)
         );
         assert_eq!(
-            compute_next_pending_rollback_height(Some(195), 214, false),
+            compute_next_pending_rollback_height(Some(195), 195, 214, false),
             Some(215)
         );
         assert_eq!(
-            compute_next_pending_rollback_height(Some(195), 250, true),
+            compute_next_pending_rollback_height(Some(195), 195, 250, true),
             None
         );
-        assert_eq!(compute_next_pending_rollback_height(None, 119, false), None);
+        // Uncovered final chunk must NOT clear pending_rollback_height.
+        assert_eq!(
+            compute_next_pending_rollback_height(Some(195), 100, 150, true),
+            Some(195)
+        );
+        assert_eq!(
+            compute_next_pending_rollback_height(None, 100, 119, false),
+            None
+        );
     }
 
     #[tokio::test]
@@ -4168,6 +4527,7 @@ mod tests {
             &endpoint,
             10,
             tip1,
+            tip1,
             20,
             10,
             DEFAULT_SCAN_CHUNK_SIZE,
@@ -4205,6 +4565,7 @@ mod tests {
             CliNetwork::Regtest,
             &endpoint,
             1,
+            tip2,
             tip2,
             20,
             10,
@@ -4592,5 +4953,561 @@ mod tests {
             info.sapling_activation_height,
         )
         .expect("Mainnet GetLightdInfo validation must succeed");
+    }
+
+    #[tokio::test]
+    async fn issue3_missing_common_ancestor_fails_closed() {
+        // Case 1: Only end_height checkpoint exists (no checkpoint below rollback height).
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let hash_110 = "aa".repeat(32);
+        let fork_110 = "bb".repeat(32);
+        let p_105 = DetectedPayment {
+            network: "regtest",
+            txid: "11".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 50_000_000,
+            block_height: 105,
+            detected: true,
+            sender_identified: false,
+            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            limitations: "Sapling shielded test payment.",
+            memo_status: MemoStatus::NotFetched,
+            memo_text: None,
+        };
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &hash_110,
+                20,
+                &[p_105],
+                &[],
+                None,
+            )
+            .expect("seed run without ancestor checkpoint");
+
+        let err = resolve_reorg_and_recovery(&mut store, "regtest", 110, 110, 10, {
+            let f = fork_110.clone();
+            move |_| {
+                let h = f.clone();
+                async move { Ok(Some(h)) }
+            }
+        })
+        .await
+        .expect_err("missing ancestor checkpoint must fail closed");
+        assert!(matches!(
+            err,
+            ScanError::NoCommonAncestor {
+                search_start_height: 100,
+                ..
+            }
+        ));
+        assert_eq!(store.donation_count().unwrap(), 1);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+
+        // Case 2: Checkpoints exist down to height 1, but ALL diverge.
+        let mut store2 = AuditStore::open_in_memory().expect("open second in-memory db");
+        let cps: Vec<(u64, String)> = (1u64..=20).map(|h| (h, format!("{h:064x}"))).collect();
+        store2
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &cps.last().unwrap().1,
+                20,
+                &[],
+                &cps,
+                None,
+            )
+            .expect("seed chain with checkpoints 1..=20");
+
+        let err2 = resolve_reorg_and_recovery(&mut store2, "regtest", 20, 20, 5, |h| async move {
+            Ok(Some(format!("{:064x}", h + 10_000)))
+        })
+        .await
+        .expect_err("all-diverging checkpoints down to height 1 must fail closed");
+        assert!(matches!(err2, ScanError::NoCommonAncestor { .. }));
+        assert_eq!(store2.scan_run_count().unwrap(), 1);
+        assert_eq!(
+            store2
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+    }
+
+    #[test]
+    fn issue3_broken_prev_hash_within_chunk_fails_closed() {
+        // 1. Mismatched prev_hash between consecutive blocks in a chunk.
+        let mut v_mismatch = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
+        v_mismatch
+            .validate_block(&synthetic_compact_block(100, 0))
+            .expect("block 100 valid");
+        let mut bad_101 = synthetic_compact_block(101, 0);
+        bad_101.prev_hash = synthetic_compact_hash(999);
+        assert!(matches!(
+            v_mismatch.validate_block(&bad_101),
+            Err(ScanError::StreamProtocolViolation {
+                chunk_start: 100,
+                chunk_end: 102,
+                ref detail,
+            }) if detail.contains("broken prev_hash chain at height 101")
+        ));
+
+        // 2. Missing prev_hash when prior block hash is known.
+        let mut v_missing = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
+        v_missing
+            .validate_block(&synthetic_compact_block(100, 0))
+            .expect("block 100 valid");
+        let mut missing_101 = synthetic_compact_block(101, 0);
+        missing_101.prev_hash.clear();
+        assert!(matches!(
+            v_missing.validate_block(&missing_101),
+            Err(ScanError::StreamProtocolViolation {
+                chunk_start: 100,
+                chunk_end: 102,
+                ref detail,
+            }) if detail.contains("missing prev_hash at height 101")
+        ));
+
+        // 3. Malformed prev_hash byte length.
+        let mut v_len = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None).unwrap();
+        let mut bad_len = synthetic_compact_block(100, 0);
+        bad_len.prev_hash = vec![0xAA; 16];
+        assert!(matches!(
+            v_len.validate_block(&bad_len),
+            Err(ScanError::StreamProtocolViolation {
+                chunk_start: 100,
+                chunk_end: 102,
+                ref detail,
+            }) if detail.contains("malformed prev_hash length 16")
+        ));
+    }
+
+    #[tokio::test]
+    async fn issue3_broken_prev_hash_across_chunks_fails_closed() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(10)),
+            // Corrupt prev_hash on the first block of chunk 2 (chunk_size = 5 -> block 6).
+            corrupt_prev_hash_at_height: Arc::new(AtomicU64::new(6)),
+            ..Default::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock port");
+        let addr = listener.local_addr().expect("local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect");
+
+        let err = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            5,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect_err("broken prev_hash across chunk boundary must fail closed");
+        assert!(matches!(
+            err,
+            ScanError::StreamProtocolViolation {
+                chunk_start: 6,
+                chunk_end: 10,
+                ref detail,
+            } if detail.contains("broken prev_hash chain at height 6")
+        ));
+        // Only chunk 1 (1..=5) committed; chunk 2 failed without retry (2 GetBlockRange calls total).
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        assert_eq!(state.block_range_calls.load(Ordering::Relaxed), 2);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_chunk_end_hash_mismatch_between_stream_and_getblock_fails_closed() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(10)),
+            // Corrupt stream hash on intermediate chunk 1 end (block 5).
+            corrupt_stream_hash_at_height: Arc::new(AtomicU64::new(5)),
+            ..Default::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock port");
+        let addr = listener.local_addr().expect("local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect");
+
+        let err_mid = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            5,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect_err("intermediate chunk end hash mismatch must fail closed");
+        assert!(matches!(
+            err_mid,
+            ScanError::BlockHashMismatch { height: 5, .. }
+        ));
+        assert_eq!(store.scan_run_count().unwrap(), 0);
+
+        // Now corrupt stream hash on final chunk end (block 10).
+        state
+            .corrupt_stream_hash_at_height
+            .store(10, Ordering::Relaxed);
+        let err_final = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            10,
+            false,
+            false,
+            0,
+        )
+        .await
+        .expect_err("final chunk end hash mismatch must fail closed");
+        assert!(matches!(
+            err_final,
+            ScanError::BlockHashMismatch { height: 10, .. }
+        ));
+        assert_eq!(store.scan_run_count().unwrap(), 0);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_historical_rescan_does_not_trigger_destructive_rollback() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            ..Default::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock port");
+        let addr = listener.local_addr().expect("local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect");
+
+        // 1. Initial scan up to tip = 100.
+        let initial = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            50,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("initial scan 1..=100");
+        assert!(!initial.reorg_detected);
+
+        // 2. Historical rescan with requested_end_height = 40 < prior_end (100) <= chain_tip (100).
+        // Must NOT trigger rollback or set pending_rollback_height.
+        let historical = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            40,
+            tip,
+            20,
+            10,
+            40,
+            false,
+            false,
+            0,
+        )
+        .await
+        .expect("historical rescan 1..=40 must succeed without rollback");
+        assert!(!historical.reorg_detected);
+        assert_eq!(historical.reorg_rollback_height, None);
+        assert_eq!(historical.end_height, 40);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+        assert_eq!(
+            store
+                .highest_scan_run_for_network("regtest")
+                .unwrap()
+                .unwrap()
+                .end_height,
+            100
+        );
+
+        // 3. Direct requested_end_height > chain_tip must fail closed with EndHeightExceedsTip.
+        let err = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            105,
+            100,
+            20,
+            10,
+            50,
+            false,
+            false,
+            0,
+        )
+        .await
+        .expect_err("requested_end_height > chain_tip must fail");
+        assert!(matches!(
+            err,
+            ScanError::EndHeightExceedsTip {
+                requested_end_height: 105,
+                tip_height: 100,
+            }
+        ));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_post_rollback_counters_and_transparent_high_water_mark_consistency() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        let derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 10)
+            .expect("derive transparent batch");
+        let addr_idx_1 = derived[1].encoded.clone();
+        let addr_idx_5 = derived[5].encoded.clone();
+
+        // Store counters test: run 1 covers 1..=100 with payment at 50 and payment at 95.
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let make_taddr_pay = |txid_byte: u8, h: u64| DetectedPayment {
+            network: "regtest",
+            txid: format!("{txid_byte:02x}").repeat(32),
+            pool: DetectedPool::Transparent,
+            output_index: 0,
+            amount_zat: 100_000,
+            block_height: h,
+            detected: true,
+            sender_identified: false,
+            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            limitations: "Transparent test payment.",
+            memo_status: MemoStatus::NotApplicable,
+            memo_text: None,
+        };
+
+        let mock_for_hash = MockStreamerState::default();
+        let cps: Vec<(u64, String)> = (1u64..=100)
+            .map(|h| {
+                let raw: [u8; 32] = mock_for_hash
+                    .block_hash_for_height(h)
+                    .try_into()
+                    .expect("32-byte hash");
+                (h, super::block_hash_bytes_to_hex(&raw))
+            })
+            .collect();
+        let hash_100 = cps.last().unwrap().1.clone();
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                100,
+                &hash_100,
+                20,
+                &[make_taddr_pay(0x11, 50), make_taddr_pay(0x22, 95)],
+                &cps,
+                Some(5),
+            )
+            .expect("seed run with index 5 high-water mark");
+        assert_eq!(store.scan_run_counters(1).unwrap(), (2, 2, 0));
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .max_used_transparent_index,
+            Some(5)
+        );
+
+        // Rollback from height 80 removes payment at 95, keeps payment at 50,
+        // recomputes run 1 counters to (1, 1, 0), and invalidates max_used_transparent_index to None.
+        store
+            .rollback_from_height("regtest", 80)
+            .expect("rollback from 80");
+        assert_eq!(store.scan_run_counters(1).unwrap(), (1, 1, 0));
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .max_used_transparent_index,
+            None,
+            "rollback must invalidate max_used_transparent_index"
+        );
+
+        // Post-rollback recovery scan only observes active index 1 (index 5 was orphaned),
+        // so max_used_transparent_index must be recomputed downward to Some(1).
+        let mut active_addresses = HashSet::new();
+        active_addresses.insert(addr_idx_1);
+        let _unused = addr_idx_5;
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            active_addresses: Arc::new(active_addresses),
+            ..Default::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock port");
+        let addr = listener.local_addr().expect("local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 80, false)
+                .await
+                .expect("connect");
+
+        let recovered = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            80,
+            tip,
+            tip,
+            20,
+            10,
+            25,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("post-rollback recovery scan");
+        assert_eq!(recovered.max_used_transparent_index, Some(1));
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .max_used_transparent_index,
+            Some(1),
+            "post-rollback scan must recompute max_used_transparent_index downward to Some(1)"
+        );
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+
+        server_handle.abort();
     }
 }
