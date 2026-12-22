@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus, PaymentClassification};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 6;
+pub const CURRENT_SCHEMA_VERSION: i32 = 7;
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +218,56 @@ pub struct StoredPrevHashOverrideSummary {
     pub unrecorded_scan_runs: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaplingActivationOverrideRecord {
+    pub used: bool,
+    pub expected_height: Option<u64>,
+    pub reported_height: Option<u64>,
+}
+
+impl SaplingActivationOverrideRecord {
+    pub const NOT_USED: Self = Self {
+        used: false,
+        expected_height: None,
+        reported_height: None,
+    };
+}
+
+impl Default for SaplingActivationOverrideRecord {
+    fn default() -> Self {
+        Self::NOT_USED
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanRunIntegrity {
+    pub quarantined_transparent_txs: u64,
+    pub sapling_activation_override: SaplingActivationOverrideRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTransparentQuarantineSummary {
+    pub transparent_stream_incomplete: bool,
+    pub quarantined_txs: u64,
+    pub affected_scan_runs: usize,
+    pub affected_height_ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSaplingActivationOverrideSummary {
+    pub used: bool,
+    pub affected_scan_runs: usize,
+    pub expected_height: Option<u64>,
+    pub reported_heights: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredScanIntegritySummary {
+    pub quarantine: StoredTransparentQuarantineSummary,
+    pub sapling_activation_override: StoredSaplingActivationOverrideSummary,
+    pub unrecorded_scan_runs: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportSnapshot {
     pub coverage_tip_run: StoredScanRun,
@@ -229,6 +279,7 @@ pub struct ReportSnapshot {
     pub end_block_hash: String,
     pub missing_prev_hash_override: Option<StoredPrevHashOverrideSummary>,
     pub pool_coverage: StoredPoolCoverage,
+    pub scan_integrity: Option<StoredScanIntegritySummary>,
 }
 
 #[derive(Debug)]
@@ -1431,13 +1482,14 @@ impl AuditStore {
             next_pending_rollback_height,
             prev_hash_override,
             None,
+            Some(ScanRunIntegrity::default()),
         )
     }
 
     /// Persists a scan chunk atomically along with its anchor checkpoints, optional transparent
     /// high-water index, `next_pending_rollback_height`, optional `--allow-missing-prev-hash`
-    /// override state, and optional per-pool scan presence (`None` stores SQL `NULL` meaning
-    /// "not recorded", e.g., legacy simulation).
+    /// override state, optional per-pool scan presence, and optional per-run scan integrity
+    /// metadata (`None` stores SQL `NULL` meaning "not recorded", never "did not happen").
     #[allow(clippy::too_many_arguments)]
     pub fn record_scan_run_full(
         &mut self,
@@ -1453,6 +1505,7 @@ impl AuditStore {
         next_pending_rollback_height: Option<u64>,
         prev_hash_override: Option<(bool, u64)>,
         scanned_pools: Option<ScannedPools>,
+        scan_integrity: Option<ScanRunIntegrity>,
     ) -> Result<PersistCounts, StoreError> {
         let (st_col, ss_col, so_col, si_col) = match scanned_pools {
             Some(p) => (
@@ -1463,6 +1516,55 @@ impl AuditStore {
             ),
             None => (None, None, None, None),
         };
+        let (quarantined_col, sapling_override_col, sapling_expected_col, sapling_reported_col) =
+            match scan_integrity {
+                Some(si) => {
+                    let q_i64 = u64_to_i64(
+                        si.quarantined_transparent_txs,
+                        "quarantined_transparent_txs",
+                    )?;
+                    let ov = si.sapling_activation_override;
+                    let (exp_col, rep_col) = if ov.used {
+                        let (Some(exp_h), Some(rep_h)) = (ov.expected_height, ov.reported_height)
+                        else {
+                            return Err(StoreError::CorruptScanRunMetadata {
+                                network: network.to_string(),
+                                run_id: 0,
+                                detail: "sapling_expected_activation_height and sapling_reported_activation_height must both be present when sapling_activation_override_used is true".to_string(),
+                            });
+                        };
+                        if exp_h == 0 {
+                            return Err(StoreError::CorruptScanRunMetadata {
+                                network: network.to_string(),
+                                run_id: 0,
+                                detail: "sapling_expected_activation_height must be >= 1 when sapling_activation_override_used is true".to_string(),
+                            });
+                        }
+                        if exp_h == rep_h {
+                            return Err(StoreError::CorruptScanRunMetadata {
+                                network: network.to_string(),
+                                run_id: 0,
+                                detail: "sapling_expected_activation_height and sapling_reported_activation_height must differ when sapling_activation_override_used is true".to_string(),
+                            });
+                        }
+                        (
+                            Some(u64_to_i64(exp_h, "sapling_expected_activation_height")?),
+                            Some(u64_to_i64(rep_h, "sapling_reported_activation_height")?),
+                        )
+                    } else {
+                        if ov.expected_height.is_some() || ov.reported_height.is_some() {
+                            return Err(StoreError::CorruptScanRunMetadata {
+                                network: network.to_string(),
+                                run_id: 0,
+                                detail: "sapling activation heights must be NULL when sapling_activation_override_used is false".to_string(),
+                            });
+                        }
+                        (None, None)
+                    };
+                    (Some(q_i64), Some(i64::from(ov.used)), exp_col, rep_col)
+                }
+                None => (None, None, None, None),
+            };
         let (allow_missing_col, missing_blocks_col) = match prev_hash_override {
             Some((used, missing_blocks)) => {
                 if !used && missing_blocks > 0 {
@@ -1572,8 +1674,12 @@ impl AuditStore {
                 scanned_transparent,
                 scanned_sapling,
                 scanned_orchard,
-                scanned_ironwood
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                scanned_ironwood,
+                quarantined_transparent_txs,
+                sapling_activation_override_used,
+                sapling_expected_activation_height,
+                sapling_reported_activation_height
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 network,
                 endpoint,
@@ -1589,6 +1695,10 @@ impl AuditStore {
                 ss_col,
                 so_col,
                 si_col,
+                quarantined_col,
+                sapling_override_col,
+                sapling_expected_col,
+                sapling_reported_col,
             ],
         )?;
         let run_id = tx.last_insert_rowid();
@@ -2534,12 +2644,13 @@ impl AuditStore {
             resolve_unique_block_hash_in_tx(&tx, &target_network, cum_end, has_checkpoints)?
                 .unwrap_or_default();
 
-        let (has_allow_col, has_blocks_col, pool_cols_count) = {
+        let (has_allow_col, has_blocks_col, pool_cols_count, integrity_cols_count) = {
             let mut stmt = tx.prepare("PRAGMA table_info(scan_runs)")?;
             let mut rows = stmt.query([])?;
             let mut allow_col = false;
             let mut blocks_col = false;
             let mut p_count = 0usize;
+            let mut i_count = 0usize;
             while let Some(row) = rows.next()? {
                 let col_name: String = row.get(1)?;
                 match col_name.as_str() {
@@ -2549,10 +2660,14 @@ impl AuditStore {
                     | "scanned_sapling"
                     | "scanned_orchard"
                     | "scanned_ironwood" => p_count += 1,
+                    "quarantined_transparent_txs"
+                    | "sapling_activation_override_used"
+                    | "sapling_expected_activation_height"
+                    | "sapling_reported_activation_height" => i_count += 1,
                     _ => {}
                 }
             }
-            (allow_col, blocks_col, p_count)
+            (allow_col, blocks_col, p_count, i_count)
         };
 
         let missing_prev_hash_override = if !has_allow_col && !has_blocks_col {
@@ -2763,6 +2878,160 @@ impl AuditStore {
             }
         };
 
+        let scan_integrity = if integrity_cols_count == 0 {
+            None
+        } else if integrity_cols_count != 4 {
+            return Err(StoreError::CorruptScanRunMetadata {
+                network: target_network,
+                run_id: 0,
+                detail: "scan_runs has only a subset of scan integrity columns (partially migrated schema)".to_string(),
+            });
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT id, start_height, end_height,
+                        quarantined_transparent_txs,
+                        sapling_activation_override_used,
+                        sapling_expected_activation_height,
+                        sapling_reported_activation_height
+                 FROM scan_runs
+                 WHERE network = ?1",
+            )?;
+            let mut rows = stmt.query(params![target_network])?;
+            let mut recorded_runs = 0usize;
+            let mut unrecorded_runs = 0usize;
+            let mut total_quarantined_txs = 0u64;
+            let mut quarantine_affected_runs = 0usize;
+            let mut quarantine_ranges: Vec<(u64, u64)> = Vec::new();
+            let mut sapling_affected_runs = 0usize;
+            let mut sapling_expected_height: Option<u64> = None;
+            let mut sapling_reported_heights: BTreeSet<u64> = BTreeSet::new();
+            while let Some(row) = rows.next()? {
+                let run_id: i64 = row.get(0)?;
+                let start = i64_to_u64(row.get::<_, i64>(1)?, "start_height")?;
+                let end = i64_to_u64(row.get::<_, i64>(2)?, "end_height")?;
+                if !run_overlaps_ranges(start, end, &coverage.scanned_ranges) {
+                    continue;
+                }
+                let q_opt: Option<i64> = row.get(3)?;
+                let used_opt: Option<i64> = row.get(4)?;
+                let exp_opt: Option<i64> = row.get(5)?;
+                let rep_opt: Option<i64> = row.get(6)?;
+                match (q_opt, used_opt, exp_opt, rep_opt) {
+                    (None, None, None, None) => {
+                        unrecorded_runs = unrecorded_runs
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::IntegerOverflow("unrecorded_runs".into()))?;
+                    }
+                    (Some(q_i64), Some(used_flag), exp_col, rep_col) => {
+                        let q = i64_to_u64(q_i64, "quarantined_transparent_txs")?;
+                        if used_flag != 0 && used_flag != 1 {
+                            return Err(StoreError::CorruptScanRunMetadata {
+                                network: target_network,
+                                run_id,
+                                detail: format!(
+                                    "invalid sapling_activation_override_used flag {used_flag} (expected 0, 1, or NULL)"
+                                ),
+                            });
+                        }
+                        if used_flag == 1 {
+                            let (Some(e_i64), Some(r_i64)) = (exp_col, rep_col) else {
+                                return Err(StoreError::CorruptScanRunMetadata {
+                                    network: target_network,
+                                    run_id,
+                                    detail: "sapling_expected_activation_height and sapling_reported_activation_height must both be non-NULL when sapling_activation_override_used is 1".to_string(),
+                                });
+                            };
+                            let exp_h = i64_to_u64(e_i64, "sapling_expected_activation_height")?;
+                            let rep_h = i64_to_u64(r_i64, "sapling_reported_activation_height")?;
+                            if exp_h == 0 {
+                                return Err(StoreError::CorruptScanRunMetadata {
+                                    network: target_network,
+                                    run_id,
+                                    detail: "sapling_expected_activation_height must be >= 1 when sapling_activation_override_used is 1".to_string(),
+                                });
+                            }
+                            if exp_h == rep_h {
+                                return Err(StoreError::CorruptScanRunMetadata {
+                                    network: target_network,
+                                    run_id,
+                                    detail: "sapling_expected_activation_height and sapling_reported_activation_height must differ when sapling_activation_override_used is 1".to_string(),
+                                });
+                            }
+                            if let Some(prev_exp) = sapling_expected_height {
+                                if prev_exp != exp_h {
+                                    return Err(StoreError::CorruptScanRunMetadata {
+                                        network: target_network,
+                                        run_id,
+                                        detail: format!(
+                                            "conflicting sapling_expected_activation_height values across scan runs ({prev_exp} vs {exp_h})"
+                                        ),
+                                    });
+                                }
+                            } else {
+                                sapling_expected_height = Some(exp_h);
+                            }
+                            sapling_affected_runs =
+                                sapling_affected_runs.checked_add(1).ok_or_else(|| {
+                                    StoreError::IntegerOverflow("sapling_affected_runs".into())
+                                })?;
+                            sapling_reported_heights.insert(rep_h);
+                        } else if exp_col.is_some() || rep_col.is_some() {
+                            return Err(StoreError::CorruptScanRunMetadata {
+                                network: target_network,
+                                run_id,
+                                detail: "sapling activation heights must be NULL when sapling_activation_override_used is 0".to_string(),
+                            });
+                        }
+                        recorded_runs = recorded_runs
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::IntegerOverflow("recorded_runs".into()))?;
+                        if q > 0 {
+                            total_quarantined_txs =
+                                total_quarantined_txs.checked_add(q).ok_or_else(|| {
+                                    StoreError::IntegerOverflow(
+                                        "quarantined_transparent_txs".into(),
+                                    )
+                                })?;
+                            quarantine_affected_runs =
+                                quarantine_affected_runs.checked_add(1).ok_or_else(|| {
+                                    StoreError::IntegerOverflow("quarantine_affected_runs".into())
+                                })?;
+                            quarantine_ranges.push((start, end));
+                        }
+                    }
+                    _ => {
+                        return Err(StoreError::CorruptScanRunMetadata {
+                            network: target_network,
+                            run_id,
+                            detail: "quarantined_transparent_txs and sapling_activation_override_used must both be NULL or both be non-NULL (with NULL heights when unused or both heights non-NULL when used)".to_string(),
+                        });
+                    }
+                }
+            }
+            if recorded_runs == 0 {
+                None
+            } else {
+                let merged_quarantine_ranges = merge_scan_ranges(quarantine_ranges)
+                    .map(|c| c.scanned_ranges)
+                    .unwrap_or_default();
+                Some(StoredScanIntegritySummary {
+                    quarantine: StoredTransparentQuarantineSummary {
+                        transparent_stream_incomplete: total_quarantined_txs > 0,
+                        quarantined_txs: total_quarantined_txs,
+                        affected_scan_runs: quarantine_affected_runs,
+                        affected_height_ranges: merged_quarantine_ranges,
+                    },
+                    sapling_activation_override: StoredSaplingActivationOverrideSummary {
+                        used: sapling_affected_runs > 0,
+                        affected_scan_runs: sapling_affected_runs,
+                        expected_height: sapling_expected_height,
+                        reported_heights: sapling_reported_heights.into_iter().collect(),
+                    },
+                    unrecorded_scan_runs: unrecorded_runs,
+                })
+            }
+        };
+
         Ok(Some(ReportSnapshot {
             coverage_tip_run,
             effective_transparent_gap_limit,
@@ -2773,6 +3042,7 @@ impl AuditStore {
             end_block_hash,
             missing_prev_hash_override,
             pool_coverage,
+            scan_integrity,
         }))
     }
 
@@ -3083,7 +3353,11 @@ fn create_current_schema(conn: &Connection) -> Result<(), StoreError> {
             scanned_transparent INTEGER,
             scanned_sapling INTEGER,
             scanned_orchard INTEGER,
-            scanned_ironwood INTEGER
+            scanned_ironwood INTEGER,
+            quarantined_transparent_txs INTEGER,
+            sapling_activation_override_used INTEGER,
+            sapling_expected_activation_height INTEGER,
+            sapling_reported_activation_height INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS donations (
@@ -3140,6 +3414,10 @@ const SCAN_RUNS_SPECS: &[(&str, &str, bool)] = &[
     ("scanned_sapling", "INTEGER", false),
     ("scanned_orchard", "INTEGER", false),
     ("scanned_ironwood", "INTEGER", false),
+    ("quarantined_transparent_txs", "INTEGER", false),
+    ("sapling_activation_override_used", "INTEGER", false),
+    ("sapling_expected_activation_height", "INTEGER", false),
+    ("sapling_reported_activation_height", "INTEGER", false),
 ];
 
 const DONATIONS_SPECS: &[(&str, &str, bool)] = &[
@@ -3429,6 +3707,22 @@ fn validate_common_constraints(
         ));
     }
 
+    let integrity_cols_present = [
+        "quarantined_transparent_txs",
+        "sapling_activation_override_used",
+        "sapling_expected_activation_height",
+        "sapling_reported_activation_height",
+    ]
+    .iter()
+    .filter(|col| scan_info.columns.contains_key(**col))
+    .count();
+    if integrity_cols_present != 0 && integrity_cols_present != 4 {
+        return Err(StoreError::InvalidSchema(
+            "table 'scan_runs' has only a subset of scan integrity columns (partially migrated schema)"
+                .to_string(),
+        ));
+    }
+
     let don_info = table_info(conn, "donations")?;
     ensure_column_specs("donations", &don_info.columns, DONATIONS_SPECS)?;
     ensure_required_columns("donations", &don_info.columns, DONATIONS_V1_COLS)?;
@@ -3532,6 +3826,19 @@ fn validate_claimed_user_version(
             ],
         )?;
     }
+    if user_version >= 7 {
+        let scan_info = table_info(conn, "scan_runs")?;
+        ensure_required_columns(
+            "scan_runs",
+            &scan_info.columns,
+            &[
+                "quarantined_transparent_txs",
+                "sapling_activation_override_used",
+                "sapling_expected_activation_height",
+                "sapling_reported_activation_height",
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -3630,6 +3937,27 @@ fn run_numbered_migrations(
         .collect();
     if !missing_pool_cols.is_empty() || user_version < 6 {
         for col in missing_pool_cols {
+            let sql = format!("ALTER TABLE scan_runs ADD COLUMN {col} INTEGER");
+            conn.execute(&sql, [])?;
+        }
+        set_user_version(conn, 6)?;
+    }
+
+    // Migration 7: add nullable per-scan-run quarantine and Sapling activation override
+    // provenance columns to scan_runs. Pre-existing rows remain NULL ("not recorded", never
+    // "did not happen").
+    let integrity_cols = [
+        "quarantined_transparent_txs",
+        "sapling_activation_override_used",
+        "sapling_expected_activation_height",
+        "sapling_reported_activation_height",
+    ];
+    let missing_integrity_cols: Vec<&str> = integrity_cols
+        .into_iter()
+        .filter(|col| !scan_info.columns.contains_key(*col))
+        .collect();
+    if !missing_integrity_cols.is_empty() || user_version < 7 {
+        for col in missing_integrity_cols {
             let sql = format!("ALTER TABLE scan_runs ADD COLUMN {col} INTEGER");
             conn.execute(&sql, [])?;
         }
@@ -6518,6 +6846,7 @@ mod tests {
                     orchard: false,
                     ironwood: false,
                 }),
+                Some(ScanRunIntegrity::default()),
             )
             .expect("record run 1");
         store2
@@ -6539,6 +6868,7 @@ mod tests {
                     orchard: false,
                     ironwood: false,
                 }),
+                Some(ScanRunIntegrity::default()),
             )
             .expect("record run 2");
         let snap = store2
@@ -6568,5 +6898,421 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue8_issue22_migration_6_to_7_preserves_rows_null_semantics_and_downgrade_safety() {
+        let dir = temp_store_test_dir("issue8_22_mig_6_to_7");
+        let db_path = dir.join("audit.db");
+
+        // 1. Seed a v6 database with one existing scan_run and no v7 scan-integrity columns.
+        {
+            let conn = Connection::open(&db_path).expect("create v6 db");
+            conn.execute_batch(
+                "CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    end_block_hash TEXT NOT NULL DEFAULT '',
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL,
+                    allow_missing_prev_hash INTEGER,
+                    missing_prev_hash_blocks INTEGER,
+                    scanned_transparent INTEGER,
+                    scanned_sapling INTEGER,
+                    scanned_orchard INTEGER,
+                    scanned_ironwood INTEGER
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+                    memo_text TEXT,
+                    first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                    UNIQUE(network, txid, pool, output_index)
+                );
+                CREATE TABLE network_state (
+                    network TEXT PRIMARY KEY,
+                    pending_rollback_height INTEGER,
+                    max_used_transparent_index INTEGER
+                );
+                CREATE TABLE block_checkpoints (
+                    network TEXT NOT NULL,
+                    height INTEGER NOT NULL,
+                    block_hash TEXT NOT NULL,
+                    PRIMARY KEY (network, height)
+                );
+                PRAGMA user_version = 6;",
+            )
+            .expect("create v6 schema");
+            conn.execute(
+                "INSERT INTO scan_runs (
+                    network, endpoint, start_height, end_height, end_block_hash,
+                    transparent_gap_limit, detected_count, newly_inserted, already_recorded,
+                    scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks,
+                    scanned_transparent, scanned_sapling, scanned_orchard, scanned_ironwood
+                 ) VALUES ('regtest', 'http://127.0.0.1:28137', 1, 50, ?1, 20, 0, 0, 0, 1700000000, 0, 0, 1, 1, 1, 1)",
+                params!["aa".repeat(32)],
+            )
+            .expect("insert v6 run");
+        }
+
+        // 2. Read-only open refuses unmigrated v6 DB without writing or migrating.
+        assert!(matches!(
+            AuditStore::open_read_only(&db_path),
+            Err(StoreError::InvalidSchema(_))
+        ));
+        {
+            let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("raw ro open");
+            let uv_still_6: i32 = ro
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(uv_still_6, 6);
+        }
+
+        // 3. Read-write open migrates v6 -> v7 preserving rows and leaving v7 columns NULL.
+        let mut store = AuditStore::open(&db_path).expect("migrate v6 to v7");
+        let uv: i32 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, CURRENT_SCHEMA_VERSION);
+        assert_eq!(uv, 7);
+
+        let (q, u, e, r): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = store
+            .conn
+            .query_row(
+                "SELECT quarantined_transparent_txs, sapling_activation_override_used,
+                        sapling_expected_activation_height, sapling_reported_activation_height
+                 FROM scan_runs WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((q, u, e, r), (None, None, None, None));
+
+        let snap_only_legacy = store
+            .load_report_snapshot(Some("regtest"))
+            .unwrap()
+            .expect("snapshot exists");
+        assert!(
+            snap_only_legacy.scan_integrity.is_none(),
+            "all-NULL legacy rows must yield scan_integrity = None (not recorded)"
+        );
+
+        // 4. Adding a recorded v7 run produces Some(scan_integrity) with unrecorded_scan_runs = 1.
+        store
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                51,
+                100,
+                &"bb".repeat(32),
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                Some(ScannedPools {
+                    transparent: true,
+                    sapling: true,
+                    orchard: true,
+                    ironwood: true,
+                }),
+                Some(ScanRunIntegrity {
+                    quarantined_transparent_txs: 2,
+                    sapling_activation_override: SaplingActivationOverrideRecord {
+                        used: true,
+                        expected_height: Some(280_000),
+                        reported_height: Some(123),
+                    },
+                }),
+            )
+            .expect("record v7 run");
+        let snap_mixed = store
+            .load_report_snapshot(Some("regtest"))
+            .unwrap()
+            .expect("mixed snapshot");
+        let si = snap_mixed
+            .scan_integrity
+            .expect("mixed snapshot has recorded run");
+        assert!(si.quarantine.transparent_stream_incomplete);
+        assert_eq!(si.quarantine.quarantined_txs, 2);
+        assert_eq!(si.quarantine.affected_scan_runs, 1);
+        assert_eq!(si.quarantine.affected_height_ranges, vec![(51, 100)]);
+        assert!(si.sapling_activation_override.used);
+        assert_eq!(si.sapling_activation_override.affected_scan_runs, 1);
+        assert_eq!(
+            si.sapling_activation_override.expected_height,
+            Some(280_000)
+        );
+        assert_eq!(si.sapling_activation_override.reported_heights, vec![123]);
+        assert_eq!(si.unrecorded_scan_runs, 1);
+
+        // 5. Downgrade safety: refuse newer user_version=8 on both RW and RO without mutating DB.
+        drop(store);
+        let future_path = dir.join("future_v8.db");
+        {
+            let conn = Connection::open(&future_path).expect("create future db");
+            conn.execute_batch("PRAGMA user_version = 8;").unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&future_path),
+            Err(StoreError::UnsupportedSchemaVersion {
+                found: 8,
+                max_supported: 7
+            })
+        ));
+        assert!(matches!(
+            AuditStore::open_read_only(&future_path),
+            Err(StoreError::UnsupportedSchemaVersion {
+                found: 8,
+                max_supported: 7
+            })
+        ));
+
+        // 6. Corrupt partial v7 schema (only one integrity column) fails closed.
+        let partial_path = dir.join("partial_v7.db");
+        {
+            let conn = Connection::open(&partial_path).expect("create partial db");
+            conn.execute_batch(
+                "CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    end_block_hash TEXT NOT NULL DEFAULT '',
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL,
+                    quarantined_transparent_txs INTEGER
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                    UNIQUE(network, txid, pool, output_index)
+                );
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&partial_path),
+            Err(StoreError::InvalidSchema(_))
+        ));
+
+        // 7. Reject writing contradictory Sapling override metadata (used=true with equal heights
+        //    or used=false with heights present).
+        let mut mem = AuditStore::open_in_memory().expect("open mem");
+        assert!(matches!(
+            mem.record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"cc".repeat(32),
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                None,
+                Some(ScanRunIntegrity {
+                    quarantined_transparent_txs: 0,
+                    sapling_activation_override: SaplingActivationOverrideRecord {
+                        used: true,
+                        expected_height: Some(280_000),
+                        reported_height: Some(280_000),
+                    },
+                }),
+            ),
+            Err(StoreError::CorruptScanRunMetadata { .. })
+        ));
+        assert!(matches!(
+            mem.record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"cc".repeat(32),
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                None,
+                Some(ScanRunIntegrity {
+                    quarantined_transparent_txs: 0,
+                    sapling_activation_override: SaplingActivationOverrideRecord {
+                        used: false,
+                        expected_height: Some(280_000),
+                        reported_height: None,
+                    },
+                }),
+            ),
+            Err(StoreError::CorruptScanRunMetadata { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue8_issue22_scan_integrity_aggregation_rescans_and_rollback() {
+        let mut store = AuditStore::open_in_memory().expect("open mem");
+        let pools = Some(ScannedPools {
+            transparent: true,
+            sapling: true,
+            orchard: true,
+            ironwood: true,
+        });
+
+        // Run 1: clean heights 1..=50.
+        store
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                50,
+                &"11".repeat(32),
+                20,
+                &[],
+                &[(50, "11".repeat(32))],
+                None,
+                None,
+                Some((false, 0)),
+                pools,
+                Some(ScanRunIntegrity::default()),
+            )
+            .expect("run 1");
+
+        // Run 2: heights 51..=100 with 1 quarantined tx and Sapling override.
+        store
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                51,
+                100,
+                &"22".repeat(32),
+                20,
+                &[],
+                &[(100, "22".repeat(32))],
+                None,
+                None,
+                Some((false, 0)),
+                pools,
+                Some(ScanRunIntegrity {
+                    quarantined_transparent_txs: 1,
+                    sapling_activation_override: SaplingActivationOverrideRecord {
+                        used: true,
+                        expected_height: Some(280_000),
+                        reported_height: Some(123),
+                    },
+                }),
+            )
+            .expect("run 2");
+
+        // Overlapping clean rescan over 51..=100 does not double-count quarantine or override.
+        store
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                51,
+                100,
+                &"22".repeat(32),
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                pools,
+                Some(ScanRunIntegrity::default()),
+            )
+            .expect("clean rescan run 3");
+
+        let snap_before = store
+            .load_report_snapshot(Some("regtest"))
+            .unwrap()
+            .unwrap();
+        let si_before = snap_before.scan_integrity.unwrap();
+        assert_eq!(si_before.quarantine.quarantined_txs, 1);
+        assert_eq!(si_before.quarantine.affected_scan_runs, 1);
+        assert_eq!(si_before.quarantine.affected_height_ranges, vec![(51, 100)]);
+        assert!(si_before.sapling_activation_override.used);
+        assert_eq!(si_before.sapling_activation_override.affected_scan_runs, 1);
+
+        // Rollback from height 51 removes run 2 & run 3 completely (non-surviving).
+        let rb = store.rollback_from_height("regtest", 51).expect("rollback");
+        assert_eq!(rb.deleted_scan_runs, 2);
+
+        // Complete recovery with a clean run covering 51..=100.
+        store
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                51,
+                100,
+                &"33".repeat(32),
+                20,
+                &[],
+                &[(100, "33".repeat(32))],
+                None,
+                None,
+                Some((false, 0)),
+                pools,
+                Some(ScanRunIntegrity::default()),
+            )
+            .expect("recovery run 4");
+
+        let snap_after = store
+            .load_report_snapshot(Some("regtest"))
+            .unwrap()
+            .unwrap();
+        let si_after = snap_after.scan_integrity.unwrap();
+        assert!(!si_after.quarantine.transparent_stream_incomplete);
+        assert_eq!(si_after.quarantine.quarantined_txs, 0);
+        assert_eq!(si_after.quarantine.affected_scan_runs, 0);
+        assert!(si_after.quarantine.affected_height_ranges.is_empty());
+        assert!(!si_after.sapling_activation_override.used);
+        assert_eq!(si_after.sapling_activation_override.affected_scan_runs, 0);
+        assert_eq!(si_after.sapling_activation_override.expected_height, None);
+        assert!(
+            si_after
+                .sapling_activation_override
+                .reported_heights
+                .is_empty()
+        );
+        assert_eq!(si_after.unrecorded_scan_runs, 0);
     }
 }
