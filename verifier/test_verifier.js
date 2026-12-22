@@ -2201,6 +2201,207 @@ test("issue23_verifier_static_invariants_and_ci_gate_enforces_node", async () =>
   }
 });
 
+test("issue5_rejects_unknown_and_contradictory_classification_and_exempts_legacy", async () => {
+  const { api, byId } = loadVerifierSandbox();
+  const kp = generateEd25519Keypair();
+
+  // 1. Unknown and prototype-key classification / verification_status / risk_assessment fail closed.
+  const badEnumValues = [
+    "No known risk indicators detected",
+    "Unknown custom label",
+    "High-risk",
+    "__proto__",
+    "constructor",
+    "toString",
+    "valueOf"
+  ];
+  for (const field of ["classification", "verification_status", "risk_assessment"]) {
+    for (const badVal of badEnumValues) {
+      const b = buildSignedBundle(api, kp, {
+        schemaVersion: "1.1.0",
+        payments: [makePayment({ [field]: badVal })]
+      });
+      const res = await api.verifyAuditBundle({
+        jsonBytes: b.jsonBytes,
+        csvBytes: b.csvBytes,
+        pdfBytes: b.pdfBytes,
+        expectedPubkeyText: kp.pkHex
+      });
+      assert.equal(res.valid, false, `${field}='${badVal}' must fail closed`);
+      assert.equal(res.statusCode, "INVALID");
+      assert.equal(Object.prototype.polluted, undefined);
+    }
+  }
+
+  // 2. Valid baseline covering all pools and transparent variants passes on 1.1.0 and modern 1.0.0.
+  const validAll = [
+    makePayment({
+      txid: "01".repeat(32),
+      pool: "transparent",
+      sender_identified: true,
+      verification_status: "Cryptographically Verified Receipt (Transparent Inputs Inspected)",
+      risk_assessment: "No automated risk indicators triggered",
+      classification: CLASSIFICATION_NO_RISK,
+      limitations: "Transparent inputs are observable on-chain.",
+      memo_status: "not_applicable",
+      memo: null
+    }),
+    makePayment({
+      txid: "02".repeat(32),
+      pool: "transparent",
+      sender_identified: false,
+      verification_status: "Cryptographically Verified Receipt (Transparent Inputs Inspected)",
+      risk_assessment: "No automated risk indicators triggered",
+      classification: CLASSIFICATION_NO_RISK,
+      limitations: "Coinbase reward output.",
+      memo_status: "not_applicable",
+      memo: null
+    }),
+    makePayment({
+      txid: "03".repeat(32),
+      pool: "transparent",
+      sender_identified: false,
+      verification_status: "Cryptographically Verified Receipt (Shielded-Funded Transparent Output)",
+      risk_assessment: "Insufficient on-chain visibility for automated risk screening",
+      classification: CLASSIFICATION_UNVERIFIABLE,
+      limitations: "Mixed transaction combining transparent inputs with shielded spends.",
+      memo_status: "not_applicable",
+      memo: null
+    }),
+    makePayment({ txid: "04".repeat(32), pool: "sapling" }),
+    makePayment({ txid: "05".repeat(32), pool: "orchard" }),
+    makePayment({ txid: "06".repeat(32), pool: "ironwood" })
+  ];
+  for (const [schemaVersion, toolVersion] of [["1.1.0", "0.2.7"], ["1.0.0", "0.2.7"], ["1.0.0", "0.2.0"]]) {
+    const bOk = buildSignedBundle(api, kp, {
+      schemaVersion,
+      metadataOverrides: { tool_version: toolVersion },
+      payments: validAll
+    });
+    const resOk = await api.verifyAuditBundle({
+      jsonBytes: bOk.jsonBytes,
+      csvBytes: bOk.csvBytes,
+      pdfBytes: schemaVersion === "1.1.0" ? bOk.pdfBytes : undefined,
+      expectedPubkeyText: kp.pkHex
+    });
+    assert.equal(resOk.valid, true, `valid baseline must pass on ${schemaVersion}/${toolVersion}`);
+  }
+
+  // 3. Contradictory golden vectors rejected on schema 1.1.0 and modern 1.0.0.
+  const contradictoryPayments = [];
+  for (const pool of ["sapling", "orchard", "ironwood"]) {
+    contradictoryPayments.push([`${pool}_sender_true`, makePayment({ pool, sender_identified: true })]);
+    contradictoryPayments.push([`${pool}_no_risk`, makePayment({
+      pool,
+      classification: CLASSIFICATION_NO_RISK,
+      risk_assessment: "No automated risk indicators triggered"
+    })]);
+    contradictoryPayments.push([`${pool}_risk_mismatch`, makePayment({
+      pool,
+      risk_assessment: "No automated risk indicators triggered"
+    })]);
+    contradictoryPayments.push([`${pool}_transparent_vs`, makePayment({
+      pool,
+      verification_status: "Cryptographically Verified Receipt (Transparent Inputs Inspected)"
+    })]);
+  }
+  contradictoryPayments.push(["mixed_sender_true", makePayment({
+    pool: "transparent",
+    sender_identified: true,
+    verification_status: "Cryptographically Verified Receipt (Shielded-Funded Transparent Output)",
+    risk_assessment: "Insufficient on-chain visibility for automated risk screening",
+    classification: CLASSIFICATION_UNVERIFIABLE,
+    memo_status: "not_applicable"
+  })]);
+  contradictoryPayments.push(["mixed_no_risk", makePayment({
+    pool: "transparent",
+    sender_identified: false,
+    verification_status: "Cryptographically Verified Receipt (Shielded-Funded Transparent Output)",
+    risk_assessment: "No automated risk indicators triggered",
+    classification: CLASSIFICATION_NO_RISK,
+    memo_status: "not_applicable"
+  })]);
+  contradictoryPayments.push(["unverifiable_t_blank_lim", makePayment({
+    pool: "transparent",
+    sender_identified: false,
+    verification_status: "Cryptographically Verified Receipt (Shielded-Funded Transparent Output)",
+    risk_assessment: "Insufficient on-chain visibility for automated risk screening",
+    classification: CLASSIFICATION_UNVERIFIABLE,
+    limitations: "   ",
+    memo_status: "not_applicable"
+  })]);
+  contradictoryPayments.push(["t_inspected_unverifiable", makePayment({
+    pool: "transparent",
+    sender_identified: true,
+    verification_status: "Cryptographically Verified Receipt (Transparent Inputs Inspected)",
+    risk_assessment: "Insufficient on-chain visibility for automated risk screening",
+    classification: CLASSIFICATION_UNVERIFIABLE,
+    memo_status: "not_applicable"
+  })]);
+  contradictoryPayments.push(["missing_vs", makePayment({ pool: "sapling", verification_status: null })]);
+  contradictoryPayments.push(["missing_ra", makePayment({ pool: "sapling", risk_assessment: null })]);
+
+  for (const [schemaVersion, toolVersion] of [["1.1.0", "0.2.7"], ["1.0.0", "0.2.7"], ["1.0.0", "0.2.0"]]) {
+    for (const [label, payment] of contradictoryPayments) {
+      const bBad = buildSignedBundle(api, kp, {
+        schemaVersion,
+        metadataOverrides: { tool_version: toolVersion },
+        payments: [payment]
+      });
+      const resBad = await api.verifyAuditBundle({
+        jsonBytes: bBad.jsonBytes,
+        csvBytes: bBad.csvBytes,
+        pdfBytes: schemaVersion === "1.1.0" ? bBad.pdfBytes : undefined,
+        expectedPubkeyText: kp.pkHex
+      });
+      assert.equal(resBad.valid, false, `${label} must fail on ${schemaVersion}/${toolVersion}`);
+      assert.equal(resBad.statusCode, "INVALID");
+      assert.ok(
+        resBad.checks.some((c) => c.status === "FAIL" && c.detail.includes("classification consistency")),
+        `expected classification consistency failure for ${label} on ${schemaVersion}/${toolVersion}`
+      );
+    }
+  }
+
+  // 4. True legacy v0.1.0 report still verifies with named legacy_classification_consistency_exemption.
+  const legacyPay = makePayment({
+    pool: "sapling",
+    sender_identified: true,
+    confirmations: null,
+    verification_status: null,
+    risk_assessment: null
+  });
+  const legacyCsv = makeLegacyCsvBytes([legacyPay], false);
+  const bLegacy = buildSignedBundle(api, kp, {
+    schemaVersion: "1.0.0",
+    metadataOverrides: {
+      tool_version: "0.1.0",
+      report_id: null,
+      signing_key_fingerprint: null,
+      min_confirmations_applied: null,
+      scanned_ranges: [],
+      unscanned_gaps: null,
+      coverage_complete: null,
+      end_block_hash: ""
+    },
+    payments: [legacyPay],
+    csvBytes: legacyCsv
+  });
+  const resLegacy = await api.verifyAuditBundle({
+    jsonBytes: bLegacy.jsonBytes,
+    csvBytes: bLegacy.csvBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resLegacy.valid, true, "true legacy v0.1.0 report must verify with exemption");
+  assert.ok(resLegacy.legacyExemptions.includes("legacy_classification_consistency_exemption"));
+  assert.ok(resLegacy.warnings.some((w) => w.includes("legacy_classification_consistency_exemption")));
+
+  // 5. #scope-notice no longer marks cross-field pool/classification consistency as untracked.
+  await api.renderResults(resLegacy);
+  const scopeText = byId.get("scope-notice").textContent;
+  assert.ok(!scopeText.includes("Cross-field pool/classification consistency is tracked"));
+});
+
 async function main() {
   let passed = 0;
   for (const t of tests) {

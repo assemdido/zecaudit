@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus};
+use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus, PaymentClassification};
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -105,7 +105,7 @@ pub struct StoredDonation {
     pub block_height: u64,
     pub detected: bool,
     pub sender_identified: bool,
-    pub classification: String,
+    pub classification: PaymentClassification,
     pub limitations: String,
     pub memo_status: MemoStatus,
     pub memo_text: Option<String>,
@@ -240,6 +240,7 @@ pub enum StoreError {
         detail: String,
     },
     InvalidStoredPool(String),
+    InvalidStoredClassification(String),
     InvalidStoredMemoStatus(String),
     InvalidHeightRange {
         start_height: u64,
@@ -381,6 +382,12 @@ impl fmt::Display for StoreError {
             }
             StoreError::InvalidStoredPool(pool) => {
                 write!(f, "unrecognized pool value stored in database: '{pool}'")
+            }
+            StoreError::InvalidStoredClassification(classification) => {
+                write!(
+                    f,
+                    "unrecognized classification value stored in database: '{classification}'"
+                )
             }
             StoreError::InvalidStoredMemoStatus(status) => {
                 write!(
@@ -1523,7 +1530,7 @@ impl AuditStore {
                     height_i64,
                     i64::from(payment.detected),
                     i64::from(payment.sender_identified),
-                    payment.classification,
+                    payment.classification.as_str(),
                     payment.limitations,
                     payment.memo_status.as_str(),
                     payment.memo_text.as_deref(),
@@ -1575,6 +1582,11 @@ impl AuditStore {
                     let existing_height = i64_to_u64(existing_height_i64, "block_height")?;
                     let existing_detected = existing_detected_i64 != 0;
                     let existing_sender = existing_sender_i64 != 0;
+                    let existing_classification =
+                        PaymentClassification::from_str_label(&existing_classification)
+                            .ok_or_else(|| {
+                                StoreError::InvalidStoredClassification(existing_classification)
+                            })?;
                     let existing_memo_status =
                         MemoStatus::from_str_label(&existing_memo_status_str).ok_or_else(|| {
                             StoreError::InvalidStoredMemoStatus(existing_memo_status_str)
@@ -2329,6 +2341,9 @@ impl AuditStore {
             while let Some(row) = rows.next()? {
                 let pool_str: String = row.get(2)?;
                 let pool = pool_from_str(&pool_str)?;
+                let classification_str: String = row.get(8)?;
+                let classification = PaymentClassification::from_str_label(&classification_str)
+                    .ok_or_else(|| StoreError::InvalidStoredClassification(classification_str))?;
                 let memo_status_str: String = row.get(10)?;
                 let memo_status = MemoStatus::from_str_label(&memo_status_str)
                     .ok_or_else(|| StoreError::InvalidStoredMemoStatus(memo_status_str))?;
@@ -2341,7 +2356,7 @@ impl AuditStore {
                     block_height: i64_to_u64(row.get::<_, i64>(5)?, "block_height")?,
                     detected: row.get::<_, i64>(6)? != 0,
                     sender_identified: row.get::<_, i64>(7)? != 0,
-                    classification: row.get(8)?,
+                    classification,
                     limitations: row.get(9)?,
                     memo_status,
                     memo_text: row.get(11)?,
@@ -2636,6 +2651,9 @@ impl AuditStore {
         while let Some(row) = rows.next()? {
             let pool_str: String = row.get(2)?;
             let pool = pool_from_str(&pool_str)?;
+            let classification_str: String = row.get(8)?;
+            let classification = PaymentClassification::from_str_label(&classification_str)
+                .ok_or_else(|| StoreError::InvalidStoredClassification(classification_str))?;
             let memo_status_str: String = row.get(10)?;
             let memo_status = MemoStatus::from_str_label(&memo_status_str)
                 .ok_or_else(|| StoreError::InvalidStoredMemoStatus(memo_status_str))?;
@@ -2648,7 +2666,7 @@ impl AuditStore {
                 block_height: i64_to_u64(row.get::<_, i64>(5)?, "block_height")?,
                 detected: row.get::<_, i64>(6)? != 0,
                 sender_identified: row.get::<_, i64>(7)? != 0,
-                classification: row.get(8)?,
+                classification,
                 limitations: row.get(9)?,
                 memo_status,
                 memo_text: row.get(11)?,
@@ -3561,7 +3579,7 @@ mod tests {
             block_height: 10,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded transaction.",
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -3630,7 +3648,7 @@ mod tests {
             block_height: 15,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Ironwood shielded transaction.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -3641,8 +3659,7 @@ mod tests {
         let mut bad_height = base_payment.clone();
         bad_height.block_height = 12;
         let mut bad_class = base_payment.clone();
-        bad_class.classification =
-            "No automated risk flags triggered (not an AML/compliance clearance)";
+        bad_class.classification = PaymentClassification::NoRiskIndicators;
 
         for (label, conflicting) in [
             ("amount_zat", bad_amount),
@@ -4029,7 +4046,7 @@ mod tests {
             block_height: 50,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded transaction.",
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -4043,7 +4060,7 @@ mod tests {
             block_height: 105,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Ironwood shielded transaction.",
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -4257,7 +4274,7 @@ mod tests {
             block_height: 15,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: crate::scanner::shielded_limitations(DetectedPool::Orchard, false),
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -4275,7 +4292,7 @@ mod tests {
             block_height: 10,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: sapling_with_memo,
             memo_status: MemoStatus::Text,
             memo_text: Some(alpha_memo.to_string()),
@@ -4402,7 +4419,7 @@ mod tests {
             block_height: 11,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: sapling_no_memo,
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -4416,7 +4433,7 @@ mod tests {
             block_height: 12,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: ironwood_no_memo,
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -4608,7 +4625,7 @@ mod tests {
                 block_height: 10,
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: crate::scanner::shielded_limitations(pool, status == MemoStatus::Text),
                 memo_status: status,
                 memo_text: text.map(ToString::to_string),
@@ -4622,7 +4639,7 @@ mod tests {
             block_height: 10,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: crate::scanner::shielded_limitations(DetectedPool::Transparent, false),
             memo_status: status,
             memo_text: text.map(ToString::to_string),
@@ -5763,7 +5780,7 @@ mod tests {
             block_height: 15,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded transaction.",
             memo_status: MemoStatus::Text,
             memo_text: Some(secret_memo.to_string()),
@@ -5812,7 +5829,7 @@ mod tests {
             block_height: 18,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded transaction.",
             memo_status: MemoStatus::Text,
             memo_text: Some("CONCURRENT_MEMO_SENTINEL".to_string()),
@@ -5972,5 +5989,66 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue5_unknown_db_classification_fails_closed() {
+        for bad_label in ["No known risk indicators detected", "Unknown custom label"] {
+            let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+            let payment = DetectedPayment {
+                network: "regtest",
+                txid: "cc".repeat(32),
+                pool: DetectedPool::Transparent,
+                output_index: 0,
+                amount_zat: 10_000,
+                block_height: 10,
+                detected: true,
+                sender_identified: true,
+                classification: PaymentClassification::NoRiskIndicators,
+                limitations: "Transparent inputs are observable on-chain.",
+                memo_status: MemoStatus::NotApplicable,
+                memo_text: None,
+            };
+            store
+                .record_scan_run(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    20,
+                    &"11".repeat(32),
+                    20,
+                    std::slice::from_ref(&payment),
+                )
+                .expect("seed baseline row");
+
+            store
+                .conn
+                .execute(
+                    "UPDATE donations SET classification = ?1",
+                    params![bad_label],
+                )
+                .expect("inject unknown classification");
+
+            assert!(matches!(
+                store.list_donations("regtest"),
+                Err(StoreError::InvalidStoredClassification(ref v)) if v == bad_label
+            ));
+            assert!(matches!(
+                store.load_report_snapshot(Some("regtest")),
+                Err(StoreError::InvalidStoredClassification(ref v)) if v == bad_label
+            ));
+            assert!(matches!(
+                store.record_scan_run(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    20,
+                    &"11".repeat(32),
+                    20,
+                    std::slice::from_ref(&payment),
+                ),
+                Err(StoreError::InvalidStoredClassification(ref v)) if v == bad_label
+            ));
+        }
     }
 }

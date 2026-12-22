@@ -692,7 +692,33 @@
       "risk_assessment"
     ]);
     var CLASSIFICATION_NO_RISK_INDICATORS = "No automated risk flags triggered (not an AML/compliance clearance)";
+    var CLASSIFICATION_POTENTIAL_RISK = "Potential risk indicators detected";
+    var CLASSIFICATION_HIGH_RISK = "High-risk association detected";
     var CLASSIFICATION_UNVERIFIABLE = "Insufficient information / Unverifiable";
+    var VALID_CLASSIFICATIONS = new Set([
+      CLASSIFICATION_UNVERIFIABLE,
+      CLASSIFICATION_NO_RISK_INDICATORS,
+      CLASSIFICATION_POTENTIAL_RISK,
+      CLASSIFICATION_HIGH_RISK
+    ]);
+    var VERIFICATION_SHIELDED_UNVERIFIABLE = "Cryptographically Verified Receipt (Shielded Unverifiable Origin)";
+    var VERIFICATION_SHIELDED_FUNDED_TRANSPARENT = "Cryptographically Verified Receipt (Shielded-Funded Transparent Output)";
+    var VERIFICATION_TRANSPARENT_INSPECTED = "Cryptographically Verified Receipt (Transparent Inputs Inspected)";
+    var VALID_VERIFICATION_STATUSES = new Set([
+      VERIFICATION_SHIELDED_UNVERIFIABLE,
+      VERIFICATION_SHIELDED_FUNDED_TRANSPARENT,
+      VERIFICATION_TRANSPARENT_INSPECTED
+    ]);
+    var RISK_ASSESSMENT_NO_FLAGS = "No automated risk indicators triggered";
+    var RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY = "Insufficient on-chain visibility for automated risk screening";
+    var RISK_ASSESSMENT_POTENTIAL_FLAGS = "Potential risk indicators detected";
+    var RISK_ASSESSMENT_HIGH_RISK = "High-risk association detected";
+    var VALID_RISK_ASSESSMENTS = new Set([
+      RISK_ASSESSMENT_NO_FLAGS,
+      RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+      RISK_ASSESSMENT_POTENTIAL_FLAGS,
+      RISK_ASSESSMENT_HIGH_RISK
+    ]);
 
     function yieldToEventLoop() {
       return new Promise(function (resolve) {
@@ -2089,6 +2115,18 @@
       if (!hasOwn(rp, "memo")) {
         throw new Error("Missing field 'memo' in " + pctx);
       }
+      var classification = reqString(rp, "classification", pctx);
+      if (!VALID_CLASSIFICATIONS.has(classification)) {
+        throw new Error("Invalid classification '" + classification + "' in " + pctx);
+      }
+      var verificationStatus = optString(rp, "verification_status", pctx);
+      if (verificationStatus !== null && !VALID_VERIFICATION_STATUSES.has(verificationStatus)) {
+        throw new Error("Invalid verification_status '" + verificationStatus + "' in " + pctx);
+      }
+      var riskAssessment = optString(rp, "risk_assessment", pctx);
+      if (riskAssessment !== null && !VALID_RISK_ASSESSMENTS.has(riskAssessment)) {
+        throw new Error("Invalid risk_assessment '" + riskAssessment + "' in " + pctx);
+      }
       return {
         network: reqString(rp, "network", pctx),
         txid: reqString(rp, "txid", pctx),
@@ -2100,9 +2138,9 @@
         confirmations: optBigIntRange(rp, "confirmations", 0n, U64_MAX, pctx),
         detected: reqBool(rp, "detected", pctx),
         sender_identified: reqBool(rp, "sender_identified", pctx),
-        verification_status: optString(rp, "verification_status", pctx),
-        risk_assessment: optString(rp, "risk_assessment", pctx),
-        classification: reqString(rp, "classification", pctx),
+        verification_status: verificationStatus,
+        risk_assessment: riskAssessment,
+        classification: classification,
         limitations: reqString(rp, "limitations", pctx),
         memo_status: memoStatus,
         memo: optString(rp, "memo", pctx)
@@ -2940,12 +2978,81 @@
       }
     }
 
+    function deriveRiskAssessment(classification) {
+      switch (classification) {
+        case CLASSIFICATION_NO_RISK_INDICATORS:
+          return RISK_ASSESSMENT_NO_FLAGS;
+        case CLASSIFICATION_POTENTIAL_RISK:
+          return RISK_ASSESSMENT_POTENTIAL_FLAGS;
+        case CLASSIFICATION_HIGH_RISK:
+          return RISK_ASSESSMENT_HIGH_RISK;
+        case CLASSIFICATION_UNVERIFIABLE:
+          return RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY;
+        default:
+          throw new Error("Invalid classification '" + sanitizeDisplayText(classification) + "'");
+      }
+    }
+
+    function checkPaymentClassificationConsistency(payment) {
+      if (payment.verification_status === null) {
+        return "missing required verification_status";
+      }
+      if (payment.risk_assessment === null) {
+        return "missing required risk_assessment";
+      }
+      var expectedRisk = deriveRiskAssessment(payment.classification);
+      if (payment.risk_assessment !== expectedRisk) {
+        return "risk_assessment '" + sanitizeDisplayText(payment.risk_assessment) +
+          "' contradicts classification '" + sanitizeDisplayText(payment.classification) +
+          "' (expected '" + expectedRisk + "')";
+      }
+      if (payment.pool === "sapling" || payment.pool === "orchard" || payment.pool === "ironwood") {
+        if (payment.sender_identified) {
+          return "shielded pool '" + payment.pool + "' cannot claim sender_identified=true";
+        }
+        if (payment.classification !== CLASSIFICATION_UNVERIFIABLE) {
+          return "shielded pool '" + payment.pool + "' must have classification '" +
+            CLASSIFICATION_UNVERIFIABLE + "' (got '" + sanitizeDisplayText(payment.classification) + "')";
+        }
+        if (payment.verification_status !== VERIFICATION_SHIELDED_UNVERIFIABLE) {
+          return "shielded pool '" + payment.pool + "' must have verification_status '" +
+            VERIFICATION_SHIELDED_UNVERIFIABLE + "' (got '" + sanitizeDisplayText(payment.verification_status) + "')";
+        }
+      } else if (payment.pool === "transparent") {
+        if (payment.verification_status === VERIFICATION_SHIELDED_UNVERIFIABLE) {
+          return "transparent payment cannot have shielded verification_status '" +
+            VERIFICATION_SHIELDED_UNVERIFIABLE + "'";
+        } else if (payment.verification_status === VERIFICATION_TRANSPARENT_INSPECTED) {
+          if (payment.classification === CLASSIFICATION_UNVERIFIABLE) {
+            return "transparent payment with verification_status '" +
+              VERIFICATION_TRANSPARENT_INSPECTED + "' cannot claim classification '" +
+              CLASSIFICATION_UNVERIFIABLE + "'";
+          }
+        } else if (payment.verification_status === VERIFICATION_SHIELDED_FUNDED_TRANSPARENT) {
+          if (payment.sender_identified) {
+            return "transparent payment with verification_status '" +
+              VERIFICATION_SHIELDED_FUNDED_TRANSPARENT + "' cannot claim sender_identified=true";
+          }
+          if (payment.classification !== CLASSIFICATION_UNVERIFIABLE) {
+            return "transparent payment with verification_status '" +
+              VERIFICATION_SHIELDED_FUNDED_TRANSPARENT + "' must have classification '" +
+              CLASSIFICATION_UNVERIFIABLE + "' (got '" + sanitizeDisplayText(payment.classification) + "')";
+          }
+          if (payment.limitations.trim().length === 0) {
+            return "unverifiable transparent payment must state a non-empty limitations cause";
+          }
+        }
+      }
+      return null;
+    }
+
     async function validateReportPaymentsAndSummaryAsync(report, policy, effectiveRanges, effectiveRangesDisplay, effectiveMinConf, legacyExemptions, opts) {
       var chunkSize = (opts && opts.chunkSize) || VERIFICATION_CHUNK_SIZE;
       var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
       var onProgress = opts && typeof opts.onProgress === "function" ? opts.onProgress : null;
       var seen = new Set();
       var usedMissingConfExemption = false;
+      var usedLegacyClassificationExemption = false;
       var totals = Object.create(null);
       totals.transparent = [0n, 0n];
       totals.sapling = [0n, 0n];
@@ -3045,6 +3152,14 @@
           throw new Error("payment '" + safeTx + "' violates memo policy: payment with memo_status '" + sanitizeDisplayText(payment.memo_status) + "' must not carry memo text");
         }
 
+        var clsDetail = checkPaymentClassificationConsistency(payment);
+        if (clsDetail !== null) {
+          if (!policy.allowPre020Omissions) {
+            throw new Error("payment '" + safeTx + "' violates classification consistency: " + clsDetail);
+          }
+          usedLegacyClassificationExemption = true;
+        }
+
         var bucket = totals[payment.pool];
         var nextCount = checkedAddU64(bucket[0], 1n);
         var nextZat = checkedAddU64(bucket[1], payment.amount_zat);
@@ -3057,6 +3172,9 @@
 
       if (usedMissingConfExemption) {
         legacyExemptions.push("missing_payment_confirmations");
+      }
+      if (usedLegacyClassificationExemption) {
+        legacyExemptions.push("legacy_classification_consistency_exemption");
       }
 
       var totalCount = checkedAddU64(totals.transparent[0], totals.sapling[0]);
@@ -3870,7 +3988,7 @@
         addCheck(
           "Payments & Summary Semantics",
           "PASS",
-          "Verified " + report.payments.length + " payment(s): txids, amounts, fixed-point formatting, uniqueness, heights, confirmations, memo policy, and checked summary totals match."
+          "Verified " + report.payments.length + " payment(s): txids, amounts, fixed-point formatting, uniqueness, heights, confirmations, memo policy, classification consistency, and checked summary totals match."
         );
       } catch (err) {
         if (checkCancelled()) {
@@ -4475,8 +4593,7 @@
       scopeBox.appendChild(document.createTextNode(
         "(1) metadata.excluded_unconfirmed_count cannot be independently verified from the report alone; " +
         "(2) On-chain completeness, true wallet birthday height, indexer honesty, and AML/KYC compliance cannot be proved from a signature alone; " +
-        "(3) OS filesystem checks performed by the CLI (symlink rejection, file permissions, automatic sibling CSV/PDF discovery) are unavailable in a browser; " +
-        "(4) Cross-field pool/classification consistency is tracked for a future hardening pass and is not implied covered here. " +
+        "(3) OS filesystem checks performed by the CLI (symlink rejection, file permissions, automatic sibling CSV/PDF discovery) are unavailable in a browser. " +
         "Browser input bounds (64 MiB JSON, 128 MiB CSV vs. 512 MiB CLI, 128 MiB PDF, 50,000 payments, 100,000 generic JSON array elements, max JSON depth 32, max 1,024 keys per JSON object, and max 64-character JSON numbers) are narrower than the CLI, so a size or bound rejection here does not mean the report is corrupt and zecaudit verify-report may still accept it. " +
         "Always verify the issuer's Ed25519 public key through an independent channel."
       ));

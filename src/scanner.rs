@@ -168,46 +168,158 @@ pub const RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY: &str =
 pub const RISK_ASSESSMENT_POTENTIAL_FLAGS: &str = "Potential risk indicators detected";
 pub const RISK_ASSESSMENT_HIGH_RISK: &str = "High-risk association detected";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PaymentClassification {
+    #[serde(rename = "Insufficient information / Unverifiable")]
+    Unverifiable,
+    #[serde(rename = "No automated risk flags triggered (not an AML/compliance clearance)")]
+    NoRiskIndicators,
+    #[serde(rename = "Potential risk indicators detected")]
+    PotentialRisk,
+    #[serde(rename = "High-risk association detected")]
+    HighRisk,
+}
+
+impl PaymentClassification {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PaymentClassification::Unverifiable => CLASSIFICATION_UNVERIFIABLE,
+            PaymentClassification::NoRiskIndicators => CLASSIFICATION_NO_RISK_INDICATORS,
+            PaymentClassification::PotentialRisk => CLASSIFICATION_POTENTIAL_RISK,
+            PaymentClassification::HighRisk => CLASSIFICATION_HIGH_RISK,
+        }
+    }
+
+    pub fn from_str_label(value: &str) -> Option<Self> {
+        match value {
+            CLASSIFICATION_UNVERIFIABLE => Some(PaymentClassification::Unverifiable),
+            CLASSIFICATION_NO_RISK_INDICATORS => Some(PaymentClassification::NoRiskIndicators),
+            CLASSIFICATION_POTENTIAL_RISK => Some(PaymentClassification::PotentialRisk),
+            CLASSIFICATION_HIGH_RISK => Some(PaymentClassification::HighRisk),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PaymentClassification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum VerificationStatus {
+    #[serde(rename = "Cryptographically Verified Receipt (Shielded Unverifiable Origin)")]
+    ShieldedUnverifiable,
+    #[serde(rename = "Cryptographically Verified Receipt (Shielded-Funded Transparent Output)")]
+    ShieldedFundedTransparent,
+    #[serde(rename = "Cryptographically Verified Receipt (Transparent Inputs Inspected)")]
+    TransparentInputsInspected,
+}
+
+impl VerificationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerificationStatus::ShieldedUnverifiable => VERIFICATION_SHIELDED_UNVERIFIABLE,
+            VerificationStatus::ShieldedFundedTransparent => {
+                VERIFICATION_SHIELDED_FUNDED_TRANSPARENT
+            }
+            VerificationStatus::TransparentInputsInspected => VERIFICATION_TRANSPARENT_INSPECTED,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_str_label(value: &str) -> Option<Self> {
+        match value {
+            VERIFICATION_SHIELDED_UNVERIFIABLE => Some(VerificationStatus::ShieldedUnverifiable),
+            VERIFICATION_SHIELDED_FUNDED_TRANSPARENT => {
+                Some(VerificationStatus::ShieldedFundedTransparent)
+            }
+            VERIFICATION_TRANSPARENT_INSPECTED => {
+                Some(VerificationStatus::TransparentInputsInspected)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for VerificationStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RiskAssessment {
+    #[serde(rename = "No automated risk indicators triggered")]
+    NoFlags,
+    #[serde(rename = "Insufficient on-chain visibility for automated risk screening")]
+    InsufficientVisibility,
+    #[serde(rename = "Potential risk indicators detected")]
+    PotentialFlags,
+    #[serde(rename = "High-risk association detected")]
+    HighRisk,
+}
+
+impl RiskAssessment {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RiskAssessment::NoFlags => RISK_ASSESSMENT_NO_FLAGS,
+            RiskAssessment::InsufficientVisibility => RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+            RiskAssessment::PotentialFlags => RISK_ASSESSMENT_POTENTIAL_FLAGS,
+            RiskAssessment::HighRisk => RISK_ASSESSMENT_HIGH_RISK,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_str_label(value: &str) -> Option<Self> {
+        match value {
+            RISK_ASSESSMENT_NO_FLAGS => Some(RiskAssessment::NoFlags),
+            RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY => Some(RiskAssessment::InsufficientVisibility),
+            RISK_ASSESSMENT_POTENTIAL_FLAGS => Some(RiskAssessment::PotentialFlags),
+            RISK_ASSESSMENT_HIGH_RISK => Some(RiskAssessment::HighRisk),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RiskAssessment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Derives the orthogonal `risk_assessment` directly from the closed `PaymentClassification`
+/// enum with exhaustive matching (no substring matching).
+pub fn derive_risk_assessment(classification: PaymentClassification) -> RiskAssessment {
+    match classification {
+        PaymentClassification::NoRiskIndicators => RiskAssessment::NoFlags,
+        PaymentClassification::PotentialRisk => RiskAssessment::PotentialFlags,
+        PaymentClassification::HighRisk => RiskAssessment::HighRisk,
+        PaymentClassification::Unverifiable => RiskAssessment::InsufficientVisibility,
+    }
+}
+
 /// Derives the orthogonal `verification_status` (what was cryptographically verified on-chain)
-/// and `risk_assessment` (automated risk flag outcome) from a payment's pool and inspection facts.
+/// and `risk_assessment` (automated risk flag outcome) from a payment's pool and closed
+/// `PaymentClassification` enum without substring matching.
 pub fn derive_verification_and_risk(
     pool: DetectedPool,
     sender_identified: bool,
-    classification: &str,
-    limitations: &str,
-) -> (&'static str, &'static str) {
+    classification: PaymentClassification,
+) -> (VerificationStatus, RiskAssessment) {
     let verification_status = match pool {
         DetectedPool::Sapling | DetectedPool::Orchard | DetectedPool::Ironwood => {
-            VERIFICATION_SHIELDED_UNVERIFIABLE
+            VerificationStatus::ShieldedUnverifiable
         }
-        DetectedPool::Transparent => {
-            if sender_identified
-                || classification == CLASSIFICATION_NO_RISK_INDICATORS
-                || limitations.contains("Transparent inputs are observable")
-                || limitations.contains("Coinbase")
-            {
-                VERIFICATION_TRANSPARENT_INSPECTED
-            } else {
-                VERIFICATION_SHIELDED_FUNDED_TRANSPARENT
+        DetectedPool::Transparent => match classification {
+            PaymentClassification::Unverifiable if !sender_identified => {
+                VerificationStatus::ShieldedFundedTransparent
             }
-        }
+            _ => VerificationStatus::TransparentInputsInspected,
+        },
     };
-    let risk_assessment =
-        if classification == CLASSIFICATION_HIGH_RISK || classification.contains("High-risk") {
-            RISK_ASSESSMENT_HIGH_RISK
-        } else if classification == CLASSIFICATION_POTENTIAL_RISK
-            || classification.contains("Potential risk")
-        {
-            RISK_ASSESSMENT_POTENTIAL_FLAGS
-        } else if classification == CLASSIFICATION_NO_RISK_INDICATORS
-            || classification.contains("No automated risk")
-            || classification.contains("No known risk")
-        {
-            RISK_ASSESSMENT_NO_FLAGS
-        } else {
-            RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY
-        };
-    (verification_status, risk_assessment)
+    (verification_status, derive_risk_assessment(classification))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -331,7 +443,7 @@ pub struct DetectedPayment {
     pub block_height: u64,
     pub detected: bool,
     pub sender_identified: bool,
-    pub classification: &'static str,
+    pub classification: PaymentClassification,
     pub limitations: &'static str,
     pub memo_status: MemoStatus,
     pub memo_text: Option<String>,
@@ -2294,35 +2406,35 @@ pub(crate) fn classify_transparent_funding(
     is_coinbase: bool,
     has_transparent_inputs: bool,
     has_shielded_spends: bool,
-) -> (bool, &'static str, &'static str) {
+) -> (bool, PaymentClassification, &'static str) {
     if has_transparent_inputs && has_shielded_spends {
         (
             false,
-            CLASSIFICATION_UNVERIFIABLE,
+            PaymentClassification::Unverifiable,
             "Transparent output in a mixed transaction combining transparent inputs with shielded spends: shielded funding origin is cryptographically hidden on-chain and full provenance cannot be verified.",
         )
     } else if has_transparent_inputs {
         (
             true,
-            CLASSIFICATION_NO_RISK_INDICATORS,
+            PaymentClassification::NoRiskIndicators,
             "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone.",
         )
     } else if is_coinbase {
         (
             false,
-            CLASSIFICATION_NO_RISK_INDICATORS,
+            PaymentClassification::NoRiskIndicators,
             "Coinbase reward output: generated by block mining with no sender address.",
         )
     } else if has_shielded_spends {
         (
             false,
-            CLASSIFICATION_UNVERIFIABLE,
+            PaymentClassification::Unverifiable,
             "Transparent output funded from a shielded pool (no transparent inputs): sender address and origin are cryptographically hidden on-chain and cannot be verified.",
         )
     } else {
         (
             false,
-            CLASSIFICATION_UNVERIFIABLE,
+            PaymentClassification::Unverifiable,
             "No transparent inputs observed; funding origin could not be verified from on-chain data.",
         )
     }
@@ -2459,7 +2571,7 @@ fn process_compact_block(
                             block_height,
                             detected: true,
                             sender_identified: false,
-                            classification: CLASSIFICATION_UNVERIFIABLE,
+                            classification: PaymentClassification::Unverifiable,
                             limitations: shielded_limitations(DetectedPool::Sapling, false),
                             memo_status: MemoStatus::NotFetched,
                             memo_text: None,
@@ -2508,7 +2620,7 @@ fn process_compact_block(
                             block_height,
                             detected: true,
                             sender_identified: false,
-                            classification: CLASSIFICATION_UNVERIFIABLE,
+                            classification: PaymentClassification::Unverifiable,
                             limitations: shielded_limitations(DetectedPool::Orchard, false),
                             memo_status: MemoStatus::NotFetched,
                             memo_text: None,
@@ -2557,7 +2669,7 @@ fn process_compact_block(
                             block_height,
                             detected: true,
                             sender_identified: false,
-                            classification: CLASSIFICATION_UNVERIFIABLE,
+                            classification: PaymentClassification::Unverifiable,
                             limitations: shielded_limitations(DetectedPool::Ironwood, false),
                             memo_status: MemoStatus::NotFetched,
                             memo_text: None,
@@ -5533,7 +5645,7 @@ mod tests {
             block_height: height,
             detected: true,
             sender_identified: false,
-            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            classification: super::PaymentClassification::Unverifiable,
             limitations: "Synthetic shielded test payment.",
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -5873,95 +5985,90 @@ mod tests {
         // 1. Mixed transparent inputs + shielded spends must be unverifiable with sender_identified = false.
         let (sender_id, class, lim) = super::classify_transparent_funding(false, true, true);
         assert!(!sender_id);
-        assert_eq!(class, super::CLASSIFICATION_UNVERIFIABLE);
+        assert_eq!(class, super::PaymentClassification::Unverifiable);
         assert!(lim.contains("mixed transaction"));
         assert!(lim.contains("shielded spends"));
         assert_eq!(
-            super::derive_verification_and_risk(DetectedPool::Transparent, sender_id, class, lim),
+            super::derive_verification_and_risk(DetectedPool::Transparent, sender_id, class),
             (
-                super::VERIFICATION_SHIELDED_FUNDED_TRANSPARENT,
-                super::RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+                super::VerificationStatus::ShieldedFundedTransparent,
+                super::RiskAssessment::InsufficientVisibility,
             )
         );
 
         // 2. Pure transparent inputs remain inspected with no risk flags.
-        let (t_id, t_class, t_lim) = super::classify_transparent_funding(false, true, false);
+        let (t_id, t_class, _) = super::classify_transparent_funding(false, true, false);
         assert!(t_id);
-        assert_eq!(t_class, super::CLASSIFICATION_NO_RISK_INDICATORS);
+        assert_eq!(t_class, super::PaymentClassification::NoRiskIndicators);
         assert_eq!(
-            super::derive_verification_and_risk(DetectedPool::Transparent, t_id, t_class, t_lim),
+            super::derive_verification_and_risk(DetectedPool::Transparent, t_id, t_class),
             (
-                super::VERIFICATION_TRANSPARENT_INSPECTED,
-                super::RISK_ASSESSMENT_NO_FLAGS,
+                super::VerificationStatus::TransparentInputsInspected,
+                super::RiskAssessment::NoFlags,
             )
         );
 
         // 3. Coinbase remains inspected with sender_identified = false and no risk flags.
-        let (cb_id, cb_class, cb_lim) = super::classify_transparent_funding(true, false, false);
+        let (cb_id, cb_class, _) = super::classify_transparent_funding(true, false, false);
         assert!(!cb_id);
-        assert_eq!(cb_class, super::CLASSIFICATION_NO_RISK_INDICATORS);
+        assert_eq!(cb_class, super::PaymentClassification::NoRiskIndicators);
         assert_eq!(
-            super::derive_verification_and_risk(DetectedPool::Transparent, cb_id, cb_class, cb_lim,),
+            super::derive_verification_and_risk(DetectedPool::Transparent, cb_id, cb_class),
             (
-                super::VERIFICATION_TRANSPARENT_INSPECTED,
-                super::RISK_ASSESSMENT_NO_FLAGS,
+                super::VerificationStatus::TransparentInputsInspected,
+                super::RiskAssessment::NoFlags,
             )
         );
 
         // 4. Pure shielded-funded transparent output is unverifiable with insufficient visibility.
-        let (sf_id, sf_class, sf_lim) = super::classify_transparent_funding(false, false, true);
+        let (sf_id, sf_class, _) = super::classify_transparent_funding(false, false, true);
         assert!(!sf_id);
-        assert_eq!(sf_class, super::CLASSIFICATION_UNVERIFIABLE);
+        assert_eq!(sf_class, super::PaymentClassification::Unverifiable);
         assert_eq!(
-            super::derive_verification_and_risk(DetectedPool::Transparent, sf_id, sf_class, sf_lim,),
+            super::derive_verification_and_risk(DetectedPool::Transparent, sf_id, sf_class),
             (
-                super::VERIFICATION_SHIELDED_FUNDED_TRANSPARENT,
-                super::RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+                super::VerificationStatus::ShieldedFundedTransparent,
+                super::RiskAssessment::InsufficientVisibility,
             )
         );
 
-        // 5. Distinct risk_assessment outputs across all classification labels (fail-closed default).
+        // 5. Distinct risk_assessment outputs across all closed enum variants (no substring matching).
         assert_eq!(
             super::derive_verification_and_risk(
                 DetectedPool::Transparent,
                 true,
-                super::CLASSIFICATION_POTENTIAL_RISK,
-                "Transparent inputs are observable",
+                super::PaymentClassification::PotentialRisk,
             )
             .1,
-            super::RISK_ASSESSMENT_POTENTIAL_FLAGS
+            super::RiskAssessment::PotentialFlags
         );
         assert_eq!(
             super::derive_verification_and_risk(
                 DetectedPool::Transparent,
                 true,
-                super::CLASSIFICATION_HIGH_RISK,
-                "Transparent inputs are observable",
+                super::PaymentClassification::HighRisk,
             )
             .1,
-            super::RISK_ASSESSMENT_HIGH_RISK
-        );
-        assert_eq!(
-            super::derive_verification_and_risk(
-                DetectedPool::Transparent,
-                true,
-                "No known risk indicators detected",
-                "Transparent inputs are observable",
-            )
-            .1,
-            super::RISK_ASSESSMENT_NO_FLAGS
+            super::RiskAssessment::HighRisk
         );
         assert_eq!(
             super::derive_verification_and_risk(
                 DetectedPool::Ironwood,
                 false,
-                "Unknown custom label",
-                "Ironwood shielded",
+                super::PaymentClassification::Unverifiable,
             ),
             (
-                super::VERIFICATION_SHIELDED_UNVERIFIABLE,
-                super::RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY,
+                super::VerificationStatus::ShieldedUnverifiable,
+                super::RiskAssessment::InsufficientVisibility,
             )
+        );
+        assert_eq!(
+            super::PaymentClassification::from_str_label("No known risk indicators detected"),
+            None
+        );
+        assert_eq!(
+            super::PaymentClassification::from_str_label("Unknown custom label"),
+            None
         );
     }
 
@@ -6211,7 +6318,7 @@ mod tests {
             block_height: 105,
             detected: true,
             sender_identified: false,
-            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            classification: super::PaymentClassification::Unverifiable,
             limitations: "Sapling shielded test payment.",
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -6629,7 +6736,7 @@ mod tests {
             block_height: h,
             detected: true,
             sender_identified: false,
-            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            classification: super::PaymentClassification::Unverifiable,
             limitations: "Transparent test payment.",
             memo_status: MemoStatus::NotApplicable,
             memo_text: None,
@@ -8010,7 +8117,7 @@ mod tests {
             block_height: 50,
             detected: true,
             sender_identified: false,
-            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            classification: super::PaymentClassification::Unverifiable,
             limitations: super::shielded_limitations(DetectedPool::Sapling, false),
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -9310,7 +9417,7 @@ mod tests {
             block_height: 10,
             detected: true,
             sender_identified: false,
-            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            classification: super::PaymentClassification::Unverifiable,
             limitations: "synthetic",
             memo_status: MemoStatus::NotApplicable,
             memo_text: None,
@@ -9323,5 +9430,519 @@ mod tests {
         acc.record_payment(&p1).expect("first fits in bucket");
         acc.record_payment(&p2).expect("second fits in its bucket");
         assert!(matches!(acc.finish(), Err(ScanError::AmountOverflow)));
+    }
+
+    #[test]
+    fn issue5_classification_and_risk_closed_enum_serialization_golden() {
+        let class_cases = [
+            (
+                super::PaymentClassification::Unverifiable,
+                "\"Insufficient information / Unverifiable\"",
+                "Insufficient information / Unverifiable",
+            ),
+            (
+                super::PaymentClassification::NoRiskIndicators,
+                "\"No automated risk flags triggered (not an AML/compliance clearance)\"",
+                "No automated risk flags triggered (not an AML/compliance clearance)",
+            ),
+            (
+                super::PaymentClassification::PotentialRisk,
+                "\"Potential risk indicators detected\"",
+                "Potential risk indicators detected",
+            ),
+            (
+                super::PaymentClassification::HighRisk,
+                "\"High-risk association detected\"",
+                "High-risk association detected",
+            ),
+        ];
+        for (variant, expected_json, expected_str) in class_cases {
+            assert_eq!(variant.as_str(), expected_str);
+            assert_eq!(variant.to_string(), expected_str);
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<super::PaymentClassification>(expected_json).unwrap(),
+                variant
+            );
+            assert_eq!(
+                super::PaymentClassification::from_str_label(expected_str),
+                Some(variant)
+            );
+        }
+
+        let vs_cases = [
+            (
+                super::VerificationStatus::ShieldedUnverifiable,
+                "\"Cryptographically Verified Receipt (Shielded Unverifiable Origin)\"",
+                "Cryptographically Verified Receipt (Shielded Unverifiable Origin)",
+            ),
+            (
+                super::VerificationStatus::ShieldedFundedTransparent,
+                "\"Cryptographically Verified Receipt (Shielded-Funded Transparent Output)\"",
+                "Cryptographically Verified Receipt (Shielded-Funded Transparent Output)",
+            ),
+            (
+                super::VerificationStatus::TransparentInputsInspected,
+                "\"Cryptographically Verified Receipt (Transparent Inputs Inspected)\"",
+                "Cryptographically Verified Receipt (Transparent Inputs Inspected)",
+            ),
+        ];
+        for (variant, expected_json, expected_str) in vs_cases {
+            assert_eq!(variant.as_str(), expected_str);
+            assert_eq!(variant.to_string(), expected_str);
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<super::VerificationStatus>(expected_json).unwrap(),
+                variant
+            );
+            assert_eq!(
+                super::VerificationStatus::from_str_label(expected_str),
+                Some(variant)
+            );
+        }
+
+        let risk_cases = [
+            (
+                super::RiskAssessment::NoFlags,
+                "\"No automated risk indicators triggered\"",
+                "No automated risk indicators triggered",
+            ),
+            (
+                super::RiskAssessment::InsufficientVisibility,
+                "\"Insufficient on-chain visibility for automated risk screening\"",
+                "Insufficient on-chain visibility for automated risk screening",
+            ),
+            (
+                super::RiskAssessment::PotentialFlags,
+                "\"Potential risk indicators detected\"",
+                "Potential risk indicators detected",
+            ),
+            (
+                super::RiskAssessment::HighRisk,
+                "\"High-risk association detected\"",
+                "High-risk association detected",
+            ),
+        ];
+        for (variant, expected_json, expected_str) in risk_cases {
+            assert_eq!(variant.as_str(), expected_str);
+            assert_eq!(variant.to_string(), expected_str);
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<super::RiskAssessment>(expected_json).unwrap(),
+                variant
+            );
+            assert_eq!(
+                super::RiskAssessment::from_str_label(expected_str),
+                Some(variant)
+            );
+        }
+
+        let invalid_strings = [
+            "",
+            "No known risk indicators detected",
+            "Unknown custom label",
+            "High-risk",
+            "Potential risk",
+            "No automated risk",
+            " Insufficient information / Unverifiable",
+            "insufficient information / unverifiable",
+            "__proto__",
+        ];
+        for bad in invalid_strings {
+            let bad_json = serde_json::to_string(bad).unwrap();
+            assert_eq!(
+                super::PaymentClassification::from_str_label(bad),
+                None,
+                "classification must reject '{bad}'"
+            );
+            assert!(
+                serde_json::from_str::<super::PaymentClassification>(&bad_json).is_err(),
+                "classification JSON must reject '{bad}'"
+            );
+            assert_eq!(
+                super::VerificationStatus::from_str_label(bad),
+                None,
+                "verification_status must reject '{bad}'"
+            );
+            assert!(
+                serde_json::from_str::<super::VerificationStatus>(&bad_json).is_err(),
+                "verification_status JSON must reject '{bad}'"
+            );
+            assert_eq!(
+                super::RiskAssessment::from_str_label(bad),
+                None,
+                "risk_assessment must reject '{bad}'"
+            );
+            assert!(
+                serde_json::from_str::<super::RiskAssessment>(&bad_json).is_err(),
+                "risk_assessment JSON must reject '{bad}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue5_per_pool_mixed_funding_integration_sapling_orchard_ironwood() {
+        use zcash_primitives::transaction::Transaction;
+        use zcash_primitives::transaction::TxId;
+        use zcash_primitives::transaction::bytes::{
+            IronwoodBundleBytes, LegacyTransparentBundleBytes, LegacyTransparentInputBytes,
+            OrchardActionBytes, OrchardBundleBytes, SaplingBundleBytes, SaplingSpendBytes,
+            TransactionBodyBytes, TransactionBytes, TransparentOutPointBytes,
+            TransparentOutputBytes, TransparentOutputValueBytes, TransparentScriptBytes,
+            V6TransactionBodyBytes,
+        };
+
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode example UIVK");
+        let derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 1)
+            .expect("derive transparent batch");
+        let taddr_encoded = derived[0].encoded.clone();
+        let taddr = TransparentAddress::decode(&CliNetwork::Regtest, &taddr_encoded)
+            .expect("decode regtest taddr");
+        let taddr_script = Script::from(taddr.script());
+
+        let dummy_input = |tag: u8| {
+            let mut prev = [0u8; 32];
+            prev[0] = tag;
+            LegacyTransparentInputBytes::from_parts(
+                TransparentOutPointBytes::from_parts(TxId::from_bytes(prev), 0),
+                TransparentScriptBytes::from_bytes(vec![0x51]),
+                0xffff_fffe,
+            )
+        };
+        let t_output = |amount_zat: u64| {
+            TransparentOutputBytes::from_parts(
+                TransparentOutputValueBytes::from_i64(amount_zat as i64),
+                TransparentScriptBytes::from(&taddr_script),
+            )
+        };
+        let sapling_dfvk = sapling_crypto::zip32::ExtendedSpendingKey::master(&[0x42u8; 32])
+            .expect("master sapling key")
+            .to_diversifiable_full_viewing_key();
+        let sapling_rk: [u8; 32] = sapling_dfvk.fvk().to_bytes()[0..32]
+            .try_into()
+            .expect("32-byte sapling rk");
+        let sapling_cv: [u8; 32] = {
+            use ed25519_dalek::rand_core::{TryCryptoRng, TryRng};
+            struct DetRng(u64);
+            impl TryRng for DetRng {
+                type Error = Infallible;
+                fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+                    Ok(self.try_next_u64()? as u32)
+                }
+                fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+                    let mut x = self.0;
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    self.0 = x;
+                    Ok(x)
+                }
+                fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+                    for chunk in dst.chunks_mut(8) {
+                        let bytes = self.try_next_u64()?.to_le_bytes();
+                        let n = chunk.len();
+                        chunk.copy_from_slice(&bytes[..n]);
+                    }
+                    Ok(())
+                }
+            }
+            impl TryCryptoRng for DetRng {}
+            let mut rng = DetRng(0xA5A5_5A5A_1234_5678);
+            let rcv = sapling_crypto::value::ValueCommitTrapdoor::random(&mut rng);
+            sapling_crypto::value::ValueCommitment::derive(
+                sapling_crypto::value::NoteValue::from_raw(100_000),
+                rcv,
+            )
+            .to_bytes()
+        };
+        let orchard_sk = orchard::keys::SpendingKey::from_bytes([7u8; 32]).unwrap();
+        let orchard_rk: [u8; 32] = orchard::keys::FullViewingKey::from(&orchard_sk).to_bytes()
+            [0..32]
+            .try_into()
+            .expect("32-byte orchard rk");
+        let orchard_cv: [u8; 32] = orchard::value::ValueCommitment::derive_public(
+            orchard::value::NoteValue::from_raw(100_000) - orchard::value::NoteValue::from_raw(0),
+        )
+        .to_bytes();
+
+        let sapling_spend_bundle = |tag: u8| {
+            let mut nf = [0u8; 32];
+            nf[0] = tag;
+            SaplingBundleBytes::from_parts(
+                vec![SaplingSpendBytes::from_parts(sapling_cv, nf, sapling_rk)],
+                Vec::new(),
+                100_000,
+                Some([0u8; 32]),
+                vec![[0u8; 192]],
+                vec![[0u8; 64]],
+                Vec::new(),
+                Some([0u8; 64]),
+            )
+            .expect("valid v6 sapling spend bundle")
+        };
+        let orchard_action_bundle = |flags: u8, tag: u8| {
+            let mut nf = [0u8; 32];
+            nf[0] = tag;
+            OrchardBundleBytes::from_parts(
+                vec![OrchardActionBytes::from_parts(
+                    orchard_cv, nf, orchard_rk, [0u8; 32], orchard_rk, [0u8; 580], [0u8; 80],
+                )],
+                flags,
+                100_000,
+                [0u8; 32],
+                vec![0u8; 4992],
+                vec![[0u8; 64]],
+                [0u8; 64],
+            )
+            .expect("valid orchard/ironwood bundle")
+        };
+        let build_v6 = |height: u32,
+                        inputs: Vec<LegacyTransparentInputBytes>,
+                        amount_zat: u64,
+                        sapling: Option<SaplingBundleBytes>,
+                        orchard: Option<OrchardBundleBytes>,
+                        ironwood: Option<IronwoodBundleBytes>| {
+            let branch_id =
+                BranchId::for_height(&CliNetwork::Regtest, BlockHeight::from_u32(height));
+            let body = V6TransactionBodyBytes::from_parts(
+                LegacyTransparentBundleBytes::from_parts(inputs, vec![t_output(amount_zat)]),
+                sapling,
+                orchard,
+                ironwood,
+            );
+            let tx_bytes = TransactionBytes::from_parts(
+                TxVersion::V6,
+                Some(u32::from(branch_id)),
+                0,
+                BlockHeight::from_u32(height + 20),
+                TransactionBodyBytes::V6(body),
+            )
+            .expect("valid v6 tx bytes");
+            let mut raw = Vec::new();
+            tx_bytes.write(&mut raw).expect("serialize v6 tx");
+            let parsed = Transaction::read(&raw[..], branch_id).expect("parse v6 tx");
+            (raw, parsed.txid().to_string())
+        };
+
+        // Distinct amounts act as deterministic identifiers for all 8 scenarios.
+        let (tx_t_only, id_t_only) = build_v6(10, vec![dummy_input(1)], 10_001, None, None, None);
+        let (tx_s_only, id_s_only) = build_v6(
+            10,
+            Vec::new(),
+            10_002,
+            Some(sapling_spend_bundle(2)),
+            None,
+            None,
+        );
+        let (tx_s_mixed, id_s_mixed) = build_v6(
+            10,
+            vec![dummy_input(3)],
+            10_003,
+            Some(sapling_spend_bundle(3)),
+            None,
+            None,
+        );
+        let (tx_o_only, id_o_only) = build_v6(
+            10,
+            Vec::new(),
+            10_004,
+            None,
+            Some(orchard_action_bundle(0x03, 4)),
+            None,
+        );
+        let (tx_o_mixed, id_o_mixed) = build_v6(
+            10,
+            vec![dummy_input(5)],
+            10_005,
+            None,
+            Some(orchard_action_bundle(0x03, 5)),
+            None,
+        );
+        let (tx_i_only, id_i_only) = build_v6(
+            10,
+            Vec::new(),
+            10_006,
+            None,
+            None,
+            Some(orchard_action_bundle(0x03, 6)),
+        );
+        let (tx_i_mixed, id_i_mixed) = build_v6(
+            10,
+            vec![dummy_input(7)],
+            10_007,
+            None,
+            None,
+            Some(orchard_action_bundle(0x03, 7)),
+        );
+        // Outputs-only (flags=0x02, spends disabled) on Orchard + Ironwood remains transparent-only.
+        let (tx_t_with_shielded_outs, id_t_with_shielded_outs) = build_v6(
+            10,
+            vec![dummy_input(8)],
+            10_008,
+            None,
+            Some(orchard_action_bundle(0x02, 8)),
+            Some(orchard_action_bundle(0x02, 9)),
+        );
+
+        let all_raw = vec![
+            Ok(RawTransaction {
+                data: tx_t_only,
+                height: 10,
+            }),
+            Ok(RawTransaction {
+                data: tx_s_only,
+                height: 10,
+            }),
+            Ok(RawTransaction {
+                data: tx_s_mixed,
+                height: 10,
+            }),
+            Ok(RawTransaction {
+                data: tx_o_only,
+                height: 10,
+            }),
+            Ok(RawTransaction {
+                data: tx_o_mixed,
+                height: 10,
+            }),
+            Ok(RawTransaction {
+                data: tx_i_only,
+                height: 10,
+            }),
+            Ok(RawTransaction {
+                data: tx_i_mixed,
+                height: 10,
+            }),
+            Ok(RawTransaction {
+                data: tx_t_with_shielded_outs,
+                height: 10,
+            }),
+        ];
+
+        let mut scripts = HashMap::new();
+        scripts.insert(taddr_encoded, vec![all_raw]);
+        let mut mock = ScriptedTaddrMock::new(15);
+        mock.scripts = Arc::new(scripts);
+        let (endpoint, server) = spawn_scripted_mock(mock).await;
+        let mut store = AuditStore::open_in_memory().expect("open store");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect");
+
+        scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            20,
+            20,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("scan mixed-funding transactions");
+        server.abort();
+
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let (report, _) = crate::report::build_signed_report(&store, &sk, false, None, 1, None)
+            .expect("build signed report");
+        let report_json = serde_json::to_string(&report).expect("serialize report");
+        let verified = crate::report::verify_report_json(&report_json)
+            .expect("mixed-funding report must pass semantic verification");
+
+        let by_txid: HashMap<_, _> = verified
+            .payments
+            .iter()
+            .map(|p| (p.txid.as_str(), p))
+            .collect();
+        assert_eq!(by_txid.len(), 8);
+
+        let expected = [
+            (
+                id_t_only.as_str(),
+                true,
+                super::PaymentClassification::NoRiskIndicators,
+                super::VerificationStatus::TransparentInputsInspected,
+                super::RiskAssessment::NoFlags,
+                "Transparent inputs are observable",
+            ),
+            (
+                id_s_only.as_str(),
+                false,
+                super::PaymentClassification::Unverifiable,
+                super::VerificationStatus::ShieldedFundedTransparent,
+                super::RiskAssessment::InsufficientVisibility,
+                "funded from a shielded pool",
+            ),
+            (
+                id_s_mixed.as_str(),
+                false,
+                super::PaymentClassification::Unverifiable,
+                super::VerificationStatus::ShieldedFundedTransparent,
+                super::RiskAssessment::InsufficientVisibility,
+                "mixed transaction",
+            ),
+            (
+                id_o_only.as_str(),
+                false,
+                super::PaymentClassification::Unverifiable,
+                super::VerificationStatus::ShieldedFundedTransparent,
+                super::RiskAssessment::InsufficientVisibility,
+                "funded from a shielded pool",
+            ),
+            (
+                id_o_mixed.as_str(),
+                false,
+                super::PaymentClassification::Unverifiable,
+                super::VerificationStatus::ShieldedFundedTransparent,
+                super::RiskAssessment::InsufficientVisibility,
+                "mixed transaction",
+            ),
+            (
+                id_i_only.as_str(),
+                false,
+                super::PaymentClassification::Unverifiable,
+                super::VerificationStatus::ShieldedFundedTransparent,
+                super::RiskAssessment::InsufficientVisibility,
+                "funded from a shielded pool",
+            ),
+            (
+                id_i_mixed.as_str(),
+                false,
+                super::PaymentClassification::Unverifiable,
+                super::VerificationStatus::ShieldedFundedTransparent,
+                super::RiskAssessment::InsufficientVisibility,
+                "mixed transaction",
+            ),
+            (
+                id_t_with_shielded_outs.as_str(),
+                true,
+                super::PaymentClassification::NoRiskIndicators,
+                super::VerificationStatus::TransparentInputsInspected,
+                super::RiskAssessment::NoFlags,
+                "Transparent inputs are observable",
+            ),
+        ];
+
+        for (txid, exp_sender, exp_class, exp_vs, exp_risk, exp_lim_substr) in expected {
+            let p = by_txid.get(txid).expect("payment present");
+            assert_eq!(p.sender_identified, exp_sender, "txid {txid}");
+            assert_eq!(p.classification, exp_class, "txid {txid}");
+            assert_eq!(p.verification_status, Some(exp_vs), "txid {txid}");
+            assert_eq!(p.risk_assessment, Some(exp_risk), "txid {txid}");
+            assert!(
+                p.limitations.contains(exp_lim_substr),
+                "txid {txid} limitations '{}' missing '{exp_lim_substr}'",
+                p.limitations
+            );
+        }
     }
 }
