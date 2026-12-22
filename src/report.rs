@@ -22,6 +22,8 @@ use crate::store::{AuditStore, StoreError, StoredDonation};
 
 pub const REPORT_SCHEMA_VERSION: &str = "1.0.0";
 pub const SUPPORTED_REPORT_SCHEMA_VERSIONS: &[&str] = &[REPORT_SCHEMA_VERSION];
+pub const SUPPORTED_REPORT_NETWORKS: &[&str] = &["mainnet", "testnet", "regtest"];
+pub const MAX_ZCASH_SUPPLY_ZAT: u64 = 2_100_000_000_000_000;
 pub const EXIT_CODE_VALID: u8 = 0;
 pub const EXIT_CODE_INVALID: u8 = 1;
 pub const EXIT_CODE_VALID_UNPINNED: u8 = 3;
@@ -190,7 +192,33 @@ pub enum VerifyVerdict {
 pub struct VerificationResult {
     pub verdict: VerifyVerdict,
     pub signing_key_fingerprint: String,
+    pub legacy_exemptions: Vec<String>,
     pub report: SignedAuditReport,
+}
+
+impl VerificationResult {
+    pub fn unpinned_warning(&self) -> Option<String> {
+        if self.verdict == VerifyVerdict::ValidUnpinned {
+            Some(format!(
+                "warning: --expected-pubkey not supplied; verified signature against the public key embedded inside the report itself ({}, fingerprint {}). Pass --expected-pubkey <HEX_OR_FILE> to pin the issuer's official public key.",
+                self.report.signature.public_key_hex, self.signing_key_fingerprint
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn legacy_warning(&self) -> Option<String> {
+        if !self.legacy_exemptions.is_empty() {
+            Some(format!(
+                "warning: verified legacy v{} report using compatibility exemptions: {}",
+                self.report.metadata.tool_version,
+                self.legacy_exemptions.join(", ")
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -303,6 +331,29 @@ pub enum ReportError {
         txid: String,
         detail: String,
     },
+    InvalidToolVersion(String),
+    UnsupportedNetwork(String),
+    MethodologyMismatch {
+        detail: String,
+    },
+    MissingMinConfirmationsApplied,
+    InvalidMinConfirmationsApplied(u64),
+    PaymentBelowMinConfirmations {
+        txid: String,
+        confirmations: u64,
+        min_confirmations_applied: u64,
+    },
+    InvalidPaymentTxid {
+        txid: String,
+    },
+    InvalidPaymentAmount {
+        txid: String,
+        amount_zat: u64,
+    },
+    UndetectedPayment {
+        txid: String,
+    },
+    CsvContentMismatch(String),
     CsvMemoPolicyViolation(String),
     CsvEncodeFailed(String),
     SerializeFailed,
@@ -582,6 +633,67 @@ impl fmt::Display for ReportError {
             ReportError::MemoPolicyViolation { txid, detail } => {
                 write!(f, "memo policy violation for payment '{txid}': {detail}")
             }
+            ReportError::InvalidToolVersion(version) => {
+                write!(
+                    f,
+                    "invalid report tool_version '{version}' (expected canonical released semver >= 0.1.0 without leading zeros)"
+                )
+            }
+            ReportError::UnsupportedNetwork(network) => {
+                write!(
+                    f,
+                    "unsupported report network '{network}' (expected one of: mainnet, testnet, regtest)"
+                )
+            }
+            ReportError::MethodologyMismatch { detail } => {
+                write!(f, "methodology_and_limitations mismatch: {detail}")
+            }
+            ReportError::MissingMinConfirmationsApplied => {
+                write!(
+                    f,
+                    "missing required min_confirmations_applied metadata for report tool_version"
+                )
+            }
+            ReportError::InvalidMinConfirmationsApplied(value) => {
+                write!(
+                    f,
+                    "invalid min_confirmations_applied value {value} (must be >= 1)"
+                )
+            }
+            ReportError::PaymentBelowMinConfirmations {
+                txid,
+                confirmations,
+                min_confirmations_applied,
+            } => {
+                write!(
+                    f,
+                    "payment '{txid}' has {confirmations} confirmations, below metadata.min_confirmations_applied ({min_confirmations_applied})"
+                )
+            }
+            ReportError::InvalidPaymentTxid { txid } => {
+                write!(
+                    f,
+                    "invalid payment txid '{txid}' (expected 64 hexadecimal ASCII characters)"
+                )
+            }
+            ReportError::InvalidPaymentAmount { txid, amount_zat } => {
+                write!(
+                    f,
+                    "payment '{txid}' has invalid amount_zat {amount_zat} (must be between 1 and {MAX_ZCASH_SUPPLY_ZAT} zatoshis)"
+                )
+            }
+            ReportError::UndetectedPayment { txid } => {
+                write!(
+                    f,
+                    "payment '{txid}' has detected=false; verified reports may only contain detected payments"
+                )
+            }
+            ReportError::CsvContentMismatch(detail) => {
+                write!(
+                    f,
+                    "CSV content does not match verified JSON report: {detail}"
+                )
+            }
             ReportError::CsvMemoPolicyViolation(detail) => {
                 write!(f, "CSV memo policy violation: {detail}")
             }
@@ -819,28 +931,40 @@ fn summarize_report_payments(payments: &[ReportPayment]) -> Result<ReportSummary
     for payment in payments {
         match payment.pool {
             DetectedPool::Transparent => {
-                transparent.0 += 1;
+                transparent.0 = transparent
+                    .0
+                    .checked_add(1)
+                    .ok_or(ReportError::AmountOverflow)?;
                 transparent.1 = transparent
                     .1
                     .checked_add(payment.amount_zat)
                     .ok_or(ReportError::AmountOverflow)?;
             }
             DetectedPool::Sapling => {
-                sapling.0 += 1;
+                sapling.0 = sapling
+                    .0
+                    .checked_add(1)
+                    .ok_or(ReportError::AmountOverflow)?;
                 sapling.1 = sapling
                     .1
                     .checked_add(payment.amount_zat)
                     .ok_or(ReportError::AmountOverflow)?;
             }
             DetectedPool::Orchard => {
-                orchard.0 += 1;
+                orchard.0 = orchard
+                    .0
+                    .checked_add(1)
+                    .ok_or(ReportError::AmountOverflow)?;
                 orchard.1 = orchard
                     .1
                     .checked_add(payment.amount_zat)
                     .ok_or(ReportError::AmountOverflow)?;
             }
             DetectedPool::Ironwood => {
-                ironwood.0 += 1;
+                ironwood.0 = ironwood
+                    .0
+                    .checked_add(1)
+                    .ok_or(ReportError::AmountOverflow)?;
                 ironwood.1 = ironwood
                     .1
                     .checked_add(payment.amount_zat)
@@ -849,7 +973,12 @@ fn summarize_report_payments(payments: &[ReportPayment]) -> Result<ReportSummary
         }
     }
 
-    let total_count = transparent.0 + sapling.0 + orchard.0 + ironwood.0;
+    let total_count = transparent
+        .0
+        .checked_add(sapling.0)
+        .and_then(|v| v.checked_add(orchard.0))
+        .and_then(|v| v.checked_add(ironwood.0))
+        .ok_or(ReportError::AmountOverflow)?;
     let total_zat = transparent
         .1
         .checked_add(sapling.1)
@@ -1148,6 +1277,11 @@ pub(crate) fn is_valid_block_hash_hex(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Returns `true` when `txid` is strictly 64 hexadecimal ASCII characters.
+pub(crate) fn is_valid_txid_hex(txid: &str) -> bool {
+    txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Returns `true` when `height` is positive and falls within at least one inclusive scanned range.
 fn height_in_scanned_ranges(height: u64, ranges: &[(u64, u64)]) -> bool {
     height > 0 && ranges.iter().any(|&(s, e)| height >= s && height <= e)
@@ -1257,7 +1391,9 @@ pub fn build_signed_report(
             });
         }
         if confirmations < effective_min_conf {
-            excluded_unconfirmed_count += 1;
+            excluded_unconfirmed_count = excluded_unconfirmed_count
+                .checked_add(1)
+                .ok_or(ReportError::AmountOverflow)?;
             continue;
         }
         payments.push(to_report_payment(donation, include_memos, confirmations));
@@ -1400,7 +1536,7 @@ struct SchemaToolPolicy {
     allow_pre_0_1_2_coverage_omissions: bool,
 }
 
-fn parse_strict_semver_triple(version: &str) -> Option<(u64, u64, u64)> {
+fn parse_canonical_tool_version(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.split('.');
     let major_s = parts.next()?;
     let minor_s = parts.next()?;
@@ -1408,32 +1544,40 @@ fn parse_strict_semver_triple(version: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    if [major_s, minor_s, patch_s]
-        .iter()
-        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if [major_s, minor_s, patch_s].iter().any(|p| {
+        p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || (p.len() > 1 && p.starts_with('0'))
+    }) {
         return None;
     }
-    Some((
-        major_s.parse::<u64>().ok()?,
-        minor_s.parse::<u64>().ok()?,
-        patch_s.parse::<u64>().ok()?,
-    ))
+    let major = major_s.parse::<u64>().ok()?;
+    let minor = minor_s.parse::<u64>().ok()?;
+    let patch = patch_s.parse::<u64>().ok()?;
+    if (major, minor, patch) < (0, 1, 0) {
+        return None;
+    }
+    if major == 0 && minor == 1 && patch > 2 {
+        return None;
+    }
+    Some((major, minor, patch))
 }
 
-fn legacy_policy_for_report(metadata: &ReportMetadata) -> SchemaToolPolicy {
+fn resolve_tool_policy(metadata: &ReportMetadata) -> Result<SchemaToolPolicy, ReportError> {
+    parse_canonical_tool_version(&metadata.tool_version)
+        .ok_or_else(|| ReportError::InvalidToolVersion(metadata.tool_version.clone()))?;
     if metadata.report_schema_version != "1.0.0" {
-        return SchemaToolPolicy {
+        return Ok(SchemaToolPolicy {
             allow_pre_0_2_0_omissions: false,
             allow_pre_0_1_2_coverage_omissions: false,
-        };
+        });
     }
-    match parse_strict_semver_triple(&metadata.tool_version) {
-        Some(v) if v < (0, 1, 2) => SchemaToolPolicy {
+    Ok(match metadata.tool_version.as_str() {
+        "0.1.0" | "0.1.1" => SchemaToolPolicy {
             allow_pre_0_2_0_omissions: true,
             allow_pre_0_1_2_coverage_omissions: true,
         },
-        Some(v) if v < (0, 2, 0) => SchemaToolPolicy {
+        "0.1.2" => SchemaToolPolicy {
             allow_pre_0_2_0_omissions: true,
             allow_pre_0_1_2_coverage_omissions: false,
         },
@@ -1441,7 +1585,7 @@ fn legacy_policy_for_report(metadata: &ReportMetadata) -> SchemaToolPolicy {
             allow_pre_0_2_0_omissions: false,
             allow_pre_0_1_2_coverage_omissions: false,
         },
-    }
+    })
 }
 
 fn is_valid_lowercase_sha256_hex(value: &str) -> bool {
@@ -1501,10 +1645,77 @@ fn parse_height_range(field: &'static str, value: &str) -> Result<(u64, u64), Re
     Ok((start, end))
 }
 
+fn v0_2_data_completeness(unscanned_gaps: &[String]) -> String {
+    if unscanned_gaps.is_empty() {
+        "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches.".to_string()
+    } else {
+        format!(
+            "Data Completeness: WARNING -- INCOMPLETE COVERAGE DETECTED. This database contains disjoint scanned block ranges with unscanned gaps ({}). Any donations confirmed inside those unscanned block heights are NOT included in this report. Furthermore, completeness always depends on scanning from the true wallet creation (birthday) height through the target end height using a trustworthy, fully synced Zaino indexer.",
+            unscanned_gaps.join(", ")
+        )
+    }
+}
+
+fn validate_report_methodology(
+    report: &SignedAuditReport,
+    expected_gaps: &[String],
+    policy: SchemaToolPolicy,
+    legacy_exemptions: &mut Vec<String>,
+) -> Result<(), ReportError> {
+    if policy.allow_pre_0_2_0_omissions {
+        legacy_exemptions.push("legacy_methodology_exemption".to_string());
+        return Ok(());
+    }
+
+    let expected = default_methodology(expected_gaps);
+    let actual = &report.methodology_and_limitations;
+
+    let is_released_v02 = matches!(
+        report.metadata.tool_version.as_str(),
+        "0.2.0" | "0.2.1" | "0.2.2" | "0.2.3" | "0.2.4" | "0.2.5" | "0.2.6" | "0.2.7"
+    );
+    let data_completeness_ok = actual.data_completeness == expected.data_completeness
+        || (is_released_v02 && actual.data_completeness == v0_2_data_completeness(expected_gaps));
+    if !data_completeness_ok {
+        return Err(ReportError::MethodologyMismatch {
+            detail: "data_completeness does not match verified coverage and unscanned_gaps"
+                .to_string(),
+        });
+    }
+    if actual.verification_scope != expected.verification_scope {
+        return Err(ReportError::MethodologyMismatch {
+            detail: "verification_scope does not match expected methodology".to_string(),
+        });
+    }
+    if actual.cryptographic_integrity != expected.cryptographic_integrity {
+        return Err(ReportError::MethodologyMismatch {
+            detail: "cryptographic_integrity does not match expected methodology".to_string(),
+        });
+    }
+    if actual.shielded_pool_limitations != expected.shielded_pool_limitations {
+        return Err(ReportError::MethodologyMismatch {
+            detail: "shielded_pool_limitations does not match expected methodology".to_string(),
+        });
+    }
+    if actual.classification_definitions != expected.classification_definitions {
+        return Err(ReportError::MethodologyMismatch {
+            detail: "classification_definitions does not match expected methodology".to_string(),
+        });
+    }
+    Ok(())
+}
+
+struct ValidatedCoverage {
+    effective_ranges: Vec<(u64, u64)>,
+    effective_ranges_display: String,
+    expected_gap_strs: Vec<String>,
+}
+
 fn validate_report_coverage(
     metadata: &ReportMetadata,
     policy: SchemaToolPolicy,
-) -> Result<(Vec<(u64, u64)>, String), ReportError> {
+    legacy_exemptions: &mut Vec<String>,
+) -> Result<ValidatedCoverage, ReportError> {
     if metadata.start_height == 0 || metadata.start_height > metadata.end_height {
         return Err(ReportError::CorruptCoverage {
             start_height: metadata.start_height,
@@ -1531,10 +1742,14 @@ fn validate_report_coverage(
                 metadata.scanned_height_range
             )));
         }
-        return Ok((
-            vec![(metadata.start_height, metadata.end_height)],
-            expected_range_str,
-        ));
+        legacy_exemptions.push("missing_scanned_ranges".to_string());
+        legacy_exemptions.push("missing_unscanned_gaps".to_string());
+        legacy_exemptions.push("missing_coverage_complete".to_string());
+        return Ok(ValidatedCoverage {
+            effective_ranges: vec![(metadata.start_height, metadata.end_height)],
+            effective_ranges_display: expected_range_str,
+            expected_gap_strs: Vec::new(),
+        });
     }
 
     let mut parsed_ranges = Vec::with_capacity(metadata.scanned_ranges.len());
@@ -1580,6 +1795,10 @@ fn validate_report_coverage(
     }
 
     let expected_complete = expected_gaps.is_empty();
+    let expected_gap_strs: Vec<String> = expected_gaps
+        .iter()
+        .map(|(s, e)| format!("{s}..={e}"))
+        .collect();
 
     match &metadata.unscanned_gaps {
         Some(claimed_strs) => {
@@ -1599,6 +1818,7 @@ fn validate_report_coverage(
                     "missing unscanned_gaps".to_string(),
                 ));
             }
+            legacy_exemptions.push("missing_unscanned_gaps".to_string());
         }
     }
 
@@ -1616,6 +1836,7 @@ fn validate_report_coverage(
                     "missing coverage_complete".to_string(),
                 ));
             }
+            legacy_exemptions.push("missing_coverage_complete".to_string());
         }
     }
 
@@ -1623,11 +1844,7 @@ fn validate_report_coverage(
     let expected_range_str = if expected_complete {
         format!("{}..={}", metadata.start_height, metadata.end_height)
     } else {
-        let gaps_display: Vec<String> = expected_gaps
-            .iter()
-            .map(|(s, e)| format!("{s}..={e}"))
-            .collect();
-        format!("{ranges_display} (GAPS: {})", gaps_display.join(", "))
+        format!("{ranges_display} (GAPS: {})", expected_gap_strs.join(", "))
     };
     if metadata.scanned_height_range != expected_range_str {
         return Err(ReportError::InvalidCoverageMetadata(format!(
@@ -1636,7 +1853,11 @@ fn validate_report_coverage(
         )));
     }
 
-    Ok((parsed_ranges, ranges_display))
+    Ok(ValidatedCoverage {
+        effective_ranges: parsed_ranges,
+        effective_ranges_display: ranges_display,
+        expected_gap_strs,
+    })
 }
 
 fn validate_pool_summary(
@@ -1676,9 +1897,12 @@ fn validate_report_payments_and_summary(
     policy: SchemaToolPolicy,
     effective_ranges: &[(u64, u64)],
     effective_ranges_display: &str,
+    effective_min_conf: Option<u64>,
+    legacy_exemptions: &mut Vec<String>,
 ) -> Result<(), ReportError> {
     let mut seen: HashSet<(String, DetectedPool, u32)> =
         HashSet::with_capacity(report.payments.len());
+    let mut used_missing_conf_exemption = false;
 
     for payment in &report.payments {
         if payment.network != report.metadata.network {
@@ -1686,6 +1910,25 @@ fn validate_report_payments_and_summary(
                 txid: payment.txid.clone(),
                 payment_network: payment.network.clone(),
                 report_network: report.metadata.network.clone(),
+            });
+        }
+
+        if !is_valid_txid_hex(&payment.txid) {
+            return Err(ReportError::InvalidPaymentTxid {
+                txid: payment.txid.clone(),
+            });
+        }
+
+        if !payment.detected {
+            return Err(ReportError::UndetectedPayment {
+                txid: payment.txid.clone(),
+            });
+        }
+
+        if payment.amount_zat == 0 || payment.amount_zat > MAX_ZCASH_SUPPLY_ZAT {
+            return Err(ReportError::InvalidPaymentAmount {
+                txid: payment.txid.clone(),
+                amount_zat: payment.amount_zat,
             });
         }
 
@@ -1746,7 +1989,18 @@ fn validate_report_payments_and_summary(
                         txid: payment.txid.clone(),
                     });
                 }
+                used_missing_conf_exemption = true;
             }
+        }
+
+        if let Some(min_conf) = effective_min_conf
+            && expected_conf < min_conf
+        {
+            return Err(ReportError::PaymentBelowMinConfirmations {
+                txid: payment.txid.clone(),
+                confirmations: expected_conf,
+                min_confirmations_applied: min_conf,
+            });
         }
 
         // Memo policy: pool-vs-status and memos_included consistency (never echo memo plaintext).
@@ -1800,6 +2054,10 @@ fn validate_report_payments_and_summary(
         }
     }
 
+    if used_missing_conf_exemption {
+        legacy_exemptions.push("missing_payment_confirmations".to_string());
+    }
+
     let expected_summary = summarize_report_payments(&report.payments)?;
     validate_pool_summary(
         "transparent",
@@ -1829,7 +2087,7 @@ fn validate_report_payments_and_summary(
 fn verify_report_json_inner(
     json_text: &str,
     allow_empty_csv_sha256: bool,
-) -> Result<(SignedAuditReport, String), ReportError> {
+) -> Result<(SignedAuditReport, String, SchemaToolPolicy, Vec<String>), ReportError> {
     let report: SignedAuditReport = serde_json::from_str(json_text)
         .map_err(|e| ReportError::InvalidReportJson(e.to_string()))?;
 
@@ -1887,25 +2145,50 @@ fn verify_report_json_inner(
         ));
     }
 
-    let policy = legacy_policy_for_report(&report.metadata);
+    let policy = resolve_tool_policy(&report.metadata)?;
+    let mut legacy_exemptions: Vec<String> = Vec::new();
 
-    if (report.metadata.end_block_hash.is_empty() && !policy.allow_pre_0_2_0_omissions)
-        || (!report.metadata.end_block_hash.is_empty()
-            && !is_valid_block_hash_hex(&report.metadata.end_block_hash))
-    {
+    if !SUPPORTED_REPORT_NETWORKS.contains(&report.metadata.network.as_str()) {
+        return Err(ReportError::UnsupportedNetwork(report.metadata.network));
+    }
+
+    if report.metadata.end_block_hash.is_empty() {
+        if !policy.allow_pre_0_2_0_omissions {
+            return Err(ReportError::InvalidEndBlockHash {
+                end_height: report.metadata.end_height,
+            });
+        }
+        legacy_exemptions.push("empty_end_block_hash".to_string());
+    } else if !is_valid_block_hash_hex(&report.metadata.end_block_hash) {
         return Err(ReportError::InvalidEndBlockHash {
             end_height: report.metadata.end_height,
         });
     }
 
-    if !policy.allow_pre_0_2_0_omissions {
-        if report.metadata.signing_key_fingerprint.is_none() {
+    if report.metadata.signing_key_fingerprint.is_none() {
+        if !policy.allow_pre_0_2_0_omissions {
             return Err(ReportError::MissingSigningKeyFingerprint);
         }
-        if report.metadata.report_id.is_none() {
+        legacy_exemptions.push("missing_signing_key_fingerprint".to_string());
+    }
+    if report.metadata.report_id.is_none() {
+        if !policy.allow_pre_0_2_0_omissions {
             return Err(ReportError::MissingReportId);
         }
+        legacy_exemptions.push("missing_report_id".to_string());
     }
+
+    let effective_min_conf = match report.metadata.min_confirmations_applied {
+        Some(0) => return Err(ReportError::InvalidMinConfirmationsApplied(0)),
+        Some(n) => Some(n),
+        None => {
+            if !policy.allow_pre_0_2_0_omissions {
+                return Err(ReportError::MissingMinConfirmationsApplied);
+            }
+            legacy_exemptions.push("missing_min_confirmations_applied".to_string());
+            None
+        }
+    };
 
     if report.csv_sha256.is_empty() {
         if !allow_empty_csv_sha256 {
@@ -1915,16 +2198,23 @@ fn verify_report_json_inner(
         return Err(ReportError::InvalidCsvSha256);
     }
 
-    let (effective_ranges, effective_ranges_display) =
-        validate_report_coverage(&report.metadata, policy)?;
+    let coverage = validate_report_coverage(&report.metadata, policy, &mut legacy_exemptions)?;
+    validate_report_methodology(
+        &report,
+        &coverage.expected_gap_strs,
+        policy,
+        &mut legacy_exemptions,
+    )?;
     validate_report_payments_and_summary(
         &report,
         policy,
-        &effective_ranges,
-        &effective_ranges_display,
+        &coverage.effective_ranges,
+        &coverage.effective_ranges_display,
+        effective_min_conf,
+        &mut legacy_exemptions,
     )?;
 
-    Ok((report, actual_fp))
+    Ok((report, actual_fp, policy, legacy_exemptions))
 }
 
 /// Verifies a signed JSON audit report string cryptographically and semantically.
@@ -1932,7 +2222,7 @@ fn verify_report_json_inner(
 /// when explicitly verifying JSON standalone without a companion CSV.
 #[cfg(test)]
 pub fn verify_report_json(json_text: &str) -> Result<SignedAuditReport, ReportError> {
-    verify_report_json_inner(json_text, false).map(|(report, _)| report)
+    verify_report_json_inner(json_text, false).map(|(report, _, _, _)| report)
 }
 
 /// Reads an audit report JSON file with regular-file validation and a strict byte limit.
@@ -2017,29 +2307,63 @@ pub(crate) fn hash_file_sha256_streaming(
     hash_open_file_sha256_streaming(&mut file, max_bytes)
 }
 
-fn verify_csv_file_integrity_and_memo_policy(
-    path: &Path,
-    expected_csv_sha256: &str,
+const LEGACY_CSV_COLUMNS: &[&str] = &[
+    "network",
+    "block_height",
+    "txid",
+    "pool",
+    "output_index",
+    "amount_zat",
+    "amount_zec",
+    "detected",
+    "sender_identified",
+    "classification",
+    "limitations",
+    "memo_status",
+];
+
+const MODERN_EXTRA_CSV_COLUMNS: &[&str] =
+    &["confirmations", "verification_status", "risk_assessment"];
+
+fn open_file_matches_bytes(
+    file: &mut File,
+    expected: &[u8],
+    max_bytes: u64,
+) -> Result<bool, ReportError> {
+    let mut buf = vec![0u8; CSV_HASH_CHUNK_BYTES];
+    let mut offset = 0usize;
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes
+            .checked_add(n as u64)
+            .ok_or(ReportError::CsvFileTooLarge { max_bytes })?;
+        if total_bytes > max_bytes {
+            return Err(ReportError::CsvFileTooLarge { max_bytes });
+        }
+        let next_offset = offset.checked_add(n).ok_or(ReportError::AmountOverflow)?;
+        if next_offset > expected.len() || expected[offset..next_offset] != buf[..n] {
+            return Ok(false);
+        }
+        offset = next_offset;
+    }
+
+    Ok(offset == expected.len())
+}
+
+fn validate_csv_header_and_rows(
+    file: &mut File,
     memos_included: bool,
     expected_row_count: usize,
+    is_legacy: bool,
     max_bytes: u64,
 ) -> Result<(), ReportError> {
-    let mut file = File::open(path).map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
-    if !meta.is_file() {
-        return Err(ReportError::NotRegularFile(path.display().to_string()));
-    }
-
-    let computed_csv_hash = hash_open_file_sha256_streaming(&mut file, max_bytes)?;
-    if computed_csv_hash != expected_csv_sha256 {
-        return Err(ReportError::CsvHashMismatch);
-    }
-
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
-
     let mut reader = csv::ReaderBuilder::new()
         .flexible(false)
         .from_reader(file.take(max_bytes));
@@ -2047,44 +2371,58 @@ fn verify_csv_file_integrity_and_memo_policy(
         .headers()
         .map_err(|_| ReportError::CsvMemoPolicyViolation("malformed CSV header".to_string()))?;
 
+    let mut seen_headers: HashSet<String> = HashSet::with_capacity(headers.len());
     let mut memo_col_idx: Option<usize> = None;
     let mut memo_status_col_idx: Option<usize> = None;
+
     for (idx, raw_header) in headers.iter().enumerate() {
         let normalized = raw_header.trim().to_ascii_lowercase();
-        if normalized == "memo" || normalized == "memo_text" {
-            if !memos_included {
-                return Err(ReportError::CsvMemoPolicyViolation(
-                    "report has memos_included=false (redacted), but CSV contains a memo column"
-                        .to_string(),
-                ));
-            }
-            if memo_col_idx.is_some() {
-                return Err(ReportError::CsvMemoPolicyViolation(
-                    "CSV contains duplicate memo columns".to_string(),
-                ));
-            }
+        if (normalized == "memo" || normalized == "memo_text") && !memos_included {
+            return Err(ReportError::CsvMemoPolicyViolation(
+                "report has memos_included=false (redacted), but CSV contains a memo column"
+                    .to_string(),
+            ));
+        }
+        if !seen_headers.insert(normalized.clone()) {
+            return Err(ReportError::CsvMemoPolicyViolation(
+                "CSV contains duplicate column header".to_string(),
+            ));
+        }
+        let allowed = LEGACY_CSV_COLUMNS.contains(&normalized.as_str())
+            || (!is_legacy && MODERN_EXTRA_CSV_COLUMNS.contains(&normalized.as_str()))
+            || (memos_included && normalized == "memo");
+        if !allowed {
+            return Err(ReportError::CsvMemoPolicyViolation(format!(
+                "CSV contains unrecognized column header at index {idx}"
+            )));
+        }
+        if normalized == "memo" {
             memo_col_idx = Some(idx);
         } else if normalized == "memo_status" {
             memo_status_col_idx = Some(idx);
         }
     }
 
-    let (check_memo_idx, check_status_idx) = if memos_included {
-        let m_idx = memo_col_idx.ok_or_else(|| {
-            ReportError::CsvMemoPolicyViolation(
-                "report has memos_included=true, but CSV is missing a memo column".to_string(),
-            )
-        })?;
-        let s_idx = memo_status_col_idx.ok_or_else(|| {
-            ReportError::CsvMemoPolicyViolation(
-                "report has memos_included=true, but CSV is missing a memo_status column"
-                    .to_string(),
-            )
-        })?;
-        (Some(m_idx), Some(s_idx))
-    } else {
-        (None, None)
-    };
+    if is_legacy {
+        for &required in LEGACY_CSV_COLUMNS {
+            if !seen_headers.contains(required) {
+                return Err(ReportError::CsvMemoPolicyViolation(format!(
+                    "legacy CSV is missing required column '{required}'"
+                )));
+            }
+        }
+    }
+
+    let status_idx = memo_status_col_idx.ok_or_else(|| {
+        ReportError::CsvMemoPolicyViolation(
+            "CSV is missing required memo_status column".to_string(),
+        )
+    })?;
+    if memos_included && memo_col_idx.is_none() {
+        return Err(ReportError::CsvMemoPolicyViolation(
+            "report has memos_included=true, but CSV is missing a memo column".to_string(),
+        ));
+    }
 
     let mut record = csv::StringRecord::new();
     let mut row_count = 0usize;
@@ -2095,11 +2433,18 @@ fn verify_csv_file_integrity_and_memo_policy(
         if !has_row {
             break;
         }
-        row_count += 1;
-        if let (Some(m_idx), Some(s_idx)) = (check_memo_idx, check_status_idx) {
-            let status = record.get(s_idx).unwrap_or("").trim();
+        row_count = row_count
+            .checked_add(1)
+            .ok_or(ReportError::AmountOverflow)?;
+        let status = record.get(status_idx).unwrap_or("").trim();
+        let parsed_status = MemoStatus::from_str_label(status).ok_or_else(|| {
+            ReportError::CsvMemoPolicyViolation(format!(
+                "CSV row {row_count} has unknown memo_status"
+            ))
+        })?;
+        if let Some(m_idx) = memo_col_idx {
             let memo_cell = record.get(m_idx).unwrap_or("");
-            if status == "text" {
+            if parsed_status == MemoStatus::Text {
                 if memo_cell.is_empty() {
                     return Err(ReportError::CsvMemoPolicyViolation(format!(
                         "CSV row {row_count} has memo_status 'text' with empty memo cell"
@@ -2122,6 +2467,61 @@ fn verify_csv_file_integrity_and_memo_policy(
     Ok(())
 }
 
+fn verify_csv_file_integrity_and_semantics(
+    path: &Path,
+    report: &SignedAuditReport,
+    policy: SchemaToolPolicy,
+    max_bytes: u64,
+) -> Result<(), ReportError> {
+    let mut file = File::open(path).map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ReportError::NotRegularFile(path.display().to_string()));
+    }
+
+    let computed_csv_hash = hash_open_file_sha256_streaming(&mut file, max_bytes)?;
+    if computed_csv_hash != report.csv_sha256 {
+        return Err(ReportError::CsvHashMismatch);
+    }
+
+    if !policy.allow_pre_0_2_0_omissions {
+        let expected_csv =
+            render_audit_report_csv(&report.payments, report.metadata.memos_included)?;
+        let expected_csv_sha256 = sha256_hex(&expected_csv);
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+        if computed_csv_hash == expected_csv_sha256
+            && open_file_matches_bytes(&mut file, &expected_csv, max_bytes)?
+        {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+        validate_csv_header_and_rows(
+            &mut file,
+            report.metadata.memos_included,
+            report.payments.len(),
+            false,
+            max_bytes,
+        )?;
+        return Err(ReportError::CsvContentMismatch(
+            "CSV rows or cells do not match verified JSON payments and metadata".to_string(),
+        ));
+    }
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
+    validate_csv_header_and_rows(
+        &mut file,
+        report.metadata.memos_included,
+        report.payments.len(),
+        true,
+        max_bytes,
+    )
+}
+
 fn resolve_expected_pubkey(spec: &str) -> Result<String, ReportError> {
     let raw = if fs::metadata(spec).is_ok_and(|m| m.is_file()) {
         read_expected_pubkey_file_bounded(Path::new(spec), MAX_KEY_FILE_BYTES)?
@@ -2140,18 +2540,20 @@ fn resolve_expected_pubkey(spec: &str) -> Result<String, ReportError> {
 /// Reads and verifies a signed JSON audit report from disk (cryptographically and semantically).
 /// - If `options.expected_pubkey` is supplied (as hex or file path), pins `public_key_hex`,
 ///   rejects mismatches with `ReportError::PublicKeyMismatch`, and returns
-///   `VerifyVerdict::ValidPinned`. Otherwise emits a warning on `stderr` and returns
-///   `VerifyVerdict::ValidUnpinned` with the embedded key's fingerprint.
+///   `VerifyVerdict::ValidPinned`. Otherwise returns `VerifyVerdict::ValidUnpinned` with the
+///   embedded key's fingerprint so callers can surface `VerificationResult::unpinned_warning()`
+///   only after all cryptographic and semantic checks succeed.
 /// - Rejects empty `csv_sha256` unless `options.json_only` is explicitly `true` (and no
 ///   `--csv` override is supplied).
-/// - Whenever CSV verification runs, verifies both SHA-256 integrity and memo policy against
-///   the same open file handle.
+/// - Whenever CSV verification runs, verifies SHA-256 integrity, exact semantic match (for modern
+///   reports), and strict header/memo policy (for legacy reports) against the same open handle.
 pub fn verify_report_file(
     report_path: &Path,
     options: VerifyOptions<'_>,
 ) -> Result<VerificationResult, ReportError> {
     let json_text = read_report_json_bounded(report_path, MAX_REPORT_JSON_BYTES)?;
-    let (report, actual_fingerprint) = verify_report_json_inner(&json_text, true)?;
+    let (report, actual_fingerprint, policy, mut legacy_exemptions) =
+        verify_report_json_inner(&json_text, true)?;
 
     let verdict = match options.expected_pubkey {
         Some(spec) => {
@@ -2165,13 +2567,7 @@ pub fn verify_report_file(
             }
             VerifyVerdict::ValidPinned
         }
-        None => {
-            eprintln!(
-                "warning: --expected-pubkey not supplied; verified signature against the public key embedded inside the report itself ({}, fingerprint {}). Pass --expected-pubkey <HEX_OR_FILE> to pin the issuer's official public key.",
-                report.signature.public_key_hex, actual_fingerprint
-            );
-            VerifyVerdict::ValidUnpinned
-        }
+        None => VerifyVerdict::ValidUnpinned,
     };
 
     let csv_to_verify: Option<PathBuf> = if let Some(path) = options.csv_override {
@@ -2192,19 +2588,18 @@ pub fn verify_report_file(
         Some(sibling)
     };
 
+    let verified_csv = csv_to_verify.is_some();
     if let Some(csv_path) = csv_to_verify {
-        verify_csv_file_integrity_and_memo_policy(
-            &csv_path,
-            &report.csv_sha256,
-            report.metadata.memos_included,
-            report.payments.len(),
-            MAX_REPORT_CSV_BYTES,
-        )?;
+        verify_csv_file_integrity_and_semantics(&csv_path, &report, policy, MAX_REPORT_CSV_BYTES)?;
+        if policy.allow_pre_0_2_0_omissions && verified_csv {
+            legacy_exemptions.push("legacy_csv_column_layout".to_string());
+        }
     }
 
     Ok(VerificationResult {
         verdict,
         signing_key_fingerprint: actual_fingerprint,
+        legacy_exemptions,
         report,
     })
 }
@@ -4617,7 +5012,7 @@ mod tests {
     }
 
     #[test]
-    fn issue2_semantic_verify_rejects_tampered_summary_and_overflow() {
+    fn issue9_semantic_verify_rejects_tampered_summary_and_overflow() {
         let sk = SigningKey::from_bytes(&[11u8; 32]);
         let payments = vec![
             sample_report_payment("11", DetectedPool::Transparent, 0, 25_000_000, 120, 200),
@@ -4686,11 +5081,42 @@ mod tests {
             Err(ReportError::SummaryMismatch { .. })
         ));
 
-        // Overflowing payments must return AmountOverflow, never saturate.
-        let overflow_payments = vec![
-            sample_report_payment("33", DetectedPool::Orchard, 0, u64::MAX, 110, 200),
-            sample_report_payment("44", DetectedPool::Orchard, 0, 1, 110, 200),
-        ];
+        // Single payment above MAX_ZCASH_SUPPLY_ZAT is rejected before summation.
+        let over_supply = vec![sample_report_payment(
+            "33",
+            DetectedPool::Orchard,
+            0,
+            u64::MAX,
+            110,
+            200,
+        )];
+        let over_supply_summary = summarize_report_payments(&over_supply).expect("summary");
+        let r = sign_report_fixture(
+            &sk,
+            sample_modern_metadata(&sk),
+            default_methodology(&[]),
+            over_supply_summary,
+            over_supply,
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r).unwrap()),
+            Err(ReportError::InvalidPaymentAmount { .. })
+        ));
+
+        // Many valid-per-payment MAX_ZCASH_SUPPLY_ZAT entries must return AmountOverflow, never saturate.
+        let overflow_payments: Vec<ReportPayment> = (0u32..8_785)
+            .map(|idx| {
+                sample_report_payment(
+                    "44",
+                    DetectedPool::Orchard,
+                    idx,
+                    MAX_ZCASH_SUPPLY_ZAT,
+                    110,
+                    200,
+                )
+            })
+            .collect();
         let fake_summary = ReportSummary {
             transparent: PoolSummary {
                 count: 0,
@@ -4703,7 +5129,7 @@ mod tests {
                 total_zec: "0.00000000".to_string(),
             },
             orchard: PoolSummary {
-                count: 2,
+                count: overflow_payments.len(),
                 total_zat: u64::MAX,
                 total_zec: format_zat_as_zec(u64::MAX),
             },
@@ -4713,7 +5139,7 @@ mod tests {
                 total_zec: "0.00000000".to_string(),
             },
             total: PoolSummary {
-                count: 2,
+                count: overflow_payments.len(),
                 total_zat: u64::MAX,
                 total_zec: format_zat_as_zec(u64::MAX),
             },
@@ -4733,7 +5159,7 @@ mod tests {
     }
 
     #[test]
-    fn issue2_semantic_verify_validates_payments_amounts_duplicates_network_height_confirmations() {
+    fn issue9_semantic_verify_validates_payments_amounts_duplicates_network_height_confirmations() {
         let sk = SigningKey::from_bytes(&[12u8; 32]);
         let csv_hash = sha256_hex(b"header\n");
         let sign_payments = |payments: Vec<ReportPayment>| {
@@ -4748,6 +5174,40 @@ mod tests {
             );
             serde_json::to_string(&report).unwrap()
         };
+
+        // 0. Closed network set: mainnet, testnet, regtest accepted; others rejected.
+        for ok_net in ["mainnet", "testnet", "regtest"] {
+            let mut meta = sample_modern_metadata(&sk);
+            meta.network = ok_net.to_string();
+            let mut p = sample_report_payment("12", DetectedPool::Sapling, 0, 10_000, 120, 200);
+            p.network = ok_net.to_string();
+            let report = sign_report_fixture(
+                &sk,
+                meta,
+                default_methodology(&[]),
+                summarize_report_payments(std::slice::from_ref(&p)).unwrap(),
+                vec![p],
+                csv_hash.clone(),
+            );
+            verify_report_json(&serde_json::to_string(&report).unwrap())
+                .expect("supported network must verify");
+        }
+        for bad_net in ["devnet", "MAINNET", ""] {
+            let mut meta = sample_modern_metadata(&sk);
+            meta.network = bad_net.to_string();
+            let report = sign_report_fixture(
+                &sk,
+                meta,
+                default_methodology(&[]),
+                summarize_report_payments(&[]).unwrap(),
+                Vec::new(),
+                csv_hash.clone(),
+            );
+            assert!(matches!(
+                verify_report_json(&serde_json::to_string(&report).unwrap()),
+                Err(ReportError::UnsupportedNetwork(n)) if n == bad_net
+            ));
+        }
 
         // 1. Valid multi-pool tx sharing (txid, output_index = 0) across Sapling and Orchard succeeds.
         let multi_pool = vec![
@@ -4781,7 +5241,42 @@ mod tests {
             Err(ReportError::DuplicatePayment { .. })
         ));
 
-        // 3. Wrong amount_zec fails closed.
+        // 3. Zero amount, above-max-supply amount, detected=false, and wrong amount_zec fail closed; exact max supply succeeds.
+        let zero_amt = sample_report_payment("b0", DetectedPool::Ironwood, 0, 0, 120, 200);
+        assert!(matches!(
+            verify_report_json(&sign_payments(vec![zero_amt])),
+            Err(ReportError::InvalidPaymentAmount { amount_zat: 0, .. })
+        ));
+        let max_amt = sample_report_payment(
+            "b1",
+            DetectedPool::Ironwood,
+            0,
+            MAX_ZCASH_SUPPLY_ZAT,
+            120,
+            200,
+        );
+        verify_report_json(&sign_payments(vec![max_amt]))
+            .expect("exact max supply amount must verify");
+        let over_amt = sample_report_payment(
+            "b2",
+            DetectedPool::Ironwood,
+            0,
+            MAX_ZCASH_SUPPLY_ZAT + 1,
+            120,
+            200,
+        );
+        assert!(matches!(
+            verify_report_json(&sign_payments(vec![over_amt])),
+            Err(ReportError::InvalidPaymentAmount { .. })
+        ));
+        let mut undetected =
+            sample_report_payment("b3", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        undetected.detected = false;
+        assert!(matches!(
+            verify_report_json(&sign_payments(vec![undetected])),
+            Err(ReportError::UndetectedPayment { .. })
+        ));
+
         let mut bad_zec =
             sample_report_payment("bb", DetectedPool::Ironwood, 0, 100_000_000, 120, 200);
         bad_zec.amount_zec = "1.00000001".to_string();
@@ -4857,8 +5352,8 @@ mod tests {
     }
 
     #[test]
-    fn issue2_semantic_verify_rejects_empty_csv_sha256_unless_json_only() {
-        let dir = make_isolated_temp_dir("issue2_empty_csv_sha256");
+    fn issue9_semantic_verify_rejects_empty_csv_sha256_unless_json_only() {
+        let dir = make_isolated_temp_dir("issue9_empty_csv_sha256");
         let sk = SigningKey::from_bytes(&[13u8; 32]);
         let pk_hex = hex::encode(sk.verifying_key().to_bytes());
         let other_pk_hex = hex::encode(
@@ -4956,7 +5451,7 @@ mod tests {
     }
 
     #[test]
-    fn issue2_semantic_verify_rejects_unknown_schema_version() {
+    fn issue9_semantic_verify_rejects_unknown_schema_version() {
         let sk = SigningKey::from_bytes(&[14u8; 32]);
         let csv_hash = sha256_hex(b"header\n");
         for version in ["2.0.0", "1.1.0", "0.9.0", ""] {
@@ -4978,8 +5473,10 @@ mod tests {
     }
 
     #[test]
-    fn issue2_semantic_verify_blocks_field_deletion_legacy_downgrade_and_accepts_v01x_fixtures() {
+    fn issue25_semantic_verify_blocks_field_deletion_legacy_downgrade_and_accepts_v01x_fixtures() {
+        let dir = make_isolated_temp_dir("issue25_legacy_bounds");
         let sk = SigningKey::from_bytes(&[15u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
         let csv_hash = sha256_hex(b"header\n");
 
         // 1. Modern report with report_id + signing_key_fingerprint stripped and empty end_block_hash -> rejected.
@@ -5033,28 +5530,59 @@ mod tests {
             Err(ReportError::MissingReportId)
         ));
 
-        // 4. Unparseable tool_version never downgrades to legacy.
-        for bad_ver in ["", "legacy", "0.1.0-fake"] {
-            let mut meta = sample_modern_metadata(&sk);
-            meta.tool_version = bad_ver.to_string();
-            meta.report_id = None;
-            meta.signing_key_fingerprint = None;
-            meta.end_block_hash = String::new();
+        // 4. Unparseable, never-released, or leading-zero tool_version never passes (neither legacy nor modern shape).
+        for bad_ver in [
+            "",
+            "legacy",
+            "0.1.0-fake",
+            "0.0.1",
+            "0.01.0",
+            "0.1.3",
+            "00.1.0",
+            "0.1.00",
+        ] {
+            let mut legacy_meta = sample_modern_metadata(&sk);
+            legacy_meta.tool_version = bad_ver.to_string();
+            legacy_meta.report_id = None;
+            legacy_meta.signing_key_fingerprint = None;
+            legacy_meta.end_block_hash = String::new();
             let r = sign_report_fixture(
                 &sk,
-                meta,
+                legacy_meta,
                 default_methodology(&[]),
                 summarize_report_payments(&[]).unwrap(),
                 Vec::new(),
                 csv_hash.clone(),
             );
-            assert!(matches!(
-                verify_report_json(&serde_json::to_string(&r).unwrap()),
-                Err(ReportError::InvalidEndBlockHash { .. })
-            ));
+            assert!(
+                matches!(
+                    verify_report_json(&serde_json::to_string(&r).unwrap()),
+                    Err(ReportError::InvalidToolVersion(v)) if v == bad_ver
+                ),
+                "expected InvalidToolVersion for legacy-shaped '{bad_ver}'"
+            );
+
+            let mut modern_meta = sample_modern_metadata(&sk);
+            modern_meta.tool_version = bad_ver.to_string();
+            let r_mod = sign_report_fixture(
+                &sk,
+                modern_meta,
+                default_methodology(&[]),
+                summarize_report_payments(&[]).unwrap(),
+                Vec::new(),
+                csv_hash.clone(),
+            );
+            assert!(
+                matches!(
+                    verify_report_json(&serde_json::to_string(&r_mod).unwrap()),
+                    Err(ReportError::InvalidToolVersion(v)) if v == bad_ver
+                ),
+                "expected InvalidToolVersion for modern-shaped '{bad_ver}'"
+            );
         }
 
-        // 5. Genuine v0.1.0 and v0.1.1 fixtures (no coverage fields, no report_id/fp/confirmations, empty end_block_hash) pass.
+        // 5. Genuine v0.1.0 and v0.1.1 fixtures pass and surface exact legacy exemptions & warning.
+        let legacy_header = "network,block_height,txid,pool,output_index,amount_zat,amount_zec,detected,sender_identified,classification,limitations,memo_status\n";
         for legacy_ver in ["0.1.0", "0.1.1"] {
             let mut meta = sample_modern_metadata(&sk);
             meta.tool_version = legacy_ver.to_string();
@@ -5070,16 +5598,57 @@ mod tests {
             p.confirmations = None;
             p.verification_status = None;
             p.risk_assessment = None;
+            let legacy_csv = format!(
+                "{legacy_header}regtest,120,{},sapling,0,50000,0.00050000,true,false,Insufficient information / Unverifiable,Synthetic test payment.,empty\n",
+                p.txid
+            );
             let r = sign_report_fixture(
                 &sk,
                 meta,
                 default_methodology(&[]),
                 summarize_report_payments(std::slice::from_ref(&p)).unwrap(),
                 vec![p],
-                csv_hash.clone(),
+                sha256_hex(legacy_csv.as_bytes()),
             );
-            verify_report_json(&serde_json::to_string(&r).unwrap())
-                .expect("genuine v0.1.0/v0.1.1 report must verify");
+            let sub = dir.join(format!("legacy_{legacy_ver}"));
+            fs::create_dir_all(&sub).unwrap();
+            let json_path = sub.join("audit_report.json");
+            let csv_path = sub.join("audit_report.csv");
+            fs::write(&json_path, serde_json::to_string_pretty(&r).unwrap()).unwrap();
+            fs::write(&csv_path, legacy_csv.as_bytes()).unwrap();
+            let verified = verify_report_file(
+                &json_path,
+                VerifyOptions {
+                    expected_pubkey: Some(&pk_hex),
+                    ..Default::default()
+                },
+            )
+            .expect("genuine v0.1.0/v0.1.1 report must verify");
+            for expected_exemption in [
+                "empty_end_block_hash",
+                "missing_signing_key_fingerprint",
+                "missing_report_id",
+                "missing_min_confirmations_applied",
+                "missing_scanned_ranges",
+                "legacy_methodology_exemption",
+                "missing_payment_confirmations",
+                "legacy_csv_column_layout",
+            ] {
+                assert!(
+                    verified
+                        .legacy_exemptions
+                        .iter()
+                        .any(|e| e == expected_exemption),
+                    "missing exemption '{expected_exemption}' in {:?}",
+                    verified.legacy_exemptions
+                );
+            }
+            let warn = verified
+                .legacy_warning()
+                .expect("legacy report must emit exemption warning");
+            assert!(warn.contains(legacy_ver));
+            assert!(warn.contains("empty_end_block_hash"));
+            assert!(warn.contains("legacy_csv_column_layout"));
         }
 
         // 6. Genuine v0.1.2 fixture (has coverage fields, no report_id/fp/confirmations) passes; empty scanned_ranges fails.
@@ -5095,10 +5664,34 @@ mod tests {
             default_methodology(&[]),
             summarize_report_payments(&[]).unwrap(),
             Vec::new(),
-            csv_hash.clone(),
+            sha256_hex(legacy_header.as_bytes()),
         );
-        verify_report_json(&serde_json::to_string(&r_012).unwrap())
-            .expect("genuine v0.1.2 report must verify");
+        let sub_012 = dir.join("legacy_012");
+        fs::create_dir_all(&sub_012).unwrap();
+        let json_012 = sub_012.join("audit_report.json");
+        fs::write(&json_012, serde_json::to_string_pretty(&r_012).unwrap()).unwrap();
+        fs::write(sub_012.join("audit_report.csv"), legacy_header.as_bytes()).unwrap();
+        let verified_012 = verify_report_file(
+            &json_012,
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("genuine v0.1.2 report must verify");
+        assert!(
+            verified_012
+                .legacy_exemptions
+                .iter()
+                .any(|e| e == "missing_min_confirmations_applied")
+        );
+        assert!(
+            !verified_012
+                .legacy_exemptions
+                .iter()
+                .any(|e| e == "missing_scanned_ranges")
+        );
+        assert!(verified_012.legacy_warning().is_some());
 
         v012_meta.scanned_ranges.clear();
         v012_meta.unscanned_gaps = None;
@@ -5115,11 +5708,13 @@ mod tests {
             verify_report_json(&serde_json::to_string(&r_012_missing_cov).unwrap()),
             Err(ReportError::InvalidCoverageMetadata(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn issue2_semantic_verify_enforces_memo_policy_in_json_and_csv() {
-        let dir = make_isolated_temp_dir("issue2_memo_policy");
+    fn issue9_semantic_verify_enforces_memo_policy_in_json_and_csv() {
+        let dir = make_isolated_temp_dir("issue9_memo_policy");
         let sk = SigningKey::from_bytes(&[16u8; 32]);
         let pk_hex = hex::encode(sk.verifying_key().to_bytes());
         let secret = "SECRET_MEMO_SENTINEL_DO_NOT_LEAK_991";
@@ -5588,5 +6183,579 @@ mod tests {
         );
         verify_report_json(&serde_json::to_string(&r_ok_gap).unwrap())
             .expect("valid gap report with only in-range payments must verify");
+    }
+
+    #[test]
+    fn issue28_semantic_verify_rejects_contradictory_methodology() {
+        let sk = SigningKey::from_bytes(&[18u8; 32]);
+        let csv_hash = sha256_hex(b"header\n");
+
+        let gap_meta = |tool_version: &str| {
+            let mut m = sample_modern_metadata(&sk);
+            m.tool_version = tool_version.to_string();
+            m.start_height = 100;
+            m.end_height = 300;
+            m.scanned_ranges = vec!["100..=150".to_string(), "250..=300".to_string()];
+            m.unscanned_gaps = Some(vec!["151..=249".to_string()]);
+            m.coverage_complete = Some(false);
+            m.scanned_height_range = "100..=150, 250..=300 (GAPS: 151..=249)".to_string();
+            m
+        };
+
+        // 1. Modern gap report claiming complete data_completeness -> rejected.
+        let r = sign_report_fixture(
+            &sk,
+            gap_meta(env!("CARGO_PKG_VERSION")),
+            default_methodology(&[]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r).unwrap()),
+            Err(ReportError::MethodologyMismatch { .. })
+        ));
+
+        // 2. Modern gap report with wrong gap bounds or contradicted exclusion text -> rejected.
+        let r = sign_report_fixture(
+            &sk,
+            gap_meta(env!("CARGO_PKG_VERSION")),
+            default_methodology(&["151..=248".to_string()]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r).unwrap()),
+            Err(ReportError::MethodologyMismatch { .. })
+        ));
+        let mut bad_excl = default_methodology(&["151..=249".to_string()]);
+        bad_excl.data_completeness = bad_excl
+            .data_completeness
+            .replace("not included in this report", "included in this report");
+        let r = sign_report_fixture(
+            &sk,
+            gap_meta(env!("CARGO_PKG_VERSION")),
+            bad_excl,
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r).unwrap()),
+            Err(ReportError::MethodologyMismatch { .. })
+        ));
+
+        // 3. Modern complete report claiming incomplete gap data_completeness -> rejected.
+        let r = sign_report_fixture(
+            &sk,
+            sample_modern_metadata(&sk),
+            default_methodology(&["151..=249".to_string()]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r).unwrap()),
+            Err(ReportError::MethodologyMismatch { .. })
+        ));
+
+        // 4. Tampered shielded_pool_limitations or classification_definitions -> rejected.
+        let mut bad_lim = default_methodology(&[]);
+        bad_lim.shielded_pool_limitations = "tampered".to_string();
+        let r = sign_report_fixture(
+            &sk,
+            sample_modern_metadata(&sk),
+            bad_lim,
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r).unwrap()),
+            Err(ReportError::MethodologyMismatch { .. })
+        ));
+        let mut bad_defs = default_methodology(&[]);
+        bad_defs.classification_definitions.pop();
+        let r = sign_report_fixture(
+            &sk,
+            sample_modern_metadata(&sk),
+            bad_defs,
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r).unwrap()),
+            Err(ReportError::MethodologyMismatch { .. })
+        ));
+
+        // 5. Released v0.2.0..v0.2.7 wording accepted when consistent, rejected when contradictory.
+        let mut v026_method = default_methodology(&["151..=249".to_string()]);
+        v026_method.data_completeness = v0_2_data_completeness(&["151..=249".to_string()]);
+        let r_ok = sign_report_fixture(
+            &sk,
+            gap_meta("0.2.6"),
+            v026_method,
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        verify_report_json(&serde_json::to_string(&r_ok).unwrap())
+            .expect("released v0.2.6 methodology wording matching gaps must verify");
+        let mut v026_bad = default_methodology(&[]);
+        v026_bad.data_completeness = v0_2_data_completeness(&[]);
+        let r_bad = sign_report_fixture(
+            &sk,
+            gap_meta("0.2.6"),
+            v026_bad,
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r_bad).unwrap()),
+            Err(ReportError::MethodologyMismatch { .. })
+        ));
+
+        // 6. Legacy v0.1.0 report stays exempted.
+        let mut legacy_meta = sample_modern_metadata(&sk);
+        legacy_meta.tool_version = "0.1.0".to_string();
+        legacy_meta.report_id = None;
+        legacy_meta.signing_key_fingerprint = None;
+        legacy_meta.scanned_ranges.clear();
+        legacy_meta.unscanned_gaps = None;
+        legacy_meta.coverage_complete = None;
+        legacy_meta.min_confirmations_applied = None;
+        legacy_meta.excluded_unconfirmed_count = None;
+        legacy_meta.end_block_hash = String::new();
+        let mut legacy_method = default_methodology(&[]);
+        legacy_method.data_completeness = "historical v0.1.0 wording".to_string();
+        let r_leg = sign_report_fixture(
+            &sk,
+            legacy_meta,
+            legacy_method,
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash,
+        );
+        verify_report_json(&serde_json::to_string(&r_leg).unwrap())
+            .expect("legacy v0.1.0 report methodology must remain exempted");
+    }
+
+    #[test]
+    fn issue9_semantic_verify_enforces_min_confirmations_applied() {
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+        let csv_hash = sha256_hex(b"header\n");
+
+        // 1. Payment below min_confirmations_applied -> rejected.
+        let p_low = sample_report_payment("11", DetectedPool::Sapling, 0, 10_000, 195, 200); // 6 confirmations
+        let mut meta = sample_modern_metadata(&sk);
+        meta.min_confirmations_applied = Some(10);
+        let r_low = sign_report_fixture(
+            &sk,
+            meta,
+            default_methodology(&[]),
+            summarize_report_payments(std::slice::from_ref(&p_low)).unwrap(),
+            vec![p_low],
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r_low).unwrap()),
+            Err(ReportError::PaymentBelowMinConfirmations {
+                confirmations: 6,
+                min_confirmations_applied: 10,
+                ..
+            })
+        ));
+
+        // 2. Payment at exact threshold == min_confirmations_applied -> accepted.
+        let p_exact = sample_report_payment("22", DetectedPool::Sapling, 0, 10_000, 191, 200); // 10 confirmations
+        let mut meta_ok = sample_modern_metadata(&sk);
+        meta_ok.min_confirmations_applied = Some(10);
+        let r_ok = sign_report_fixture(
+            &sk,
+            meta_ok,
+            default_methodology(&[]),
+            summarize_report_payments(std::slice::from_ref(&p_exact)).unwrap(),
+            vec![p_exact],
+            csv_hash.clone(),
+        );
+        verify_report_json(&serde_json::to_string(&r_ok).unwrap())
+            .expect("payment at exact min_confirmations_applied threshold must verify");
+
+        // 3. Modern report with min_confirmations_applied = Some(0) -> rejected.
+        let mut meta_zero = sample_modern_metadata(&sk);
+        meta_zero.min_confirmations_applied = Some(0);
+        let r_zero = sign_report_fixture(
+            &sk,
+            meta_zero,
+            default_methodology(&[]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r_zero).unwrap()),
+            Err(ReportError::InvalidMinConfirmationsApplied(0))
+        ));
+
+        // 4. Modern report with missing min_confirmations_applied -> rejected.
+        let mut meta_none = sample_modern_metadata(&sk);
+        meta_none.min_confirmations_applied = None;
+        let r_none = sign_report_fixture(
+            &sk,
+            meta_none,
+            default_methodology(&[]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r_none).unwrap()),
+            Err(ReportError::MissingMinConfirmationsApplied)
+        ));
+
+        // 5. Legacy 0.1.2 with None -> accepted; with Some(0) -> rejected; with Some(10) and low payment -> rejected.
+        let mut leg_none = sample_modern_metadata(&sk);
+        leg_none.tool_version = "0.1.2".to_string();
+        leg_none.report_id = None;
+        leg_none.signing_key_fingerprint = None;
+        leg_none.min_confirmations_applied = None;
+        leg_none.excluded_unconfirmed_count = None;
+        let r_leg_none = sign_report_fixture(
+            &sk,
+            leg_none.clone(),
+            default_methodology(&[]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        verify_report_json(&serde_json::to_string(&r_leg_none).unwrap())
+            .expect("legacy 0.1.2 missing min_confirmations_applied must verify");
+
+        let mut leg_zero = leg_none.clone();
+        leg_zero.min_confirmations_applied = Some(0);
+        let r_leg_zero = sign_report_fixture(
+            &sk,
+            leg_zero,
+            default_methodology(&[]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r_leg_zero).unwrap()),
+            Err(ReportError::InvalidMinConfirmationsApplied(0))
+        ));
+
+        let mut leg_low_pay =
+            sample_report_payment("33", DetectedPool::Sapling, 0, 10_000, 198, 200); // 3 confirmations
+        leg_low_pay.confirmations = None;
+        let mut leg_ten = leg_none;
+        leg_ten.min_confirmations_applied = Some(10);
+        let r_leg_low = sign_report_fixture(
+            &sk,
+            leg_ten,
+            default_methodology(&[]),
+            summarize_report_payments(std::slice::from_ref(&leg_low_pay)).unwrap(),
+            vec![leg_low_pay],
+            csv_hash,
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r_leg_low).unwrap()),
+            Err(ReportError::PaymentBelowMinConfirmations {
+                confirmations: 3,
+                min_confirmations_applied: 10,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn issue9_semantic_verify_validates_payment_txid_format() {
+        let sk = SigningKey::from_bytes(&[20u8; 32]);
+        let csv_hash = sha256_hex(b"header\n");
+        let sign_payments = |payments: Vec<ReportPayment>| {
+            let report = sign_report_fixture(
+                &sk,
+                sample_modern_metadata(&sk),
+                default_methodology(&[]),
+                summarize_report_payments(&payments).unwrap(),
+                payments,
+                csv_hash.clone(),
+            );
+            serde_json::to_string(&report).unwrap()
+        };
+
+        // Short txid, leading whitespace, trailing whitespace, non-hex 64-char txid.
+        for bad_txid in [
+            "aa".repeat(31),
+            format!(" {}", "aa".repeat(32)),
+            format!("{} ", "aa".repeat(32)),
+            "zz".repeat(32),
+        ] {
+            let mut p = sample_report_payment("aa", DetectedPool::Sapling, 0, 10_000, 120, 200);
+            p.txid = bad_txid;
+            assert!(matches!(
+                verify_report_json(&sign_payments(vec![p])),
+                Err(ReportError::InvalidPaymentTxid { .. })
+            ));
+        }
+
+        // 0x-prefixed duplicate of the same output fails closed.
+        let p_valid = sample_report_payment("ab", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        let mut p_0x = sample_report_payment("ab", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        p_0x.txid = format!("0x{}", "ab".repeat(32));
+        assert!(matches!(
+            verify_report_json(&sign_payments(vec![p_valid, p_0x])),
+            Err(ReportError::InvalidPaymentTxid { .. })
+        ));
+
+        // Mixed-case valid 64-hex txid succeeds.
+        let mut p_mixed = sample_report_payment("aB", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        p_mixed.txid = format!("{}Ab", "cD".repeat(31));
+        verify_report_json(&sign_payments(vec![p_mixed]))
+            .expect("mixed-case 64-hex txid must verify");
+    }
+
+    #[test]
+    fn issue9_semantic_verify_enforces_csv_semantic_match_and_strict_columns() {
+        let dir = make_isolated_temp_dir("issue9_csv_semantic");
+        let sk = SigningKey::from_bytes(&[21u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+
+        let write_signed_pair = |label: &str,
+                                 meta: ReportMetadata,
+                                 payments: Vec<ReportPayment>,
+                                 csv_bytes: &[u8]|
+         -> PathBuf {
+            let sub = dir.join(label);
+            fs::create_dir_all(&sub).unwrap();
+            let report = sign_report_fixture(
+                &sk,
+                meta,
+                default_methodology(&[]),
+                summarize_report_payments(&payments).unwrap(),
+                payments,
+                sha256_hex(csv_bytes),
+            );
+            let json_path = sub.join("audit_report.json");
+            let csv_path = sub.join("audit_report.csv");
+            fs::write(&json_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+            fs::write(&csv_path, csv_bytes).unwrap();
+            json_path
+        };
+
+        let p = sample_report_payment("11", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        let good_csv =
+            String::from_utf8(render_audit_report_csv(std::slice::from_ref(&p), false).unwrap())
+                .unwrap();
+
+        // 1. Tampered amount in CSV with matching csv_sha256 -> CsvContentMismatch.
+        let tampered_amt_csv = good_csv.replace("10000,0.00010000", "99999,0.00099999");
+        assert_ne!(tampered_amt_csv, good_csv);
+        let err = verify_report_file(
+            &write_signed_pair(
+                "modern_tampered_amt",
+                sample_modern_metadata(&sk),
+                vec![p.clone()],
+                tampered_amt_csv.as_bytes(),
+            ),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect_err("tampered CSV amount with valid csv_sha256 must fail");
+        assert!(matches!(err, ReportError::CsvContentMismatch(_)));
+
+        // 2. Tampered txid in CSV with matching csv_sha256 -> CsvContentMismatch.
+        let tampered_txid_csv = good_csv.replace(&"11".repeat(32), &"22".repeat(32));
+        let err = verify_report_file(
+            &write_signed_pair(
+                "modern_tampered_txid",
+                sample_modern_metadata(&sk),
+                vec![p.clone()],
+                tampered_txid_csv.as_bytes(),
+            ),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect_err("tampered CSV txid with valid csv_sha256 must fail");
+        assert!(matches!(err, ReportError::CsvContentMismatch(_)));
+
+        // 3. Modern CSV with unknown column, duplicated column, and unknown memo_status -> CsvMemoPolicyViolation.
+        let unknown_col_csv = good_csv
+            .replace("memo_status\n", "memo_status,extra_col\n")
+            .replace(",empty\n", ",empty,val\n");
+        let err = verify_report_file(
+            &write_signed_pair(
+                "modern_unknown_col",
+                sample_modern_metadata(&sk),
+                vec![p.clone()],
+                unknown_col_csv.as_bytes(),
+            ),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect_err("modern CSV with unknown column must fail");
+        assert!(matches!(err, ReportError::CsvMemoPolicyViolation(_)));
+
+        let dup_col_csv = good_csv
+            .replace("memo_status\n", "memo_status,network\n")
+            .replace(",empty\n", ",empty,regtest\n");
+        let err = verify_report_file(
+            &write_signed_pair(
+                "modern_dup_col",
+                sample_modern_metadata(&sk),
+                vec![p.clone()],
+                dup_col_csv.as_bytes(),
+            ),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect_err("modern CSV with duplicate column must fail");
+        assert!(matches!(err, ReportError::CsvMemoPolicyViolation(_)));
+
+        let bad_status_csv = good_csv.replace(",empty\n", ",bogus_status\n");
+        let err = verify_report_file(
+            &write_signed_pair(
+                "modern_bad_status",
+                sample_modern_metadata(&sk),
+                vec![p],
+                bad_status_csv.as_bytes(),
+            ),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect_err("modern CSV with unknown memo_status must fail");
+        assert!(matches!(err, ReportError::CsvMemoPolicyViolation(_)));
+
+        // 4. Legacy 0.1.0 CSV: valid 12-col redacted and 13-col included succeed; unknown/dup col and bad memo_status fail.
+        let mut legacy_meta = sample_modern_metadata(&sk);
+        legacy_meta.tool_version = "0.1.0".to_string();
+        legacy_meta.report_id = None;
+        legacy_meta.signing_key_fingerprint = None;
+        legacy_meta.scanned_ranges.clear();
+        legacy_meta.unscanned_gaps = None;
+        legacy_meta.coverage_complete = None;
+        legacy_meta.min_confirmations_applied = None;
+        legacy_meta.excluded_unconfirmed_count = None;
+        legacy_meta.end_block_hash = String::new();
+        let mut legacy_p = sample_report_payment("33", DetectedPool::Sapling, 0, 50_000, 120, 200);
+        legacy_p.confirmations = None;
+        legacy_p.verification_status = None;
+        legacy_p.risk_assessment = None;
+
+        let leg_hdr = "network,block_height,txid,pool,output_index,amount_zat,amount_zec,detected,sender_identified,classification,limitations,memo_status";
+        let leg_row = format!(
+            "regtest,120,{},sapling,0,50000,0.00050000,true,false,Insufficient information / Unverifiable,Synthetic test payment.,empty",
+            legacy_p.txid
+        );
+        let leg_ok = format!("{leg_hdr}\n{leg_row}\n");
+        let verified = verify_report_file(
+            &write_signed_pair(
+                "legacy_ok_12",
+                legacy_meta.clone(),
+                vec![legacy_p.clone()],
+                leg_ok.as_bytes(),
+            ),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("valid legacy 12-col CSV must verify");
+        assert!(
+            verified
+                .legacy_exemptions
+                .iter()
+                .any(|e| e == "legacy_csv_column_layout")
+        );
+
+        let mut leg_meta_memo = legacy_meta.clone();
+        leg_meta_memo.memos_included = true;
+        let mut leg_p_memo = legacy_p.clone();
+        leg_p_memo.memo_status = MemoStatus::Text;
+        leg_p_memo.memo = Some("synthetic memo".to_string());
+        let leg_ok_13 = format!(
+            "{leg_hdr},memo\nregtest,120,{},sapling,0,50000,0.00050000,true,false,Insufficient information / Unverifiable,Synthetic test payment.,text,synthetic memo\n",
+            leg_p_memo.txid
+        );
+        verify_report_file(
+            &write_signed_pair(
+                "legacy_ok_13",
+                leg_meta_memo,
+                vec![leg_p_memo],
+                leg_ok_13.as_bytes(),
+            ),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("valid legacy 13-col CSV must verify");
+
+        let leg_unknown = format!("{leg_hdr},unexpected\n{leg_row},foo\n");
+        assert!(matches!(
+            verify_report_file(
+                &write_signed_pair(
+                    "legacy_unknown_col",
+                    legacy_meta.clone(),
+                    vec![legacy_p.clone()],
+                    leg_unknown.as_bytes(),
+                ),
+                VerifyOptions {
+                    expected_pubkey: Some(&pk_hex),
+                    ..Default::default()
+                },
+            ),
+            Err(ReportError::CsvMemoPolicyViolation(_))
+        ));
+
+        let leg_dup = format!("{leg_hdr},memo_status\n{leg_row},empty\n");
+        assert!(matches!(
+            verify_report_file(
+                &write_signed_pair(
+                    "legacy_dup_col",
+                    legacy_meta.clone(),
+                    vec![legacy_p.clone()],
+                    leg_dup.as_bytes(),
+                ),
+                VerifyOptions {
+                    expected_pubkey: Some(&pk_hex),
+                    ..Default::default()
+                },
+            ),
+            Err(ReportError::CsvMemoPolicyViolation(_))
+        ));
+
+        let leg_bad_status = leg_ok.replace(",empty\n", ",unknown_status\n");
+        assert!(matches!(
+            verify_report_file(
+                &write_signed_pair(
+                    "legacy_bad_status",
+                    legacy_meta,
+                    vec![legacy_p],
+                    leg_bad_status.as_bytes(),
+                ),
+                VerifyOptions {
+                    expected_pubkey: Some(&pk_hex),
+                    ..Default::default()
+                },
+            ),
+            Err(ReportError::CsvMemoPolicyViolation(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
