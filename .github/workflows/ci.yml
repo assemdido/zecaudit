@@ -72,7 +72,7 @@ jobs:
         run: cargo check --locked --all-targets
 
   verifier-check:
-    name: Verifier Static Checks
+    name: Verifier Static and Functional Checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -92,13 +92,14 @@ jobs:
           import tempfile
 
           path = pathlib.Path("verifier/verifier.html")
-          raw = path.read_bytes()
+          test_path = pathlib.Path("verifier/test_verifier.js")
+          for p in (path, test_path):
+              raw_p = p.read_bytes()
+              non_ascii_p = [b for b in raw_p if b >= 128]
+              if non_ascii_p:
+                  sys.exit(f"FAIL: {p} contains {len(non_ascii_p)} non-ASCII bytes")
 
-          non_ascii = [b for b in raw if b >= 128]
-          if non_ascii:
-              sys.exit(f"FAIL: verifier/verifier.html contains {len(non_ascii)} non-ASCII bytes")
-
-          html = raw.decode("ascii")
+          html = path.read_bytes().decode("ascii")
 
           if '<meta http-equiv="Content-Security-Policy"' not in html:
               sys.exit("FAIL: missing Content-Security-Policy meta tag")
@@ -136,13 +137,19 @@ jobs:
                       sys.exit(f"FAIL: forbidden token '{tok}' found in inline script #{idx}")
 
           node_bin = shutil.which("node")
-          if node_bin:
-              with tempfile.TemporaryDirectory() as tmpdir:
-                  for idx, script in enumerate(scripts, 1):
-                      js_path = pathlib.Path(tmpdir) / f"script_{idx}.js"
-                      js_path.write_text(script, encoding="ascii")
-                      subprocess.run([node_bin, "--check", str(js_path)], check=True)
-              print(f"OK: verifier.html passed ASCII, CSP, zero-network, token, and node --check ({len(scripts)} script block(s))")
-          else:
-              print(f"OK: verifier.html passed ASCII, CSP, zero-network, and token checks (node not available for syntax check)")
+          if not node_bin:
+              sys.exit("FAIL: node is required for verifier syntax and functional checks but was not found on PATH")
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              for idx, script in enumerate(scripts, 1):
+                  js_path = pathlib.Path(tmpdir) / f"script_{idx}.js"
+                  js_path.write_text(script, encoding="ascii")
+                  subprocess.run([node_bin, "--check", str(js_path)], check=True)
+          subprocess.run([node_bin, "--check", str(test_path)], check=True)
+          print(f"OK: verifier.html and test_verifier.js passed ASCII, CSP, zero-network, token, and node --check ({len(scripts)} script block(s))")
           PY
+
+      - name: Run verifier functional and golden-vector tests
+        run: |
+          command -v node >/dev/null 2>&1 || { echo "FAIL: node is required for verifier functional tests" >&2; exit 1; }
+          node verifier/test_verifier.js
