@@ -1093,9 +1093,32 @@ pub fn is_insecure_remote_endpoint(endpoint: &str, network: CliNetwork) -> bool 
 /// automatically for `https://` endpoints while preserving plaintext `http://` for local endpoints.
 /// Returns `(endpoint, uses_tls)`.
 pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError> {
+    if endpoint.contains('?') {
+        return Err(ScanError::InvalidEndpoint(
+            "endpoint URL must not contain query parameters or embedded tokens".to_string(),
+        ));
+    }
+    if endpoint.contains('#') {
+        return Err(ScanError::InvalidEndpoint(
+            "endpoint URL must not contain URL fragments".to_string(),
+        ));
+    }
+    if let Some((_scheme, rest)) = endpoint.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if authority.contains('@') {
+            return Err(ScanError::InvalidEndpoint(
+                "endpoint URL must not contain embedded userinfo/credentials".to_string(),
+            ));
+        }
+    }
     let parsed_uri: Uri = endpoint
         .parse()
         .map_err(|_| ScanError::InvalidEndpoint("malformed URL".to_string()))?;
+    if parsed_uri.query().is_some() {
+        return Err(ScanError::InvalidEndpoint(
+            "endpoint URL must not contain query parameters or embedded tokens".to_string(),
+        ));
+    }
     if parsed_uri
         .authority()
         .is_some_and(|auth| auth.as_str().contains('@'))
@@ -1124,7 +1147,7 @@ pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError
     };
 
     let mut grpc_endpoint = Endpoint::from_shared(endpoint.to_string())
-        .map_err(|e| ScanError::InvalidEndpoint(e.to_string()))?
+        .map_err(|_| ScanError::InvalidEndpoint("invalid gRPC endpoint URI".to_string()))?
         .connect_timeout(Duration::from_secs(GRPC_CONNECT_TIMEOUT_SECS));
 
     if uses_tls {
@@ -6425,5 +6448,61 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn issue13_endpoint_rejects_query_tokens_fragments_and_userinfo_without_leak() {
+        let cases = [
+            (
+                "https://example.com:443?token=super_secret_tok",
+                "super_secret_tok",
+            ),
+            (
+                "https://example.com:443/?api_key=my_api_secret",
+                "my_api_secret",
+            ),
+            (
+                "http://127.0.0.1:28137/grpc?auth=local_secret",
+                "local_secret",
+            ),
+            ("https://example.com:443?", ""),
+            ("https://example.com:443#frag_secret_val", "frag_secret_val"),
+            (
+                "https://user_secret:pass_secret@example.com:443",
+                "pass_secret",
+            ),
+            ("https://user_secret:pass_secret@bad host", "pass_secret"),
+            (
+                "https://example.com:443/bad host?token=malformed_secret",
+                "malformed_secret",
+            ),
+        ];
+        for (url, secret) in cases {
+            let build_err = build_grpc_endpoint(url)
+                .expect_err("endpoint with credentials, query token, or fragment must fail");
+            assert!(
+                matches!(build_err, ScanError::InvalidEndpoint(_)),
+                "unexpected error for {url}: {build_err}"
+            );
+            let build_msg = build_err.to_string();
+            if !secret.is_empty() {
+                assert!(
+                    !build_msg.contains(secret),
+                    "build_grpc_endpoint leaked secret in error: {build_msg}"
+                );
+            }
+
+            let conn_err = connect_and_validate_zaino(url, CliNetwork::Mainnet, 1, false)
+                .await
+                .expect_err("connect_and_validate_zaino must reject endpoint credentials");
+            assert!(matches!(conn_err, ScanError::InvalidEndpoint(_)));
+            let conn_msg = conn_err.to_string();
+            if !secret.is_empty() {
+                assert!(
+                    !conn_msg.contains(secret),
+                    "connect_and_validate_zaino leaked secret in error: {conn_msg}"
+                );
+            }
+        }
     }
 }

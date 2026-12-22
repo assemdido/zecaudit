@@ -2,12 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus};
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
+const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistCounts {
@@ -200,10 +203,30 @@ pub struct ReportSnapshot {
 #[derive(Debug)]
 pub enum StoreError {
     DatabaseNotFound(String),
+    NotRegularFile(String),
     CreateParentDirFailed(String),
     CreateDbFileFailed(String),
     SymlinkNotAllowed(String),
+    PermissiveDbPermissions {
+        path: String,
+        mode: u32,
+        detail: String,
+    },
+    SidecarInspectionFailed {
+        path: String,
+        detail: String,
+    },
     UncheckpointedWalReadOnly(String),
+    HotJournalReadOnly(String),
+    ImmutableFallbackDisabled {
+        path: String,
+        detail: String,
+    },
+    UnsupportedSchemaVersion {
+        found: i32,
+        max_supported: i32,
+    },
+    InvalidSchema(String),
     Sqlite(rusqlite::Error),
     AmbiguousNetwork {
         networks: Vec<String>,
@@ -273,6 +296,9 @@ impl fmt::Display for StoreError {
             StoreError::DatabaseNotFound(path) => {
                 write!(f, "SQLite database not found at '{path}'")
             }
+            StoreError::NotRegularFile(path) => {
+                write!(f, "SQLite database path '{path}' is not a regular file")
+            }
             StoreError::CreateParentDirFailed(msg) => {
                 write!(f, "failed to create parent directory for database: {msg}")
             }
@@ -288,11 +314,47 @@ impl fmt::Display for StoreError {
                     "refusing to open symlinked SQLite database or sidecar path '{path}'"
                 )
             }
+            StoreError::PermissiveDbPermissions { path, mode, detail } => {
+                write!(
+                    f,
+                    "SQLite file '{path}' has overly permissive Unix mode {mode:04o} and could not be tightened to 0600: {detail}"
+                )
+            }
+            StoreError::SidecarInspectionFailed { path, detail } => {
+                write!(
+                    f,
+                    "failed to inspect SQLite database or sidecar path '{path}': {detail}"
+                )
+            }
             StoreError::UncheckpointedWalReadOnly(path) => {
                 write!(
                     f,
                     "refusing immutable read-only fallback because non-empty WAL sidecar exists at '{path}'; open the database read-write or run a checkpoint first to avoid omitting uncheckpointed transactions"
                 )
+            }
+            StoreError::HotJournalReadOnly(path) => {
+                write!(
+                    f,
+                    "refusing immutable read-only fallback because non-empty hot rollback journal exists at '{path}'; open the database read-write to complete crash recovery first"
+                )
+            }
+            StoreError::ImmutableFallbackDisabled { path, detail } => {
+                write!(
+                    f,
+                    "failed to open SQLite database '{path}' read-only ({detail}); automatic immutable=1 fallback is disabled because it can miss concurrent or uncheckpointed writes (pass --allow-immutable-db explicitly only for static read-only filesystems)"
+                )
+            }
+            StoreError::UnsupportedSchemaVersion {
+                found,
+                max_supported,
+            } => {
+                write!(
+                    f,
+                    "unsupported SQLite schema user_version {found} (supported range: 0..={max_supported})"
+                )
+            }
+            StoreError::InvalidSchema(detail) => {
+                write!(f, "invalid SQLite database schema: {detail}")
             }
             StoreError::Sqlite(err) => write!(f, "SQLite error: {err}"),
             StoreError::AmbiguousNetwork { networks } => {
@@ -438,48 +500,223 @@ fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Rejects `path` if `symlink_metadata` identifies it as a symbolic link (including dangling links).
-fn reject_if_symlink(path: &Path) -> Result<(), StoreError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(StoreError::SymlinkNotAllowed(path.display().to_string()));
+/// Rejects `path` if `path` itself or any existing ancestor component is a symbolic link
+/// (including dangling links). Stops scanning once a component does not exist yet.
+fn reject_symlinked_path_and_parents(path: &Path) -> Result<(), StoreError> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+                continue;
+            }
+            _ => cur.push(comp.as_os_str()),
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StoreError::SymlinkNotAllowed(cur.display().to_string()));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(StoreError::SidecarInspectionFailed {
+                    path: cur.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
+        }
     }
     Ok(())
 }
 
-/// Emits a warning to `stderr` if an existing regular database or sidecar file has group or
-/// world permission bits enabled (`mode & 0o077 != 0`), without modifying existing permissions.
-#[cfg(unix)]
-fn warn_if_permissive_db_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_file()
-        && (meta.permissions().mode() & 0o077) != 0
-    {
-        eprintln!(
-            "warning: SQLite file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect audit data",
-            path.display()
-        );
+/// Rejects `path` if `symlink_metadata` identifies it as a symbolic link (including dangling links).
+/// Any metadata error other than `NotFound` fails closed with `SidecarInspectionFailed`.
+fn reject_if_symlink(path: &Path) -> Result<(), StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(StoreError::SymlinkNotAllowed(path.display().to_string()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::SidecarInspectionFailed {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        }),
     }
 }
 
-/// Prevents silent `immutable=1` read-only fallback when a symlinked or non-empty `-wal` file
-/// exists, avoiding silent omission of uncheckpointed transactions.
-fn check_uncheckpointed_wal_before_immutable(path: &Path) -> Result<(), StoreError> {
-    let wal_path = sqlite_sidecar_path(path, "-wal");
-    if let Ok(meta) = fs::symlink_metadata(&wal_path) {
-        if meta.file_type().is_symlink() {
-            return Err(StoreError::SymlinkNotAllowed(
-                wal_path.display().to_string(),
-            ));
+/// Rejects symlinks across `path`, all existing ancestor directories, and SQLite sidecar files
+/// (`-wal`, `-shm`, `-journal`).
+fn reject_db_and_sidecar_symlinks(path: &Path) -> Result<(), StoreError> {
+    reject_symlinked_path_and_parents(path)?;
+    reject_if_symlink(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sqlite_sidecar_path(path, suffix);
+        reject_if_symlink(&sidecar)?;
+    }
+    Ok(())
+}
+
+/// Inspects Unix permissions on the database and its sidecar files (`-wal`, `-shm`, `-journal`),
+/// returning warning messages for any existing regular file with group/other access bits enabled
+/// (`mode & 0o077 != 0`). Always returns an empty list on non-Unix platforms.
+pub fn check_permissive_db_files(path: &Path) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut warnings = Vec::new();
+        let mut targets = Vec::with_capacity(4);
+        targets.push(path.to_path_buf());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            targets.push(sqlite_sidecar_path(path, suffix));
         }
-        if meta.len() > 0 {
-            return Err(StoreError::UncheckpointedWalReadOnly(
-                wal_path.display().to_string(),
-            ));
+        for target in targets {
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && meta.file_type().is_file()
+                && (meta.permissions().mode() & 0o077) != 0
+            {
+                warnings.push(format!(
+                    "warning: SQLite file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect audit data",
+                    target.display()
+                ));
+            }
+        }
+        warnings
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Vec::new()
+    }
+}
+
+/// Emits warnings to `stderr` if the database or any sidecar file has overly permissive Unix
+/// permissions (`mode & 0o077 != 0`), without modifying existing permissions.
+fn warn_if_permissive_db_files(path: &Path) {
+    for warning in check_permissive_db_files(path) {
+        eprintln!("{warning}");
+    }
+}
+
+/// Tightens any existing regular SQLite database or sidecar file (`-wal`, `-shm`, `-journal`)
+/// with group/other permission bits (`mode & 0o077 != 0`) to `0600` on Unix. Fails closed on
+/// symlinks, metadata inspection failures, or permission-change failures.
+#[cfg(unix)]
+fn tighten_db_file_permissions_with_hook<F>(
+    path: &Path,
+    mut set_mode_0600: F,
+) -> Result<(), StoreError>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut targets = Vec::with_capacity(4);
+    targets.push(path.to_path_buf());
+    for suffix in ["-wal", "-shm", "-journal"] {
+        targets.push(sqlite_sidecar_path(path, suffix));
+    }
+
+    for target in targets {
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::SymlinkNotAllowed(target.display().to_string()));
+                }
+                if meta.file_type().is_file() {
+                    let mode = meta.permissions().mode();
+                    if (mode & 0o077) != 0
+                        && let Err(err) = set_mode_0600(&target)
+                    {
+                        return Err(StoreError::PermissiveDbPermissions {
+                            path: target.display().to_string(),
+                            mode: mode & 0o777,
+                            detail: err.to_string(),
+                        });
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StoreError::SidecarInspectionFailed {
+                    path: target.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
         }
     }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_db_file_permissions(path: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    tighten_db_file_permissions_with_hook(path, |p| {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600))
+    })
+}
+
+#[cfg(not(unix))]
+fn tighten_db_file_permissions(_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// Prevents `immutable=1` read-only fallback when a symlinked DB/sidecar, non-empty `-wal` file,
+/// or non-empty hot rollback `-journal` file exists.
+fn check_sidecars_before_immutable(path: &Path) -> Result<(), StoreError> {
+    reject_db_and_sidecar_symlinks(path)?;
+
+    let wal_path = sqlite_sidecar_path(path, "-wal");
+    match fs::symlink_metadata(&wal_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StoreError::SymlinkNotAllowed(
+                    wal_path.display().to_string(),
+                ));
+            }
+            if meta.len() > 0 {
+                return Err(StoreError::UncheckpointedWalReadOnly(
+                    wal_path.display().to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(StoreError::SidecarInspectionFailed {
+                path: wal_path.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+    }
+
+    let journal_path = sqlite_sidecar_path(path, "-journal");
+    match fs::symlink_metadata(&journal_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StoreError::SymlinkNotAllowed(
+                    journal_path.display().to_string(),
+                ));
+            }
+            if meta.len() > 0 {
+                return Err(StoreError::HotJournalReadOnly(
+                    journal_path.display().to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(StoreError::SidecarInspectionFailed {
+                path: journal_path.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+    }
+
     Ok(())
 }
 
@@ -525,16 +762,32 @@ pub struct AuditStore {
 }
 
 impl AuditStore {
-    /// Opens (or creates) a local SQLite audit database at `path` and initializes schema.
+    /// Opens (or creates) a local SQLite audit database at `path` and initializes/migrates schema.
     /// On Unix, newly created database files are pre-created atomically with `0600` permissions
-    /// before SQLite opens them so no umask exposure window exists.
+    /// before SQLite opens them so no umask exposure window exists, and existing permissive
+    /// DB/sidecar files (`mode & 0o077 != 0`) are tightened to `0600` (failing closed if tightening
+    /// fails).
     /// Viewing keys (UIVK/UFVK) are never stored in the database.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let wal_path = sqlite_sidecar_path(path, "-wal");
-        let shm_path = sqlite_sidecar_path(path, "-shm");
-        reject_if_symlink(path)?;
-        reject_if_symlink(&wal_path)?;
-        reject_if_symlink(&shm_path)?;
+        reject_db_and_sidecar_symlinks(path)?;
+
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::SymlinkNotAllowed(path.display().to_string()));
+                }
+                if !meta.is_file() {
+                    return Err(StoreError::NotRegularFile(path.display().to_string()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StoreError::SidecarInspectionFailed {
+                    path: path.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
+        }
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -544,37 +797,94 @@ impl AuditStore {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-            {
-                Ok(_file) => {}
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true).mode(0o600);
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+            ))]
+            opts.custom_flags(0o400000); // O_NOFOLLOW
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            opts.custom_flags(0o100000); // O_NOFOLLOW
+            #[cfg(target_os = "macos")]
+            opts.custom_flags(0x0100); // O_NOFOLLOW
+            match opts.open(path) {
+                Ok(file) => {
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(path);
+                        return Err(StoreError::CreateDbFileFailed(err.to_string()));
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(StoreError::CreateDbFileFailed(e.to_string())),
             }
         }
+        tighten_db_file_permissions(path)?;
         let conn = Connection::open(path)?;
         let mut store = Self { conn };
         store.init_schema()?;
-        #[cfg(unix)]
-        {
-            warn_if_permissive_db_file(path);
-            warn_if_permissive_db_file(&wal_path);
-            warn_if_permissive_db_file(&shm_path);
-        }
+        tighten_db_file_permissions(path)?;
         Ok(store)
     }
 
     /// Opens an existing local SQLite audit database strictly in read-only mode
-    /// (`SQLITE_OPEN_READ_ONLY`), supporting `0444` read-only database files without
-    /// attempting schema writes or WAL sidecar creation.
+    /// (`SQLITE_OPEN_READ_ONLY`) without automatic `immutable=1` fallback.
+    #[cfg(test)]
     pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            return Err(StoreError::DatabaseNotFound(path.display().to_string()));
+        Self::open_read_only_inner(path, false, DEFAULT_BUSY_TIMEOUT_MS)
+    }
+
+    /// Opens an existing local SQLite audit database in read-only mode (`SQLITE_OPEN_READ_ONLY`),
+    /// allowing `immutable=1` URI fallback only when `allow_immutable_fallback` is explicitly
+    /// `true`, the failure is not `DatabaseBusy`/`DatabaseLocked`, and no symlink, non-empty
+    /// `-wal`, or hot rollback `-journal` sidecar is present.
+    pub fn open_read_only_with_options(
+        path: &Path,
+        allow_immutable_fallback: bool,
+    ) -> Result<Self, StoreError> {
+        Self::open_read_only_inner(path, allow_immutable_fallback, DEFAULT_BUSY_TIMEOUT_MS)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_read_only_with_timeout(
+        path: &Path,
+        allow_immutable_fallback: bool,
+        busy_timeout_ms: u64,
+    ) -> Result<Self, StoreError> {
+        Self::open_read_only_inner(path, allow_immutable_fallback, busy_timeout_ms)
+    }
+
+    fn open_read_only_inner(
+        path: &Path,
+        allow_immutable_fallback: bool,
+        busy_timeout_ms: u64,
+    ) -> Result<Self, StoreError> {
+        reject_db_and_sidecar_symlinks(path)?;
+
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::SymlinkNotAllowed(path.display().to_string()));
+                }
+                if !meta.is_file() {
+                    return Err(StoreError::NotRegularFile(path.display().to_string()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::DatabaseNotFound(path.display().to_string()));
+            }
+            Err(err) => {
+                return Err(StoreError::SidecarInspectionFailed {
+                    path: path.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
         }
+
+        warn_if_permissive_db_files(path);
+
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let is_busy_or_locked = |err: &rusqlite::Error| {
             matches!(
@@ -586,10 +896,10 @@ impl AuditStore {
                     )
             )
         };
+        let timeout = Duration::from_millis(busy_timeout_ms);
         let conn = match Connection::open_with_flags(path, flags) {
             Ok(c) => {
-                c.busy_timeout(Duration::from_millis(5000))?;
-                // Probe readability (a WAL-mode DB on a read-only filesystem may need immutable=1).
+                c.busy_timeout(timeout)?;
                 match c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
                     r.get::<_, i64>(0)
                 }) {
@@ -597,24 +907,43 @@ impl AuditStore {
                     Err(err) if is_busy_or_locked(&err) => {
                         return Err(StoreError::Sqlite(err));
                     }
-                    Err(_) => {
-                        check_uncheckpointed_wal_before_immutable(path)?;
+                    Err(err) => {
+                        if !allow_immutable_fallback {
+                            return Err(StoreError::ImmutableFallbackDisabled {
+                                path: path.display().to_string(),
+                                detail: err.to_string(),
+                            });
+                        }
+                        check_sidecars_before_immutable(path)?;
                         let uri =
                             format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
-                        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+                        let imm_conn =
+                            Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?;
+                        imm_conn.busy_timeout(timeout)?;
+                        imm_conn
                     }
                 }
             }
             Err(err) if is_busy_or_locked(&err) => {
                 return Err(StoreError::Sqlite(err));
             }
-            Err(_) => {
-                check_uncheckpointed_wal_before_immutable(path)?;
+            Err(err) => {
+                if !allow_immutable_fallback {
+                    return Err(StoreError::ImmutableFallbackDisabled {
+                        path: path.display().to_string(),
+                        detail: err.to_string(),
+                    });
+                }
+                check_sidecars_before_immutable(path)?;
                 let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
-                Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+                let imm_conn =
+                    Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?;
+                imm_conn.busy_timeout(timeout)?;
+                imm_conn
             }
         };
-        conn.busy_timeout(Duration::from_millis(5000))?;
+
+        validate_read_only_schema(&conn)?;
         Ok(Self { conn })
     }
 
@@ -627,162 +956,39 @@ impl AuditStore {
     }
 
     fn init_schema(&mut self) -> Result<(), StoreError> {
+        // Set busy_timeout BEFORE WAL activation or write locks so concurrent opens wait cleanly.
+        self.conn
+            .busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS))?;
         self.conn.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
             PRAGMA secure_delete = ON;
-
-            CREATE TABLE IF NOT EXISTS scan_runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                network TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                start_height INTEGER NOT NULL,
-                end_height INTEGER NOT NULL,
-                end_block_hash TEXT NOT NULL DEFAULT '',
-                transparent_gap_limit INTEGER NOT NULL,
-                detected_count INTEGER NOT NULL,
-                newly_inserted INTEGER NOT NULL,
-                already_recorded INTEGER NOT NULL,
-                scanned_at_unix INTEGER NOT NULL,
-                allow_missing_prev_hash INTEGER,
-                missing_prev_hash_blocks INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS donations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                network TEXT NOT NULL,
-                txid TEXT NOT NULL,
-                pool TEXT NOT NULL,
-                output_index INTEGER NOT NULL,
-                amount_zat INTEGER NOT NULL,
-                block_height INTEGER NOT NULL,
-                detected INTEGER NOT NULL,
-                sender_identified INTEGER NOT NULL,
-                classification TEXT NOT NULL,
-                limitations TEXT NOT NULL,
-                memo_status TEXT NOT NULL DEFAULT 'not_fetched',
-                memo_text TEXT,
-                first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
-                UNIQUE(network, txid, pool, output_index)
-            );
-
-            CREATE TABLE IF NOT EXISTS network_state (
-                network TEXT PRIMARY KEY,
-                pending_rollback_height INTEGER,
-                max_used_transparent_index INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS block_checkpoints (
-                network TEXT NOT NULL,
-                height INTEGER NOT NULL,
-                block_hash TEXT NOT NULL,
-                PRIMARY KEY (network, height)
-            );
+            PRAGMA journal_mode = WAL;
             ",
         )?;
-        self.migrate_scan_runs_end_block_hash()?;
-        self.migrate_scan_runs_prev_hash_override()?;
-        self.migrate_donations_memo_columns()?;
-        Ok(())
-    }
 
-    /// Safely migrates existing databases created before `allow_missing_prev_hash` and
-    /// `missing_prev_hash_blocks` were introduced. Existing rows remain `NULL` ("not recorded").
-    fn migrate_scan_runs_prev_hash_override(&mut self) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare("PRAGMA table_info(scan_runs)")?;
-        let mut rows = stmt.query([])?;
-        let mut has_allow_col = false;
-        let mut has_blocks_col = false;
-        while let Some(row) = rows.next()? {
-            let col_name: String = row.get(1)?;
-            if col_name == "allow_missing_prev_hash" {
-                has_allow_col = true;
-            } else if col_name == "missing_prev_hash_blocks" {
-                has_blocks_col = true;
-            }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let user_version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !(0..=CURRENT_SCHEMA_VERSION).contains(&user_version) {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: user_version,
+                max_supported: CURRENT_SCHEMA_VERSION,
+            });
         }
-        drop(rows);
-        drop(stmt);
 
-        if !has_allow_col || !has_blocks_col {
-            let tx = self.conn.transaction()?;
-            if !has_allow_col {
-                tx.execute(
-                    "ALTER TABLE scan_runs ADD COLUMN allow_missing_prev_hash INTEGER",
-                    [],
-                )?;
-            }
-            if !has_blocks_col {
-                tx.execute(
-                    "ALTER TABLE scan_runs ADD COLUMN missing_prev_hash_blocks INTEGER",
-                    [],
-                )?;
-            }
-            tx.commit()?;
+        let tables = list_user_tables(&tx)?;
+        if user_version == 0 && tables.is_empty() {
+            create_current_schema(&tx)?;
+            set_user_version(&tx, CURRENT_SCHEMA_VERSION)?;
+        } else {
+            validate_pre_migration_schema(&tx, &tables, user_version)?;
+            run_numbered_migrations(&tx, &tables, user_version)?;
         }
-        Ok(())
-    }
 
-    /// Safely migrates existing databases created before `end_block_hash` was introduced.
-    fn migrate_scan_runs_end_block_hash(&self) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare("PRAGMA table_info(scan_runs)")?;
-        let mut rows = stmt.query([])?;
-        let mut has_end_block_hash = false;
-        while let Some(row) = rows.next()? {
-            let col_name: String = row.get(1)?;
-            if col_name == "end_block_hash" {
-                has_end_block_hash = true;
-                break;
-            }
-        }
-        drop(rows);
-        drop(stmt);
-
-        if !has_end_block_hash {
-            self.conn.execute(
-                "ALTER TABLE scan_runs ADD COLUMN end_block_hash TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Safely migrates existing databases created before `memo_status` and `memo_text` existed.
-    fn migrate_donations_memo_columns(&mut self) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare("PRAGMA table_info(donations)")?;
-        let mut rows = stmt.query([])?;
-        let mut has_memo_status = false;
-        let mut has_memo_text = false;
-        while let Some(row) = rows.next()? {
-            let col_name: String = row.get(1)?;
-            if col_name == "memo_status" {
-                has_memo_status = true;
-            } else if col_name == "memo_text" {
-                has_memo_text = true;
-            }
-        }
-        drop(rows);
-        drop(stmt);
-
-        if !has_memo_status || !has_memo_text {
-            let tx = self.conn.transaction()?;
-            if !has_memo_status {
-                tx.execute(
-                    "ALTER TABLE donations ADD COLUMN memo_status TEXT NOT NULL DEFAULT 'not_fetched'",
-                    [],
-                )?;
-                tx.execute(
-                    "UPDATE donations SET memo_status = 'not_applicable' WHERE pool = 'transparent'",
-                    [],
-                )?;
-            }
-            if !has_memo_text {
-                tx.execute("ALTER TABLE donations ADD COLUMN memo_text TEXT", [])?;
-            }
-            tx.commit()?;
-        }
+        validate_post_migration_schema(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2263,6 +2469,571 @@ fn pool_from_str(pool: &str) -> Result<DetectedPool, StoreError> {
     }
 }
 
+const KNOWN_TABLES: &[&str] = &[
+    "scan_runs",
+    "donations",
+    "network_state",
+    "block_checkpoints",
+];
+
+const SCAN_RUNS_V1_COLS: &[&str] = &[
+    "id",
+    "network",
+    "endpoint",
+    "start_height",
+    "end_height",
+    "transparent_gap_limit",
+    "detected_count",
+    "newly_inserted",
+    "already_recorded",
+    "scanned_at_unix",
+];
+const SCAN_RUNS_ALL_COLS: &[&str] = &[
+    "id",
+    "network",
+    "endpoint",
+    "start_height",
+    "end_height",
+    "end_block_hash",
+    "transparent_gap_limit",
+    "detected_count",
+    "newly_inserted",
+    "already_recorded",
+    "scanned_at_unix",
+    "allow_missing_prev_hash",
+    "missing_prev_hash_blocks",
+];
+
+const DONATIONS_V1_COLS: &[&str] = &[
+    "id",
+    "network",
+    "txid",
+    "pool",
+    "output_index",
+    "amount_zat",
+    "block_height",
+    "detected",
+    "sender_identified",
+    "classification",
+    "limitations",
+    "first_seen_run_id",
+];
+const DONATIONS_ALL_COLS: &[&str] = &[
+    "id",
+    "network",
+    "txid",
+    "pool",
+    "output_index",
+    "amount_zat",
+    "block_height",
+    "detected",
+    "sender_identified",
+    "classification",
+    "limitations",
+    "memo_status",
+    "memo_text",
+    "first_seen_run_id",
+];
+
+const NETWORK_STATE_COLS: &[&str] = &[
+    "network",
+    "pending_rollback_height",
+    "max_used_transparent_index",
+];
+const BLOCK_CHECKPOINTS_COLS: &[&str] = &["network", "height", "block_hash"];
+
+const CREATE_NETWORK_STATE_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS network_state (
+        network TEXT PRIMARY KEY,
+        pending_rollback_height INTEGER,
+        max_used_transparent_index INTEGER
+    );
+";
+
+const CREATE_BLOCK_CHECKPOINTS_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS block_checkpoints (
+        network TEXT NOT NULL,
+        height INTEGER NOT NULL,
+        block_hash TEXT NOT NULL,
+        PRIMARY KEY (network, height)
+    );
+";
+
+fn set_user_version(conn: &Connection, version: i32) -> Result<(), StoreError> {
+    conn.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+    Ok(())
+}
+
+fn quote_sqlite_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn create_current_schema(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS scan_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            network TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            start_height INTEGER NOT NULL,
+            end_height INTEGER NOT NULL,
+            end_block_hash TEXT NOT NULL DEFAULT '',
+            transparent_gap_limit INTEGER NOT NULL,
+            detected_count INTEGER NOT NULL,
+            newly_inserted INTEGER NOT NULL,
+            already_recorded INTEGER NOT NULL,
+            scanned_at_unix INTEGER NOT NULL,
+            allow_missing_prev_hash INTEGER,
+            missing_prev_hash_blocks INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS donations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            network TEXT NOT NULL,
+            txid TEXT NOT NULL,
+            pool TEXT NOT NULL,
+            output_index INTEGER NOT NULL,
+            amount_zat INTEGER NOT NULL,
+            block_height INTEGER NOT NULL,
+            detected INTEGER NOT NULL,
+            sender_identified INTEGER NOT NULL,
+            classification TEXT NOT NULL,
+            limitations TEXT NOT NULL,
+            memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+            memo_text TEXT,
+            first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+            UNIQUE(network, txid, pool, output_index)
+        );
+        ",
+    )?;
+    conn.execute_batch(CREATE_NETWORK_STATE_SQL)?;
+    conn.execute_batch(CREATE_BLOCK_CHECKPOINTS_SQL)?;
+    Ok(())
+}
+
+fn list_user_tables(conn: &Connection) -> Result<BTreeSet<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut tables = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        tables.insert(row.get::<_, String>(0)?);
+    }
+    Ok(tables)
+}
+
+struct TableInfo {
+    columns: BTreeSet<String>,
+    pk_columns: BTreeSet<String>,
+}
+
+fn table_info(conn: &Connection, table: &str) -> Result<TableInfo, StoreError> {
+    let pragma = format!("PRAGMA table_info({})", quote_sqlite_ident(table));
+    let mut stmt = conn.prepare(&pragma)?;
+    let mut rows = stmt.query([])?;
+    let mut columns = BTreeSet::new();
+    let mut pk_columns = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        let pk: i64 = row.get(5)?;
+        if pk > 0 {
+            pk_columns.insert(name.clone());
+        }
+        columns.insert(name);
+    }
+    Ok(TableInfo {
+        columns,
+        pk_columns,
+    })
+}
+
+fn ensure_known_columns(
+    table: &str,
+    actual: &BTreeSet<String>,
+    allowed: &[&str],
+) -> Result<(), StoreError> {
+    for col in actual {
+        if !allowed.contains(&col.as_str()) {
+            return Err(StoreError::InvalidSchema(format!(
+                "table '{table}' contains unexpected column '{col}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_required_columns(
+    table: &str,
+    actual: &BTreeSet<String>,
+    required: &[&str],
+) -> Result<(), StoreError> {
+    for col in required {
+        if !actual.contains(*col) {
+            return Err(StoreError::InvalidSchema(format!(
+                "table '{table}' is missing required column '{col}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_primary_key(
+    table: &str,
+    actual_pk: &BTreeSet<String>,
+    expected: &[&str],
+) -> Result<(), StoreError> {
+    let expected_set: BTreeSet<String> = expected.iter().map(|s| s.to_string()).collect();
+    if actual_pk != &expected_set {
+        return Err(StoreError::InvalidSchema(format!(
+            "table '{table}' has invalid primary key (expected ({}))",
+            expected.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn donations_has_required_unique_constraint(conn: &Connection) -> Result<bool, StoreError> {
+    let required: BTreeSet<String> = ["network", "txid", "pool", "output_index"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let mut list_stmt = conn.prepare("PRAGMA index_list(donations)")?;
+    let mut rows = list_stmt.query([])?;
+    let mut candidate_indexes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        let unique: i64 = row.get(2)?;
+        let partial: i64 = row.get(4)?;
+        if unique == 1 && partial == 0 {
+            candidate_indexes.push(name);
+        }
+    }
+    drop(rows);
+    drop(list_stmt);
+
+    for index_name in candidate_indexes {
+        let pragma = format!("PRAGMA index_info({})", quote_sqlite_ident(&index_name));
+        let mut info_stmt = conn.prepare(&pragma)?;
+        let mut info_rows = info_stmt.query([])?;
+        let mut cols = BTreeSet::new();
+        let mut valid = true;
+        while let Some(row) = info_rows.next()? {
+            let col_name: Option<String> = row.get(2)?;
+            match col_name {
+                Some(name) => {
+                    cols.insert(name);
+                }
+                None => {
+                    valid = false;
+                }
+            }
+        }
+        if valid && cols == required {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn donations_has_required_fk(conn: &Connection) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_list(donations)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let target_table: String = row.get(2)?;
+        let from_col: String = row.get(3)?;
+        let to_col: Option<String> = row.get(4)?;
+        if target_table == "scan_runs"
+            && from_col == "first_seen_run_id"
+            && to_col.as_deref() == Some("id")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_foreign_key_integrity(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = stmt.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        let parent: String = row.get(2)?;
+        return Err(StoreError::InvalidSchema(format!(
+            "foreign key violation detected in table '{table}' referencing '{parent}'"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_only_known_tables(tables: &BTreeSet<String>) -> Result<(), StoreError> {
+    if tables.is_empty() {
+        return Err(StoreError::InvalidSchema(
+            "database contains no ZecAudit tables".to_string(),
+        ));
+    }
+    for name in tables {
+        if !KNOWN_TABLES.contains(&name.as_str()) {
+            return Err(StoreError::InvalidSchema(format!(
+                "unexpected foreign table '{name}' found in database"
+            )));
+        }
+    }
+    for req in ["scan_runs", "donations"] {
+        if !tables.contains(req) {
+            return Err(StoreError::InvalidSchema(format!(
+                "database is missing required table '{req}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_common_constraints(
+    conn: &Connection,
+    tables: &BTreeSet<String>,
+) -> Result<(), StoreError> {
+    ensure_only_known_tables(tables)?;
+
+    let scan_info = table_info(conn, "scan_runs")?;
+    ensure_known_columns("scan_runs", &scan_info.columns, SCAN_RUNS_ALL_COLS)?;
+    ensure_required_columns("scan_runs", &scan_info.columns, SCAN_RUNS_V1_COLS)?;
+    ensure_primary_key("scan_runs", &scan_info.pk_columns, &["id"])?;
+
+    let has_allow = scan_info.columns.contains("allow_missing_prev_hash");
+    let has_blocks = scan_info.columns.contains("missing_prev_hash_blocks");
+    if has_allow != has_blocks {
+        return Err(StoreError::InvalidSchema(
+            "table 'scan_runs' has only one of allow_missing_prev_hash or missing_prev_hash_blocks (partially migrated schema)"
+                .to_string(),
+        ));
+    }
+
+    let don_info = table_info(conn, "donations")?;
+    ensure_known_columns("donations", &don_info.columns, DONATIONS_ALL_COLS)?;
+    ensure_required_columns("donations", &don_info.columns, DONATIONS_V1_COLS)?;
+    ensure_primary_key("donations", &don_info.pk_columns, &["id"])?;
+
+    let has_memo_status = don_info.columns.contains("memo_status");
+    let has_memo_text = don_info.columns.contains("memo_text");
+    if has_memo_status != has_memo_text {
+        return Err(StoreError::InvalidSchema(
+            "table 'donations' has only one of memo_status or memo_text (partially migrated schema)"
+                .to_string(),
+        ));
+    }
+
+    if !donations_has_required_unique_constraint(conn)? {
+        return Err(StoreError::InvalidSchema(
+            "table 'donations' is missing required non-partial UNIQUE(network, txid, pool, output_index) constraint; refusing to open unguarded legacy database"
+                .to_string(),
+        ));
+    }
+    if !donations_has_required_fk(conn)? {
+        return Err(StoreError::InvalidSchema(
+            "table 'donations' is missing required foreign key first_seen_run_id REFERENCES scan_runs(id)"
+                .to_string(),
+        ));
+    }
+
+    if tables.contains("network_state") {
+        let ns_info = table_info(conn, "network_state")?;
+        ensure_known_columns("network_state", &ns_info.columns, NETWORK_STATE_COLS)?;
+        ensure_required_columns("network_state", &ns_info.columns, NETWORK_STATE_COLS)?;
+        ensure_primary_key("network_state", &ns_info.pk_columns, &["network"])?;
+    }
+
+    if tables.contains("block_checkpoints") {
+        let cp_info = table_info(conn, "block_checkpoints")?;
+        ensure_known_columns(
+            "block_checkpoints",
+            &cp_info.columns,
+            BLOCK_CHECKPOINTS_COLS,
+        )?;
+        ensure_required_columns(
+            "block_checkpoints",
+            &cp_info.columns,
+            BLOCK_CHECKPOINTS_COLS,
+        )?;
+        ensure_primary_key(
+            "block_checkpoints",
+            &cp_info.pk_columns,
+            &["network", "height"],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn validate_claimed_user_version(
+    conn: &Connection,
+    tables: &BTreeSet<String>,
+    user_version: i32,
+) -> Result<(), StoreError> {
+    if user_version >= 2 {
+        let scan_info = table_info(conn, "scan_runs")?;
+        ensure_required_columns("scan_runs", &scan_info.columns, &["end_block_hash"])?;
+    }
+    if user_version >= 3 {
+        let don_info = table_info(conn, "donations")?;
+        ensure_required_columns(
+            "donations",
+            &don_info.columns,
+            &["memo_status", "memo_text"],
+        )?;
+    }
+    if user_version >= 4 {
+        for table in ["network_state", "block_checkpoints"] {
+            if !tables.contains(table) {
+                return Err(StoreError::InvalidSchema(format!(
+                    "schema user_version {user_version} requires table '{table}'"
+                )));
+            }
+        }
+    }
+    if user_version >= 5 {
+        let scan_info = table_info(conn, "scan_runs")?;
+        ensure_required_columns(
+            "scan_runs",
+            &scan_info.columns,
+            &["allow_missing_prev_hash", "missing_prev_hash_blocks"],
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_pre_migration_schema(
+    conn: &Connection,
+    tables: &BTreeSet<String>,
+    user_version: i32,
+) -> Result<(), StoreError> {
+    validate_common_constraints(conn, tables)?;
+    if user_version >= 1 {
+        validate_claimed_user_version(conn, tables, user_version)?;
+    }
+    Ok(())
+}
+
+fn run_numbered_migrations(
+    conn: &Connection,
+    tables: &BTreeSet<String>,
+    user_version: i32,
+) -> Result<(), StoreError> {
+    let scan_info = table_info(conn, "scan_runs")?;
+    let don_info = table_info(conn, "donations")?;
+
+    // Migration 2: add scan_runs.end_block_hash (introduced after v1).
+    let has_end_block_hash = scan_info.columns.contains("end_block_hash");
+    if !has_end_block_hash || user_version < 2 {
+        if !has_end_block_hash {
+            conn.execute(
+                "ALTER TABLE scan_runs ADD COLUMN end_block_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        set_user_version(conn, 2)?;
+    }
+
+    // Migration 3: add donations.memo_status and donations.memo_text with backfill.
+    let has_memo_status = don_info.columns.contains("memo_status");
+    let has_memo_text = don_info.columns.contains("memo_text");
+    if !has_memo_status || !has_memo_text || user_version < 3 {
+        if !has_memo_status {
+            conn.execute(
+                "ALTER TABLE donations ADD COLUMN memo_status TEXT NOT NULL DEFAULT 'not_fetched'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE donations SET memo_status = 'not_applicable' WHERE pool = 'transparent'",
+                [],
+            )?;
+        }
+        if !has_memo_text {
+            conn.execute("ALTER TABLE donations ADD COLUMN memo_text TEXT", [])?;
+        }
+        set_user_version(conn, 3)?;
+    }
+
+    // Migration 4: create network_state and block_checkpoints tables.
+    let has_network_state = tables.contains("network_state");
+    let has_block_checkpoints = tables.contains("block_checkpoints");
+    if !has_network_state || !has_block_checkpoints || user_version < 4 {
+        conn.execute_batch(CREATE_NETWORK_STATE_SQL)?;
+        conn.execute_batch(CREATE_BLOCK_CHECKPOINTS_SQL)?;
+        set_user_version(conn, 4)?;
+    }
+
+    // Migration 5: add scan_runs.allow_missing_prev_hash and scan_runs.missing_prev_hash_blocks.
+    // Existing rows remain NULL ("not recorded").
+    let has_allow_col = scan_info.columns.contains("allow_missing_prev_hash");
+    let has_blocks_col = scan_info.columns.contains("missing_prev_hash_blocks");
+    if !has_allow_col || !has_blocks_col || user_version < 5 {
+        if !has_allow_col {
+            conn.execute(
+                "ALTER TABLE scan_runs ADD COLUMN allow_missing_prev_hash INTEGER",
+                [],
+            )?;
+        }
+        if !has_blocks_col {
+            conn.execute(
+                "ALTER TABLE scan_runs ADD COLUMN missing_prev_hash_blocks INTEGER",
+                [],
+            )?;
+        }
+        set_user_version(conn, CURRENT_SCHEMA_VERSION)?;
+    }
+
+    Ok(())
+}
+
+fn validate_post_migration_schema(conn: &Connection) -> Result<(), StoreError> {
+    let tables = list_user_tables(conn)?;
+    validate_common_constraints(conn, &tables)?;
+    validate_claimed_user_version(conn, &tables, CURRENT_SCHEMA_VERSION)?;
+    let uv: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if uv != CURRENT_SCHEMA_VERSION {
+        return Err(StoreError::InvalidSchema(format!(
+            "expected schema user_version {CURRENT_SCHEMA_VERSION} after migration, found {uv}"
+        )));
+    }
+    check_foreign_key_integrity(conn)?;
+    Ok(())
+}
+
+fn validate_read_only_schema(conn: &Connection) -> Result<(), StoreError> {
+    let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(0..=CURRENT_SCHEMA_VERSION).contains(&user_version) {
+        return Err(StoreError::UnsupportedSchemaVersion {
+            found: user_version,
+            max_supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    let tables = list_user_tables(conn)?;
+    validate_common_constraints(conn, &tables)?;
+    if user_version >= 1 {
+        validate_claimed_user_version(conn, &tables, user_version)?;
+    }
+
+    let scan_info = table_info(conn, "scan_runs")?;
+    if !scan_info.columns.contains("end_block_hash") {
+        return Err(StoreError::InvalidSchema(
+            "legacy database is missing scan_runs.end_block_hash; open the database read-write first to run migrations"
+                .to_string(),
+        ));
+    }
+    let don_info = table_info(conn, "donations")?;
+    if !don_info.columns.contains("memo_status") || !don_info.columns.contains("memo_text") {
+        return Err(StoreError::InvalidSchema(
+            "legacy database is missing donations.memo_status/memo_text; open the database read-write first to run migrations"
+                .to_string(),
+        ));
+    }
+    check_foreign_key_integrity(conn)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2326,7 +3097,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn f7_open_read_only_rejects_uncheckpointed_wal_before_immutable_fallback() {
+    fn issue21_open_read_only_rejects_uncheckpointed_wal_before_immutable_fallback() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_store_test_dir("wal_guard");
@@ -2342,9 +3113,17 @@ mod tests {
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).expect("chmod db 0444");
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).expect("chmod dir 0555");
 
-        let err = AuditStore::open_read_only(&db_path)
+        let err_default = AuditStore::open_read_only(&db_path)
             .err()
-            .expect("non-empty -wal must block silent immutable=1 fallback");
+            .expect("open_read_only without opt-in must refuse automatic immutable=1 fallback");
+        assert!(matches!(
+            err_default,
+            StoreError::ImmutableFallbackDisabled { .. }
+        ));
+
+        let err = AuditStore::open_read_only_with_options(&db_path, true)
+            .err()
+            .expect("non-empty -wal must block immutable=1 fallback even with explicit opt-in");
         assert!(matches!(err, StoreError::UncheckpointedWalReadOnly(_)));
 
         // Restore permissions so temp directory cleanup succeeds.
@@ -3626,5 +4405,735 @@ mod tests {
             compute_effective_transparent_gap_limit("regtest", &[]).unwrap(),
             None
         );
+    }
+
+    fn seed_v1_schema(conn: &Connection) {
+        conn.execute_batch(
+            "
+            CREATE TABLE scan_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                start_height INTEGER NOT NULL,
+                end_height INTEGER NOT NULL,
+                transparent_gap_limit INTEGER NOT NULL,
+                detected_count INTEGER NOT NULL,
+                newly_inserted INTEGER NOT NULL,
+                already_recorded INTEGER NOT NULL,
+                scanned_at_unix INTEGER NOT NULL
+            );
+            CREATE TABLE donations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network TEXT NOT NULL,
+                txid TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                output_index INTEGER NOT NULL,
+                amount_zat INTEGER NOT NULL,
+                block_height INTEGER NOT NULL,
+                detected INTEGER NOT NULL,
+                sender_identified INTEGER NOT NULL,
+                classification TEXT NOT NULL,
+                limitations TEXT NOT NULL,
+                first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                UNIQUE(network, txid, pool, output_index)
+            );
+            INSERT INTO scan_runs (
+                network, endpoint, start_height, end_height,
+                transparent_gap_limit, detected_count, newly_inserted, already_recorded,
+                scanned_at_unix
+            ) VALUES ('regtest', 'http://127.0.0.1:28137', 1, 20, 20, 2, 2, 0, 1700000000);
+            INSERT INTO donations (
+                network, txid, pool, output_index, amount_zat, block_height,
+                detected, sender_identified, classification, limitations, first_seen_run_id
+            ) VALUES
+                ('regtest', 'aa', 'transparent', 0, 1000, 5, 1, 0, 'Insufficient information / Unverifiable', 'none', 1),
+                ('regtest', 'bb', 'sapling', 0, 2000, 6, 1, 0, 'Insufficient information / Unverifiable', 'none', 1);
+            ",
+        )
+        .expect("seed v1 schema");
+    }
+
+    #[test]
+    fn issue2_locked_db_fails_without_immutable_fallback() {
+        let dir = temp_store_test_dir("ro_locked");
+        let db_path = dir.join("locked.db");
+        let mut store = AuditStore::open(&db_path).expect("create db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"aa".repeat(32),
+                20,
+                &[],
+            )
+            .expect("record scan run");
+        drop(store);
+
+        let lock_conn = Connection::open(&db_path).expect("open lock conn");
+        lock_conn
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE scan_runs SET detected_count = 0;")
+            .expect("acquire exclusive lock");
+
+        for allow_immutable in [false, true] {
+            let err = AuditStore::open_read_only_with_timeout(&db_path, allow_immutable, 100)
+                .err()
+                .expect("locked DB must fail closed and never fall back to immutable=1");
+            assert!(
+                matches!(
+                    err,
+                    StoreError::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+                        if matches!(
+                            f.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                ),
+                "expected busy/locked error (allow_immutable={allow_immutable}), got: {err}"
+            );
+        }
+
+        lock_conn.execute_batch("ROLLBACK;").ok();
+        drop(lock_conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue2_busy_timeout_waits_before_probe_and_succeeds() {
+        let dir = temp_store_test_dir("ro_busy_wait");
+        let db_path = dir.join("busy_wait.db");
+        let mut store = AuditStore::open(&db_path).expect("create db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"bb".repeat(32),
+                20,
+                &[],
+            )
+            .expect("record scan run");
+        drop(store);
+
+        let lock_path = db_path.clone();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_bg = std::sync::Arc::clone(&ready);
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&lock_path).expect("open holder");
+            conn.execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE scan_runs SET detected_count = 0;",
+            )
+            .expect("lock db");
+            ready_bg.wait();
+            std::thread::sleep(Duration::from_millis(200));
+            conn.execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
+                .expect("unlock db");
+            drop(conn);
+        });
+
+        ready.wait();
+        let ro = AuditStore::open_read_only(&db_path).expect(
+            "open_read_only must set busy_timeout before probing and wait for lock release",
+        );
+        let timeout_ms: i64 = ro
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("query busy_timeout");
+        assert_eq!(timeout_ms, DEFAULT_BUSY_TIMEOUT_MS as i64);
+        assert_eq!(ro.scan_run_count().unwrap(), 1);
+        drop(ro);
+        holder.join().expect("join lock holder");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue2_requires_explicit_opt_in_for_immutable_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_store_test_dir("ro_opt_in");
+        let sub = dir.join("static_ro");
+        fs::create_dir_all(&sub).expect("create subdir");
+        let db_path = sub.join("audit.db");
+        let store = AuditStore::open(&db_path).expect("create db");
+        drop(store);
+
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = AuditStore::open_read_only(&db_path)
+            .err()
+            .expect("default open_read_only must refuse immutable=1 fallback");
+        assert!(matches!(err, StoreError::ImmutableFallbackDisabled { .. }));
+
+        let ro = AuditStore::open_read_only_with_options(&db_path, true)
+            .expect("explicit opt-in must permit immutable=1 fallback on static read-only dir");
+        assert_eq!(ro.scan_run_count().unwrap(), 0);
+        drop(ro);
+
+        let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue2_refuses_immutable_fallback_on_hot_journal_and_wal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_store_test_dir("ro_hot_journal");
+        let sub = dir.join("static_ro");
+        fs::create_dir_all(&sub).expect("create subdir");
+        let db_path = sub.join("audit.db");
+        let store = AuditStore::open(&db_path).expect("create db");
+        drop(store);
+
+        let journal_path = sqlite_sidecar_path(&db_path, "-journal");
+        fs::write(&journal_path, b"hot-rollback-journal-bytes").expect("seed hot journal");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err_default = AuditStore::open_read_only(&db_path)
+            .err()
+            .expect("default open_read_only must refuse immutable fallback");
+        assert!(matches!(
+            err_default,
+            StoreError::ImmutableFallbackDisabled { .. }
+        ));
+
+        let err_journal = AuditStore::open_read_only_with_options(&db_path, true)
+            .err()
+            .expect("hot -journal must block immutable=1 fallback even with explicit opt-in");
+        assert!(matches!(err_journal, StoreError::HotJournalReadOnly(_)));
+
+        // Replace hot journal with non-empty WAL and confirm refusal persists.
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_file(&journal_path);
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        fs::write(&wal_path, b"uncheckpointed-wal-bytes").expect("seed wal");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err_wal = AuditStore::open_read_only_with_options(&db_path, true)
+            .err()
+            .expect("non-empty -wal must block immutable=1 fallback even with explicit opt-in");
+        assert!(matches!(err_wal, StoreError::UncheckpointedWalReadOnly(_)));
+
+        let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue2_rejects_db_ancestor_and_sidecar_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_store_test_dir("ro_symlinks");
+        let real_dir = dir.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_db = real_dir.join("real.db");
+        let store = AuditStore::open(&real_db).expect("create real db");
+        drop(store);
+
+        // 1. Symlinked DB file.
+        let link_db = dir.join("link.db");
+        symlink(&real_db, &link_db).unwrap();
+        for allow_imm in [false, true] {
+            let err = AuditStore::open_read_only_with_options(&link_db, allow_imm)
+                .err()
+                .expect("symlinked DB must be rejected in read-only mode");
+            assert!(matches!(err, StoreError::SymlinkNotAllowed(_)));
+        }
+
+        // 2. Dangling symlink DB.
+        let dangling_db = dir.join("dangling.db");
+        symlink(dir.join("missing.db"), &dangling_db).unwrap();
+        let err = AuditStore::open_read_only(&dangling_db)
+            .err()
+            .expect("dangling symlink must return SymlinkNotAllowed");
+        assert!(matches!(err, StoreError::SymlinkNotAllowed(_)));
+
+        // 3. Symlinked ancestor directory.
+        let sym_parent = dir.join("sym_parent");
+        symlink(&real_dir, &sym_parent).unwrap();
+        let err = AuditStore::open_read_only(&sym_parent.join("real.db"))
+            .err()
+            .expect("symlinked ancestor must be rejected in read-only mode");
+        assert!(matches!(err, StoreError::SymlinkNotAllowed(_)));
+
+        // 4. Symlinked -wal, -shm, and -journal sidecars.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar_db = dir.join(format!("sc_{}.db", suffix.trim_start_matches('-')));
+            let s = AuditStore::open(&sidecar_db).unwrap();
+            drop(s);
+            let target = dir.join(format!("target{suffix}"));
+            fs::write(&target, b"x").unwrap();
+            let sidecar = sqlite_sidecar_path(&sidecar_db, suffix);
+            let _ = fs::remove_file(&sidecar);
+            symlink(&target, &sidecar).unwrap();
+            let err = AuditStore::open_read_only_with_options(&sidecar_db, true)
+                .err()
+                .expect("symlinked sidecar must be rejected in read-only mode");
+            assert!(matches!(err, StoreError::SymlinkNotAllowed(_)));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue12_upgrades_all_historical_schema_fixtures_to_current_user_version() {
+        let dir = temp_store_test_dir("mig_historical");
+
+        // v1 (e1a2360) with user_version = 0
+        let v1_path = dir.join("v1.db");
+        {
+            let conn = Connection::open(&v1_path).unwrap();
+            seed_v1_schema(&conn);
+        }
+        let s1 = AuditStore::open(&v1_path).expect("migrate v1");
+        let uv1: i32 = s1
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv1, CURRENT_SCHEMA_VERSION);
+        let d1 = s1.list_donations("regtest").unwrap();
+        assert_eq!(d1.len(), 2);
+        assert_eq!(d1[0].memo_status, MemoStatus::NotApplicable);
+        assert_eq!(d1[1].memo_status, MemoStatus::NotFetched);
+        drop(s1);
+        // Reopening is idempotent.
+        let s1_re = AuditStore::open(&v1_path).expect("reopen migrated v1");
+        assert_eq!(s1_re.donation_count().unwrap(), 2);
+        drop(s1_re);
+
+        // v2 (c0624b7): adds scan_runs.end_block_hash
+        let v2_path = dir.join("v2.db");
+        {
+            let conn = Connection::open(&v2_path).unwrap();
+            seed_v1_schema(&conn);
+            conn.execute_batch(
+                "ALTER TABLE scan_runs ADD COLUMN end_block_hash TEXT NOT NULL DEFAULT '';
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let s2 = AuditStore::open(&v2_path).expect("migrate v2");
+        let uv2: i32 = s2
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv2, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            s2.list_donations("regtest").unwrap()[0].memo_status,
+            MemoStatus::NotApplicable
+        );
+        drop(s2);
+
+        // v3 (6a93710): adds memo_status and memo_text
+        let v3_path = dir.join("v3.db");
+        {
+            let conn = Connection::open(&v3_path).unwrap();
+            seed_v1_schema(&conn);
+            conn.execute_batch(
+                "ALTER TABLE scan_runs ADD COLUMN end_block_hash TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE donations ADD COLUMN memo_status TEXT NOT NULL DEFAULT 'not_fetched';
+                 UPDATE donations SET memo_status = 'not_applicable' WHERE pool = 'transparent';
+                 ALTER TABLE donations ADD COLUMN memo_text TEXT;
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let s3 = AuditStore::open(&v3_path).expect("migrate v3");
+        let uv3: i32 = s3
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv3, CURRENT_SCHEMA_VERSION);
+        assert_eq!(s3.donation_count().unwrap(), 2);
+        drop(s3);
+
+        // v4 (b18b17c..v0.2.7): adds network_state and block_checkpoints (user_version = 0 or 4)
+        for uv in [0, 4] {
+            let v4_path = dir.join(format!("v4_uv{uv}.db"));
+            {
+                let conn = Connection::open(&v4_path).unwrap();
+                seed_v1_schema(&conn);
+                conn.execute_batch(&format!(
+                    "ALTER TABLE scan_runs ADD COLUMN end_block_hash TEXT NOT NULL DEFAULT '';
+                     ALTER TABLE donations ADD COLUMN memo_status TEXT NOT NULL DEFAULT 'not_fetched';
+                     UPDATE donations SET memo_status = 'not_applicable' WHERE pool = 'transparent';
+                     ALTER TABLE donations ADD COLUMN memo_text TEXT;
+                     {CREATE_NETWORK_STATE_SQL}
+                     {CREATE_BLOCK_CHECKPOINTS_SQL}
+                     PRAGMA user_version = {uv};"
+                ))
+                .unwrap();
+            }
+            let s4 = AuditStore::open(&v4_path).expect("migrate v4");
+            let uv_after: i32 = s4
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(uv_after, CURRENT_SCHEMA_VERSION);
+            assert_eq!(s4.donation_count().unwrap(), 2);
+        }
+
+        // Brand-new DB starts at CURRENT_SCHEMA_VERSION.
+        let fresh_path = dir.join("fresh.db");
+        let s_fresh = AuditStore::open(&fresh_path).expect("create fresh db");
+        let uv_fresh: i32 = s_fresh
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv_fresh, CURRENT_SCHEMA_VERSION);
+        drop(s_fresh);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue12_rejects_partial_foreign_future_and_missing_unique_or_fk_dbs() {
+        let dir = temp_store_test_dir("mig_reject");
+
+        // 1. Foreign DB.
+        let foreign_db = dir.join("foreign.db");
+        {
+            let conn = Connection::open(&foreign_db).unwrap();
+            conn.execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);")
+                .unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&foreign_db).err(),
+            Some(StoreError::InvalidSchema(_))
+        ));
+
+        // 2. Partial DB: only scan_runs (missing donations).
+        let only_runs = dir.join("only_runs.db");
+        {
+            let conn = Connection::open(&only_runs).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&only_runs).err(),
+            Some(StoreError::InvalidSchema(_))
+        ));
+
+        // 3. Missing UNIQUE(network, txid, pool, output_index) constraint.
+        let no_unique = dir.join("no_unique.db");
+        {
+            let conn = Connection::open(&no_unique).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id)
+                );",
+            )
+            .unwrap();
+        }
+        let err = AuditStore::open(&no_unique)
+            .err()
+            .expect("missing UNIQUE must fail closed");
+        assert!(matches!(err, StoreError::InvalidSchema(msg) if msg.contains("UNIQUE")));
+
+        // 4. Partial UNIQUE index only (not full constraint).
+        let partial_unique = dir.join("partial_unique.db");
+        {
+            let conn = Connection::open(&partial_unique).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id)
+                );
+                CREATE UNIQUE INDEX idx_partial ON donations(network, txid, pool, output_index) WHERE pool = 'sapling';",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&partial_unique).err(),
+            Some(StoreError::InvalidSchema(_))
+        ));
+
+        // 5. Missing foreign key on donations.first_seen_run_id.
+        let no_fk = dir.join("no_fk.db");
+        {
+            let conn = Connection::open(&no_fk).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    first_seen_run_id INTEGER NOT NULL,
+                    UNIQUE(network, txid, pool, output_index)
+                );",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&no_fk).err(),
+            Some(StoreError::InvalidSchema(msg)) if msg.contains("foreign key")
+        ));
+
+        // 6. Half-migrated memo columns.
+        let half_memo = dir.join("half_memo.db");
+        {
+            let conn = Connection::open(&half_memo).unwrap();
+            seed_v1_schema(&conn);
+            conn.execute_batch(
+                "ALTER TABLE scan_runs ADD COLUMN end_block_hash TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE donations ADD COLUMN memo_status TEXT NOT NULL DEFAULT 'not_fetched';",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&half_memo).err(),
+            Some(StoreError::InvalidSchema(_))
+        ));
+
+        // 7. Future user_version rejected on both read-write and read-only open.
+        let future_db = dir.join("future.db");
+        {
+            let s = AuditStore::open(&future_db).unwrap();
+            s.conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&future_db).err(),
+            Some(StoreError::UnsupportedSchemaVersion { found: 99, .. })
+        ));
+        assert!(matches!(
+            AuditStore::open_read_only(&future_db).err(),
+            Some(StoreError::UnsupportedSchemaVersion { found: 99, .. })
+        ));
+
+        // 8. Legacy v1 DB opened directly read-only fails cleanly requesting migration.
+        let v1_ro = dir.join("v1_ro.db");
+        {
+            let conn = Connection::open(&v1_ro).unwrap();
+            seed_v1_schema(&conn);
+        }
+        assert!(matches!(
+            AuditStore::open_read_only(&v1_ro).err(),
+            Some(StoreError::InvalidSchema(msg)) if msg.contains("read-write first")
+        ));
+
+        // 9. Empty DB opened read-only fails cleanly.
+        let empty_ro = dir.join("empty.db");
+        {
+            let conn = Connection::open(&empty_ro).unwrap();
+            drop(conn);
+        }
+        assert!(matches!(
+            AuditStore::open_read_only(&empty_ro).err(),
+            Some(StoreError::InvalidSchema(_))
+        ));
+
+        // 10. Orphaned FK violation caught by PRAGMA foreign_key_check.
+        let fk_viol = dir.join("fk_viol.db");
+        {
+            let s = AuditStore::open(&fk_viol).unwrap();
+            s.conn
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     INSERT INTO donations (
+                         network, txid, pool, output_index, amount_zat, block_height,
+                         detected, sender_identified, classification, limitations,
+                         memo_status, memo_text, first_seen_run_id
+                     ) VALUES (
+                         'regtest', 'cc', 'sapling', 0, 1000, 1, 1, 0,
+                         'Insufficient information / Unverifiable', 'none', 'not_fetched', NULL, 999
+                     );",
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open(&fk_viol).err(),
+            Some(StoreError::InvalidSchema(msg)) if msg.contains("foreign key violation")
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue12_concurrent_opens_serialize_without_alter_table_race() {
+        let dir = temp_store_test_dir("mig_concurrent");
+        let db_path = dir.join("concurrent_v1.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            seed_v1_schema(&conn);
+        }
+
+        let thread_count = 8usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let p = db_path.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let store = AuditStore::open(&p)?;
+                let uv: i32 = store
+                    .conn
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                let count = store.donation_count()?;
+                Ok::<(i32, usize), StoreError>((uv, count))
+            }));
+        }
+
+        for h in handles {
+            let (uv, count) = h
+                .join()
+                .expect("migration thread panicked")
+                .expect("concurrent open/migration must serialize cleanly");
+            assert_eq!(uv, CURRENT_SCHEMA_VERSION);
+            assert_eq!(count, 2);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue13_db_permissions_created_0600_tightened_on_open_and_checked_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_store_test_dir("db_perms");
+        let db_path = dir.join("audit.db");
+        let store = AuditStore::open(&db_path).expect("create db");
+        let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "newly created DB must have mode 0600");
+        assert!(check_permissive_db_files(&db_path).is_empty());
+        drop(store);
+
+        // Relax permissions on DB and sidecars to 0644.
+        let journal_path = sqlite_sidecar_path(&db_path, "-journal");
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        fs::write(&journal_path, b"").unwrap();
+        if !wal_path.exists() {
+            fs::write(&wal_path, b"").unwrap();
+        }
+        for target in [&db_path, &journal_path, &wal_path] {
+            fs::set_permissions(target, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Read-only open warns/detects without mutating existing permissions (preserves 0444/ro mounts).
+        let warnings = check_permissive_db_files(&db_path);
+        assert!(
+            warnings.len() >= 3 && warnings.iter().all(|w| w.contains("overly permissive")),
+            "expected permissive permission warnings on DB and sidecars, got: {warnings:?}"
+        );
+        let ro = AuditStore::open_read_only(&db_path).expect("open read-only succeeds");
+        assert_eq!(ro.scan_run_count().unwrap(), 0);
+        drop(ro);
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "open_read_only must not mutate DB file permissions"
+        );
+
+        // Failure tightening permissive permissions fails closed with PermissiveDbPermissions.
+        let err = tighten_db_file_permissions_with_hook(&db_path, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .expect_err("tightening failure must fail closed");
+        assert!(matches!(
+            err,
+            StoreError::PermissiveDbPermissions { mode: 0o644, .. }
+        ));
+
+        // Read-write open tightens DB and sidecars back to 0600.
+        let rw = AuditStore::open(&db_path).expect("open read-write tightens permissions");
+        assert_eq!(rw.scan_run_count().unwrap(), 0);
+        drop(rw);
+        for target in [&db_path, &journal_path, &wal_path] {
+            if target.exists() {
+                assert_eq!(
+                    fs::metadata(target).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "read-write open must tighten '{}' to 0600",
+                    target.display()
+                );
+            }
+        }
+        assert!(check_permissive_db_files(&db_path).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

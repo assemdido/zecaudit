@@ -22,6 +22,12 @@ impl TempDirGuard {
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .expect("set temp dir mode 0700");
+        }
         Self(path)
     }
 
