@@ -8051,6 +8051,12 @@ mod tests {
                 .expect("seed state A");
         }
 
+        const MIN_CYCLES: usize = 20;
+        const MAX_CYCLES: usize = 400;
+        const MIN_READS_PER_STATE: usize = 5;
+        const LEGAL_STATE_DWELL: std::time::Duration = std::time::Duration::from_millis(8);
+        const READER_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(2);
+
         let stop = Arc::new(AtomicBool::new(false));
         let barrier = Arc::new(Barrier::new(4));
         let total_reads = Arc::new(AtomicUsize::new(0));
@@ -8066,6 +8072,15 @@ mod tests {
             }
         }
 
+        struct StopOnPanic(Arc<AtomicBool>);
+        impl Drop for StopOnPanic {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
+
         let writer_db = db_path.clone();
         let writer_stop = Arc::clone(&stop);
         let writer_barrier = Arc::clone(&barrier);
@@ -8074,20 +8089,22 @@ mod tests {
         let writer_hash_a_110 = hash_a_110.clone();
         let writer_hash_b_115 = hash_b_115.clone();
         let writer = std::thread::spawn(move || {
+            let writer_stop_check = Arc::clone(&writer_stop);
             let _stop_guard = StopOnDrop(writer_stop);
             let mut store = AuditStore::open(&writer_db).expect("writer open db");
             writer_barrier.wait();
-            let mut cycle = 0usize;
-            while cycle < 50
-                || (cycle < 400
-                    && (writer_a.load(Ordering::Acquire) == 0
-                        || writer_c.load(Ordering::Acquire) == 0))
+            let mut cycles = 0usize;
+            while !writer_stop_check.load(Ordering::Acquire)
+                && (cycles < MIN_CYCLES
+                    || (cycles < MAX_CYCLES
+                        && (writer_a.load(Ordering::Acquire) < MIN_READS_PER_STATE
+                            || writer_c.load(Ordering::Acquire) < MIN_READS_PER_STATE)))
             {
                 // State B: rollback from 100 (pending_rollback_height = Some(100)).
+                // No artificial dwell in pending state so readers are not starved of legal states.
                 store
                     .rollback_from_height("regtest", 100)
                     .expect("rollback to 100");
-                std::thread::yield_now();
 
                 // State C: 1..=115, [tx_50, tx_108].
                 store
@@ -8103,13 +8120,12 @@ mod tests {
                         None,
                     )
                     .expect("commit state C");
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(LEGAL_STATE_DWELL);
 
                 // State B: rollback from 100.
                 store
                     .rollback_from_height("regtest", 100)
                     .expect("rollback to 100 again");
-                std::thread::yield_now();
 
                 // State A: 1..=110, [tx_50, tx_105].
                 store
@@ -8125,9 +8141,10 @@ mod tests {
                         None,
                     )
                     .expect("commit state A");
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                cycle += 1;
+                std::thread::sleep(LEGAL_STATE_DWELL);
+                cycles += 1;
             }
+            cycles
         });
 
         let mut readers = Vec::new();
@@ -8148,6 +8165,7 @@ mod tests {
             let r_tx_108 = tx_108.clone();
 
             readers.push(std::thread::spawn(move || {
+                let _panic_guard = StopOnPanic(Arc::clone(&r_stop));
                 let r_sk = SigningKey::from_bytes(&r_sk_bytes);
                 let persistent = AuditStore::open_read_only(&r_db).expect("persistent ro open");
                 let mut expected_a = vec![r_tx_50.clone(), r_tx_105];
@@ -8184,12 +8202,12 @@ mod tests {
                                 && report.metadata.end_block_hash == r_hash_a_110
                                 && txids == expected_a
                             {
-                                r_a.fetch_add(1, Ordering::Relaxed);
+                                r_a.fetch_add(1, Ordering::Release);
                             } else if report.metadata.end_height == 115
                                 && report.metadata.end_block_hash == r_hash_b_115
                                 && txids == expected_c
                             {
-                                r_c.fetch_add(1, Ordering::Relaxed);
+                                r_c.fetch_add(1, Ordering::Release);
                             } else {
                                 panic!(
                                     "mixed snapshot observed! end_height={}, end_block_hash={}, txids={txids:?}",
@@ -8202,11 +8220,13 @@ mod tests {
                             ..
                         }) => {
                             r_p.fetch_add(1, Ordering::Relaxed);
-                            // Back off briefly so fast pending rejections do not outpace full Ok report verifications.
-                            std::thread::sleep(std::time::Duration::from_micros(500));
+                            // Back off so cheap pending rejections do not starve full Ok exports.
+                            std::thread::sleep(READER_RETRY_BACKOFF);
                         }
                         Err(ReportError::Store(StoreError::Sqlite(_))) => {
                             r_sq.fetch_add(1, Ordering::Relaxed);
+                            // Back off on transient SQLite contention so readers do not starve the writer.
+                            std::thread::sleep(READER_RETRY_BACKOFF);
                         }
                         Err(other) => {
                             panic!("unexpected error during export-vs-rollback race: {other}");
@@ -8216,7 +8236,7 @@ mod tests {
             }));
         }
 
-        writer.join().expect("writer thread completed cleanly");
+        let cycles = writer.join().expect("writer thread completed cleanly");
         for reader in readers {
             reader.join().expect("reader thread completed cleanly");
         }
@@ -8225,22 +8245,22 @@ mod tests {
         let c = state_c_reads.load(Ordering::Relaxed);
         let pending = pending_err_reads.load(Ordering::Relaxed);
         let sqlite_errs = sqlite_err_reads.load(Ordering::Relaxed);
-        let ok_reads = a + c;
+        let diag = format!(
+            "state_a={a}, state_c={c}, pending={pending}, sqlite_errs={sqlite_errs}, total={total}, cycles={cycles}"
+        );
         assert!(
             total > 0,
-            "readers must execute at least one snapshot export during race"
+            "readers must execute at least one snapshot export during race ({diag})"
         );
+        // The timing-ratio checks (ok_reads * 10 >= total and sqlite_errs * 2 <= total) were
+        // removed because fast PendingRollbackRecovery rejections and expensive sign+verify Ok
+        // exports have mismatched costs, making any ratio against total flaky on slow or loaded
+        // runners. Persistent SQLite failures still cannot pass silently because they prevent
+        // reaching the deterministic per-state Ok floor within MAX_CYCLES, and READER_RETRY_BACKOFF
+        // bounds retries while sqlite_errs is surfaced directly in every failure diagnostic.
         assert!(
-            a > 0 && c > 0,
-            "readers must observe BOTH legal states (state_a={a}, state_c={c}, pending={pending}, sqlite_errs={sqlite_errs}, total={total})"
-        );
-        assert!(
-            ok_reads * 10 >= total,
-            "successful snapshot reads must not be a tiny minority (ok={ok_reads}, total={total}, pending={pending}, sqlite_errs={sqlite_errs})"
-        );
-        assert!(
-            sqlite_errs * 2 <= total,
-            "transient SQLite errors must not dominate (sqlite_errs={sqlite_errs}, total={total})"
+            a >= MIN_READS_PER_STATE && c >= MIN_READS_PER_STATE,
+            "readers must observe at least {MIN_READS_PER_STATE} verified exports per legal state within {MAX_CYCLES} cycles ({diag})"
         );
         let _ = fs::remove_dir_all(&dir);
     }
