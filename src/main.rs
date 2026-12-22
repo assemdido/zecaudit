@@ -489,13 +489,14 @@ mod tests {
     };
     use crate::scanner::{
         CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus,
-        RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY, RISK_ASSESSMENT_NO_FLAGS, ScanError, ScanOutput,
-        TESTNET_SAPLING_ACTIVATION_HEIGHT, VERIFICATION_SHIELDED_FUNDED_TRANSPARENT,
-        VERIFICATION_SHIELDED_UNVERIFIABLE, VERIFICATION_TRANSPARENT_INSPECTED,
-        build_grpc_endpoint, format_zat_as_zec, is_insecure_remote_endpoint, is_local_host,
-        parse_decrypted_memo, resolve_reorg_and_recovery, run_dynamic_gap_batches,
-        run_dynamic_gap_batches_with_floor, scan_output_to_json, summarize_payments,
-        validate_lightd_chain_name, validate_lightd_info, validate_no_scan_gap,
+        PaymentClassification, RISK_ASSESSMENT_INSUFFICIENT_VISIBILITY, RISK_ASSESSMENT_NO_FLAGS,
+        ScanError, ScanOutput, TESTNET_SAPLING_ACTIVATION_HEIGHT,
+        VERIFICATION_SHIELDED_FUNDED_TRANSPARENT, VERIFICATION_SHIELDED_UNVERIFIABLE,
+        VERIFICATION_TRANSPARENT_INSPECTED, build_grpc_endpoint, format_zat_as_zec,
+        is_insecure_remote_endpoint, is_local_host, parse_decrypted_memo,
+        resolve_reorg_and_recovery, run_dynamic_gap_batches, run_dynamic_gap_batches_with_floor,
+        scan_output_to_json, summarize_payments, validate_lightd_chain_name, validate_lightd_info,
+        validate_no_scan_gap,
     };
     use crate::store::{AuditStore, PersistCounts, StoreError, encode_sqlite_uri_path};
 
@@ -513,7 +514,7 @@ mod tests {
                 block_height: 110,
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: "Transparent output funded from a shielded pool.",
                 memo_status: MemoStatus::NotApplicable,
                 memo_text: None,
@@ -527,7 +528,7 @@ mod tests {
                 block_height: 108,
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: "Sapling shielded transaction.",
                 memo_status: MemoStatus::NotFetched,
                 memo_text: None,
@@ -541,7 +542,7 @@ mod tests {
                 block_height: 108,
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: "Ironwood (NU6.3) shielded transaction.",
                 memo_status: MemoStatus::NotFetched,
                 memo_text: None,
@@ -732,7 +733,7 @@ mod tests {
             block_height: 111,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Ironwood (NU6.3) shielded transaction.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -1134,7 +1135,7 @@ mod tests {
             block_height: 50,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded transaction.",
             memo_status: MemoStatus::NotFetched,
             memo_text: None,
@@ -1224,7 +1225,7 @@ mod tests {
             block_height: 109,
             detected: true,
             sender_identified: true,
-            classification: CLASSIFICATION_NO_RISK_INDICATORS,
+            classification: PaymentClassification::NoRiskIndicators,
             limitations: "Transparent inputs are observable on-chain.",
             memo_status: MemoStatus::NotApplicable,
             memo_text: None,
@@ -1325,7 +1326,7 @@ mod tests {
                 block_height: 110,
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: "Transparent output funded from a shielded pool.",
                 memo_status: MemoStatus::NotApplicable,
                 memo_text: None,
@@ -1339,7 +1340,7 @@ mod tests {
                 block_height: 108,
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: "Ironwood (NU6.3) shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key. Decrypted memo is self-declared free text from the sender and is not cryptographic proof of sender identity.",
                 memo_status: MemoStatus::Text,
                 memo_text: Some(tricky_memo.clone()),
@@ -1963,7 +1964,7 @@ mod tests {
             block_height: height,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded transaction.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -2041,7 +2042,7 @@ mod tests {
             block_height: 50,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded transaction.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -2381,7 +2382,7 @@ mod tests {
             block_height: 109,
             detected: true,
             sender_identified: true,
-            classification: CLASSIFICATION_NO_RISK_INDICATORS,
+            classification: PaymentClassification::NoRiskIndicators,
             limitations: "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone.",
             memo_status: MemoStatus::NotApplicable,
             memo_text: None,
@@ -2542,7 +2543,7 @@ mod tests {
                 block_height: 100, // 11 confirmations at tip 110
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: "Ironwood shielded.",
                 memo_status: MemoStatus::Empty,
                 memo_text: None,
@@ -2556,7 +2557,7 @@ mod tests {
                 block_height: 108, // 3 confirmations at tip 110
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: "Sapling shielded.",
                 memo_status: MemoStatus::Empty,
                 memo_text: None,
@@ -2570,7 +2571,7 @@ mod tests {
                 block_height: 110, // 1 confirmation at tip 110
                 detected: true,
                 sender_identified: false,
-                classification: "Insufficient information / Unverifiable",
+                classification: PaymentClassification::Unverifiable,
                 limitations: "Shielded-funded transparent.",
                 memo_status: MemoStatus::NotApplicable,
                 memo_text: None,
@@ -2660,9 +2661,9 @@ mod tests {
                 detected: true,
                 sender_identified: is_t_inspected,
                 classification: if is_t_inspected {
-                    CLASSIFICATION_NO_RISK_INDICATORS
+                    PaymentClassification::NoRiskIndicators
                 } else {
-                    "Insufficient information / Unverifiable"
+                    PaymentClassification::Unverifiable
                 },
                 limitations: if is_t_inspected {
                     "Transparent inputs are observable on-chain as UTXO outpoints; real-world sender identity cannot be established from on-chain data alone."
@@ -3036,7 +3037,7 @@ mod tests {
             block_height: 3_684_749,
             detected: true,
             sender_identified: false,
-            classification: "Insufficient information / Unverifiable",
+            classification: PaymentClassification::Unverifiable,
             limitations: "Ironwood (NU6.3) shielded transaction: origin hidden.",
             memo_status: MemoStatus::Empty,
             memo_text: None,

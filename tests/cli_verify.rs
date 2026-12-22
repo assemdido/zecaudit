@@ -582,6 +582,7 @@ fn issue25_cli_binary_legacy_report_emits_exemption_warning() {
         "expected legacy exemption warning on stderr, got: {stderr}"
     );
     assert!(stderr.contains("empty_end_block_hash"));
+    assert!(stderr.contains("legacy_classification_consistency_exemption"));
     assert!(stderr.contains("legacy_csv_column_layout"));
 }
 
@@ -919,5 +920,246 @@ fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
     assert!(
         v100_err.contains("does NOT cryptographically cover"),
         "stderr: {v100_err}"
+    );
+}
+
+#[test]
+fn issue5_cli_verify_rejects_contradictory_classification_and_exempts_legacy() {
+    let dir = TempDirGuard::new("issue5_cli_cls");
+    let sk = SigningKey::from_bytes(&[55u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+
+    // 1. Modern schema 1.0.0 report with shielded payment claiming sender_identified=true -> INVALID.
+    let (mut bad_r, _) = build_modern_fixture(&sk);
+    bad_r.payments[0].sender_identified = true;
+    let bad_csv = modern_csv_bytes(&bad_r.payments[0]);
+    let bad_signed = sign_report(
+        &sk,
+        bad_r.metadata,
+        bad_r.methodology_and_limitations,
+        bad_r.summary,
+        bad_r.payments,
+        &bad_csv,
+    );
+    let d_bad_100 = dir.path().join("bad_100");
+    fs::create_dir_all(&d_bad_100).unwrap();
+    let (j_bad_100, _) = write_signed_fixture(&d_bad_100, &bad_signed, &bad_csv);
+    let out_100 = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            j_bad_100.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run verify-report bad 1.0.0");
+    assert_eq!(out_100.status.code(), Some(1));
+    let msg_100 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_100.stdout),
+        String::from_utf8_lossy(&out_100.stderr)
+    );
+    assert!(msg_100.contains("INVALID"), "output: {msg_100}");
+    assert!(
+        msg_100.contains("classification consistency"),
+        "output: {msg_100}"
+    );
+
+    // 2. Modern schema 1.1.0 report with shielded payment claiming no-risk -> INVALID.
+    let db_path = dir.path().join("dummy.db");
+    let key_path = dir.path().join("signing.key");
+    let _ = (&db_path, &key_path);
+    let (mut bad110_r, _) = build_modern_fixture(&sk);
+    bad110_r.metadata.report_schema_version = "1.1.0".to_string();
+    bad110_r.payments[0].classification =
+        "No automated risk flags triggered (not an AML/compliance clearance)".to_string();
+    bad110_r.payments[0].risk_assessment =
+        Some("No automated risk indicators triggered".to_string());
+    let mut meth110 = canonical_methodology();
+    meth110.cryptographic_integrity = "Cryptographic Integrity: The Ed25519 signatures and SHA-256 digests (payload_sha256, csv_sha256, and bundle_manifest.payload.pdf_sha256) prove only that audit_report.json, audit_report.csv, and audit_report.pdf have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.".to_string();
+    meth110.data_completeness.push_str(" When present, metadata.missing_prev_hash_override reports totals across recorded surviving scan runs contributing to covered height intervals (counts may still reflect overlapping rescans), while unrecorded_scan_runs discloses contributing runs lacking recorded override metadata (omitting missing_prev_hash_override means no contributing run recorded override metadata, never that the override was unused).");
+    let bad110_csv = modern_csv_bytes(&bad110_r.payments[0]);
+    let bad110_stage1 = sign_report(
+        &sk,
+        bad110_r.metadata,
+        meth110,
+        bad110_r.summary,
+        bad110_r.payments,
+        &bad110_csv,
+    );
+    let pdf_bytes = b"%PDF-1.7\nsynthetic\n%%EOF\n";
+    #[derive(Serialize)]
+    struct ManifestPayload {
+        bundle_schema_version: String,
+        report_id: String,
+        signing_key_fingerprint: String,
+        report_payload_sha256: String,
+        report_signature_hex: String,
+        csv_sha256: String,
+        csv_bytes: u64,
+        pdf_sha256: String,
+        pdf_bytes: u64,
+    }
+    let manifest_payload = ManifestPayload {
+        bundle_schema_version: "1.1.0".to_string(),
+        report_id: bad110_stage1.metadata.report_id.clone().unwrap(),
+        signing_key_fingerprint: bad110_stage1
+            .metadata
+            .signing_key_fingerprint
+            .clone()
+            .unwrap(),
+        report_payload_sha256: bad110_stage1.signature.payload_sha256.clone(),
+        report_signature_hex: bad110_stage1.signature.signature_hex.clone(),
+        csv_sha256: bad110_stage1.csv_sha256.clone(),
+        csv_bytes: bad110_csv.len() as u64,
+        pdf_sha256: sha256_hex(pdf_bytes),
+        pdf_bytes: pdf_bytes.len() as u64,
+    };
+    let m_bytes = serde_json::to_vec(&manifest_payload).unwrap();
+    let mut bad110_json = serde_json::to_value(&bad110_stage1).unwrap();
+    bad110_json["bundle_manifest"] = serde_json::json!({
+        "payload": manifest_payload,
+        "signature": {
+            "algorithm": "Ed25519",
+            "public_key_hex": pub_hex,
+            "payload_sha256": sha256_hex(&m_bytes),
+            "signature_hex": hex::encode(sk.sign(&m_bytes).to_bytes()),
+        }
+    });
+    let d_bad_110 = dir.path().join("bad_110");
+    fs::create_dir_all(&d_bad_110).unwrap();
+    let j_bad_110 = d_bad_110.join("audit_report.json");
+    fs::write(
+        &j_bad_110,
+        serde_json::to_string_pretty(&bad110_json).unwrap(),
+    )
+    .unwrap();
+    fs::write(d_bad_110.join("audit_report.csv"), &bad110_csv).unwrap();
+    fs::write(d_bad_110.join("audit_report.pdf"), pdf_bytes).unwrap();
+    let out_110 = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            j_bad_110.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run verify-report bad 1.1.0");
+    assert_eq!(out_110.status.code(), Some(1));
+    let msg_110 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_110.stdout),
+        String::from_utf8_lossy(&out_110.stderr)
+    );
+    assert!(msg_110.contains("INVALID"), "output: {msg_110}");
+    assert!(
+        msg_110.contains("classification consistency"),
+        "output: {msg_110}"
+    );
+
+    // 3. True legacy v0.1.0 report still verifies VALID with named legacy exemption warning.
+    let legacy_txid = "cc".repeat(32);
+    let legacy_csv_text = format!(
+        "network,block_height,txid,pool,output_index,amount_zat,amount_zec,detected,sender_identified,classification,limitations,memo_status\nregtest,108,{legacy_txid},sapling,0,75000000,0.75000000,true,true,Insufficient information / Unverifiable,Legacy test payment.,empty\n"
+    );
+    let legacy_meta = Metadata {
+        tool_name: "zecaudit".to_string(),
+        tool_version: "0.1.0".to_string(),
+        report_schema_version: "1.0.0".to_string(),
+        report_id: None,
+        signing_key_fingerprint: None,
+        issuer: None,
+        network: "regtest".to_string(),
+        start_height: 1,
+        end_height: 110,
+        scanned_height_range: "1..=110".to_string(),
+        scanned_ranges: Vec::new(),
+        unscanned_gaps: None,
+        coverage_complete: None,
+        min_confirmations_applied: None,
+        excluded_unconfirmed_count: None,
+        end_block_hash: String::new(),
+        transparent_gap_limit: 20,
+        latest_scan_run_id: 1,
+        latest_scan_at_utc: "2026-01-01T00:00:00Z".to_string(),
+        total_scan_runs: 1,
+        memos_included: false,
+        generated_at_utc: "2026-01-01T00:01:00Z".to_string(),
+    };
+    let legacy_payment = Payment {
+        network: "regtest".to_string(),
+        txid: legacy_txid,
+        pool: "sapling".to_string(),
+        output_index: 0,
+        amount_zat: 75_000_000,
+        amount_zec: "0.75000000".to_string(),
+        block_height: 108,
+        confirmations: None,
+        detected: true,
+        sender_identified: true,
+        verification_status: None,
+        risk_assessment: None,
+        classification: "Insufficient information / Unverifiable".to_string(),
+        limitations: "Legacy test payment.".to_string(),
+        memo_status: "empty".to_string(),
+        memo: None,
+    };
+    let legacy_summary = Summary {
+        transparent: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        sapling: PoolSummary {
+            count: 1,
+            total_zat: 75_000_000,
+            total_zec: "0.75000000".to_string(),
+        },
+        orchard: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        ironwood: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        total: PoolSummary {
+            count: 1,
+            total_zat: 75_000_000,
+            total_zec: "0.75000000".to_string(),
+        },
+    };
+    let legacy_r = sign_report(
+        &sk,
+        legacy_meta,
+        canonical_methodology(),
+        legacy_summary,
+        vec![legacy_payment],
+        legacy_csv_text.as_bytes(),
+    );
+    let legacy_csv = legacy_csv_text.into_bytes();
+    let d_leg = dir.path().join("legacy_010");
+    fs::create_dir_all(&d_leg).unwrap();
+    let (j_leg, _) = write_signed_fixture(&d_leg, &legacy_r, &legacy_csv);
+    let out_leg = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            j_leg.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run verify-report legacy 0.1.0");
+    assert_eq!(out_leg.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out_leg.stdout).trim(), "VALID");
+    let leg_err = String::from_utf8_lossy(&out_leg.stderr);
+    assert!(
+        leg_err.contains("legacy_classification_consistency_exemption"),
+        "stderr: {leg_err}"
     );
 }

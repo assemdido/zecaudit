@@ -16,7 +16,8 @@ use zeroize::Zeroizing;
 use crate::keys::MAX_KEY_FILE_BYTES;
 use crate::scanner::{
     CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPool, MemoStatus,
-    PoolSummary, derive_verification_and_risk, format_zat_as_zec, is_invisible_format_or_bidi,
+    PaymentClassification, PoolSummary, RiskAssessment, VerificationStatus, derive_risk_assessment,
+    derive_verification_and_risk, format_zat_as_zec, is_invisible_format_or_bidi,
 };
 use crate::store::{AuditStore, StoreError, StoredDonation};
 
@@ -176,10 +177,10 @@ pub struct ReportPayment {
     pub detected: bool,
     pub sender_identified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verification_status: Option<String>,
+    pub verification_status: Option<VerificationStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub risk_assessment: Option<String>,
-    pub classification: String,
+    pub risk_assessment: Option<RiskAssessment>,
+    pub classification: PaymentClassification,
     pub limitations: String,
     pub memo_status: MemoStatus,
     pub memo: Option<String>,
@@ -431,6 +432,10 @@ pub enum ReportError {
         txid: String,
     },
     MemoPolicyViolation {
+        txid: String,
+        detail: String,
+    },
+    ClassificationConsistencyViolation {
         txid: String,
         detail: String,
     },
@@ -813,6 +818,12 @@ impl fmt::Display for ReportError {
             }
             ReportError::MemoPolicyViolation { txid, detail } => {
                 write!(f, "memo policy violation for payment '{txid}': {detail}")
+            }
+            ReportError::ClassificationConsistencyViolation { txid, detail } => {
+                write!(
+                    f,
+                    "payment '{txid}' violates classification consistency: {detail}"
+                )
             }
             ReportError::InvalidToolVersion(version) => {
                 write!(
@@ -2436,8 +2447,7 @@ fn to_report_payment(
     let (verification_status, risk_assessment) = derive_verification_and_risk(
         donation.pool,
         donation.sender_identified,
-        &donation.classification,
-        &donation.limitations,
+        donation.classification,
     );
     ReportPayment {
         network: donation.network,
@@ -2450,8 +2460,8 @@ fn to_report_payment(
         confirmations: Some(confirmations),
         detected: donation.detected,
         sender_identified: donation.sender_identified,
-        verification_status: Some(verification_status.to_string()),
-        risk_assessment: Some(risk_assessment.to_string()),
+        verification_status: Some(verification_status),
+        risk_assessment: Some(risk_assessment),
         classification: donation.classification,
         limitations: donation.limitations,
         memo_status: donation.memo_status,
@@ -2562,9 +2572,13 @@ pub fn render_audit_report_csv(
             payment.amount_zec.clone(),
             payment.detected.to_string(),
             payment.sender_identified.to_string(),
-            sanitize_csv_cell(payment.verification_status.as_deref().unwrap_or("")),
-            sanitize_csv_cell(payment.risk_assessment.as_deref().unwrap_or("")),
-            sanitize_csv_cell(&payment.classification),
+            sanitize_csv_cell(
+                payment
+                    .verification_status
+                    .map_or("", VerificationStatus::as_str),
+            ),
+            sanitize_csv_cell(payment.risk_assessment.map_or("", RiskAssessment::as_str)),
+            sanitize_csv_cell(payment.classification.as_str()),
             sanitize_csv_cell(&payment.limitations),
             sanitize_csv_cell(payment.memo_status.as_str()),
         ];
@@ -4705,6 +4719,93 @@ fn validate_pool_summary(
     Ok(())
 }
 
+fn check_payment_classification_consistency(payment: &ReportPayment) -> Result<(), String> {
+    let vs = payment
+        .verification_status
+        .ok_or_else(|| "missing required verification_status".to_string())?;
+    let ra = payment
+        .risk_assessment
+        .ok_or_else(|| "missing required risk_assessment".to_string())?;
+
+    let expected_risk = derive_risk_assessment(payment.classification);
+    if ra != expected_risk {
+        return Err(format!(
+            "risk_assessment '{}' contradicts classification '{}' (expected '{}')",
+            ra.as_str(),
+            payment.classification.as_str(),
+            expected_risk.as_str()
+        ));
+    }
+
+    match payment.pool {
+        DetectedPool::Sapling | DetectedPool::Orchard | DetectedPool::Ironwood => {
+            if payment.sender_identified {
+                return Err(format!(
+                    "shielded pool '{}' cannot claim sender_identified=true",
+                    pool_csv_name(payment.pool)
+                ));
+            }
+            if payment.classification != PaymentClassification::Unverifiable {
+                return Err(format!(
+                    "shielded pool '{}' must have classification '{}' (got '{}')",
+                    pool_csv_name(payment.pool),
+                    PaymentClassification::Unverifiable.as_str(),
+                    payment.classification.as_str()
+                ));
+            }
+            if vs != VerificationStatus::ShieldedUnverifiable {
+                return Err(format!(
+                    "shielded pool '{}' must have verification_status '{}' (got '{}')",
+                    pool_csv_name(payment.pool),
+                    VerificationStatus::ShieldedUnverifiable.as_str(),
+                    vs.as_str()
+                ));
+            }
+        }
+        DetectedPool::Transparent => match vs {
+            VerificationStatus::ShieldedUnverifiable => {
+                return Err(format!(
+                    "transparent payment cannot have shielded verification_status '{}'",
+                    vs.as_str()
+                ));
+            }
+            VerificationStatus::TransparentInputsInspected => {
+                if payment.classification == PaymentClassification::Unverifiable {
+                    return Err(format!(
+                        "transparent payment with verification_status '{}' cannot claim classification '{}'",
+                        vs.as_str(),
+                        payment.classification.as_str()
+                    ));
+                }
+            }
+            VerificationStatus::ShieldedFundedTransparent => {
+                if payment.sender_identified {
+                    return Err(format!(
+                        "transparent payment with verification_status '{}' cannot claim sender_identified=true",
+                        vs.as_str()
+                    ));
+                }
+                if payment.classification != PaymentClassification::Unverifiable {
+                    return Err(format!(
+                        "transparent payment with verification_status '{}' must have classification '{}' (got '{}')",
+                        vs.as_str(),
+                        PaymentClassification::Unverifiable.as_str(),
+                        payment.classification.as_str()
+                    ));
+                }
+                if payment.limitations.trim().is_empty() {
+                    return Err(
+                        "unverifiable transparent payment must state a non-empty limitations cause"
+                            .to_string(),
+                    );
+                }
+            }
+        },
+    }
+
+    Ok(())
+}
+
 fn validate_report_payments_and_summary(
     report: &SignedAuditReport,
     policy: SchemaToolPolicy,
@@ -4716,6 +4817,7 @@ fn validate_report_payments_and_summary(
     let mut seen: HashSet<(String, DetectedPool, u32)> =
         HashSet::with_capacity(report.payments.len());
     let mut used_missing_conf_exemption = false;
+    let mut used_legacy_classification_exemption = false;
 
     for payment in &report.payments {
         if payment.network != report.metadata.network {
@@ -4865,10 +4967,22 @@ fn validate_report_payments_and_summary(
                 ),
             });
         }
+        if let Err(detail) = check_payment_classification_consistency(payment) {
+            if !policy.allow_pre_0_2_0_omissions {
+                return Err(ReportError::ClassificationConsistencyViolation {
+                    txid: payment.txid.clone(),
+                    detail,
+                });
+            }
+            used_legacy_classification_exemption = true;
+        }
     }
 
     if used_missing_conf_exemption {
         legacy_exemptions.push("missing_payment_confirmations".to_string());
+    }
+    if used_legacy_classification_exemption {
+        legacy_exemptions.push("legacy_classification_consistency_exemption".to_string());
     }
 
     let expected_summary = summarize_report_payments(&report.payments)?;
@@ -6542,7 +6656,7 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
             }
 
             if let Some(vs) = &payment.verification_status {
-                let risk = payment.risk_assessment.as_deref().unwrap_or("");
+                let risk = payment.risk_assessment.map_or("", RiskAssessment::as_str);
                 let axes_line = format!("Verification: {vs}  |  Risk: {risk}");
                 for line in wrap_words(&axes_line, 94) {
                     layout.ensure_space(12.0);
@@ -6801,11 +6915,9 @@ mod tests {
             confirmations: Some(31),
             detected: true,
             sender_identified: false,
-            verification_status: Some(
-                "Cryptographically Verified Receipt (Shielded Unverifiable Origin)".to_string(),
-            ),
-            risk_assessment: Some("No automated risk indicators triggered".to_string()),
-            classification: CLASSIFICATION_UNVERIFIABLE.to_string(),
+            verification_status: Some(VerificationStatus::ShieldedUnverifiable),
+            risk_assessment: Some(RiskAssessment::NoFlags),
+            classification: PaymentClassification::Unverifiable,
             limitations: "Synthetic shielded test payment.".to_string(),
             memo_status: MemoStatus::Empty,
             memo: None,
@@ -7298,7 +7410,7 @@ mod tests {
             sender_identified: false,
             verification_status: None,
             risk_assessment: None,
-            classification: CLASSIFICATION_UNVERIFIABLE.to_string(),
+            classification: PaymentClassification::Unverifiable,
             limitations: "test".to_string(),
             memo_status: MemoStatus::Empty,
             memo: None,
@@ -7764,7 +7876,7 @@ mod tests {
             block_height: 50,
             detected: true,
             sender_identified: false,
-            classification: CLASSIFICATION_UNVERIFIABLE,
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded test payment.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -7778,7 +7890,7 @@ mod tests {
             block_height: 105,
             detected: true,
             sender_identified: false,
-            classification: CLASSIFICATION_UNVERIFIABLE,
+            classification: PaymentClassification::Unverifiable,
             limitations: "Orchard shielded test payment.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -7792,7 +7904,7 @@ mod tests {
             block_height: 108,
             detected: true,
             sender_identified: false,
-            classification: CLASSIFICATION_UNVERIFIABLE,
+            classification: PaymentClassification::Unverifiable,
             limitations: "Ironwood shielded test payment.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -8041,7 +8153,7 @@ mod tests {
             block_height: 150,
             detected: true,
             sender_identified: false,
-            classification: CLASSIFICATION_UNVERIFIABLE,
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded test payment.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -8055,7 +8167,7 @@ mod tests {
             block_height: 550,
             detected: true,
             sender_identified: false,
-            classification: CLASSIFICATION_UNVERIFIABLE,
+            classification: PaymentClassification::Unverifiable,
             limitations: "Ironwood shielded test payment.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -8347,6 +8459,11 @@ mod tests {
         } else {
             MemoStatus::Empty
         };
+        let verification_status = if pool == DetectedPool::Transparent {
+            VerificationStatus::ShieldedFundedTransparent
+        } else {
+            VerificationStatus::ShieldedUnverifiable
+        };
         ReportPayment {
             network: "regtest".to_string(),
             txid: txid_byte.repeat(32),
@@ -8358,13 +8475,9 @@ mod tests {
             confirmations: Some(end_height - block_height + 1),
             detected: true,
             sender_identified: false,
-            verification_status: Some(
-                "Cryptographically Verified Receipt (Shielded Unverifiable Origin)".to_string(),
-            ),
-            risk_assessment: Some(
-                "Insufficient on-chain visibility for automated risk screening".to_string(),
-            ),
-            classification: CLASSIFICATION_UNVERIFIABLE.to_string(),
+            verification_status: Some(verification_status),
+            risk_assessment: Some(RiskAssessment::InsufficientVisibility),
+            classification: PaymentClassification::Unverifiable,
             limitations: "Synthetic test payment.".to_string(),
             memo_status,
             memo: None,
@@ -8995,6 +9108,7 @@ mod tests {
                 "missing_scanned_ranges",
                 "legacy_methodology_exemption",
                 "missing_payment_confirmations",
+                "legacy_classification_consistency_exemption",
                 "legacy_csv_column_layout",
             ] {
                 assert!(
@@ -10324,7 +10438,7 @@ mod tests {
             block_height: 15,
             detected: true,
             sender_identified: false,
-            classification: CLASSIFICATION_UNVERIFIABLE,
+            classification: PaymentClassification::Unverifiable,
             limitations: "Sapling shielded test payment.",
             memo_status: MemoStatus::Empty,
             memo_text: None,
@@ -12604,6 +12718,275 @@ mod tests {
             }),
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue5_unknown_classification_and_risk_in_report_fail_closed() {
+        let sk = SigningKey::from_bytes(&[31u8; 32]);
+        let payment = sample_report_payment("11", DetectedPool::Sapling, 0, 50_000, 120, 200);
+        let base_report = sign_report_fixture(
+            &sk,
+            sample_modern_metadata(&sk),
+            default_methodology(&[]),
+            summarize_report_payments(std::slice::from_ref(&payment)).unwrap(),
+            vec![payment],
+            sha256_hex(b"header\n"),
+        );
+
+        let base_value = serde_json::to_value(&base_report).expect("to value");
+        for (field, bad_val) in [
+            ("classification", "No known risk indicators detected"),
+            ("classification", "Unknown custom label"),
+            ("verification_status", "Unknown status"),
+            ("risk_assessment", "No known risk indicators detected"),
+            ("risk_assessment", "Unknown risk"),
+        ] {
+            let mut tampered = base_value.clone();
+            tampered["payments"][0][field] = serde_json::Value::String(bad_val.to_string());
+            let json_str = serde_json::to_string(&tampered).unwrap();
+            let err = verify_report_json(&json_str)
+                .expect_err(&format!("unknown {field}='{bad_val}' must fail closed"));
+            assert!(
+                matches!(err, ReportError::InvalidReportJson(_)),
+                "expected InvalidReportJson for {field}='{bad_val}', got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue5_verify_classification_consistency_modern_rejects_and_legacy_exempts() {
+        let sk = SigningKey::from_bytes(&[37u8; 32]);
+        let csv_hash = sha256_hex(b"header\n");
+
+        let sign_with = |schema: &str, tool_version: &str, payments: Vec<ReportPayment>| {
+            let mut meta = sample_modern_metadata(&sk);
+            meta.report_schema_version = schema.to_string();
+            meta.tool_version = tool_version.to_string();
+            let meth = default_methodology_for_schema(schema, &[]);
+            let summary = summarize_report_payments(&payments).unwrap();
+            if schema == REPORT_SCHEMA_VERSION_1_1_0 {
+                let mut r =
+                    sign_report_fixture(&sk, meta, meth, summary, payments, csv_hash.clone());
+                let payload = BundleManifestPayload {
+                    bundle_schema_version: REPORT_SCHEMA_VERSION_1_1_0.to_string(),
+                    report_id: r.metadata.report_id.clone().unwrap(),
+                    signing_key_fingerprint: r.metadata.signing_key_fingerprint.clone().unwrap(),
+                    report_payload_sha256: r.signature.payload_sha256.clone(),
+                    report_signature_hex: r.signature.signature_hex.clone(),
+                    csv_sha256: csv_hash.clone(),
+                    csv_bytes: 7,
+                    pdf_sha256: sha256_hex(b"%PDF-1.7\n"),
+                    pdf_bytes: 9,
+                };
+                let m_bytes = serde_json::to_vec(&payload).unwrap();
+                let sig = ReportSignature {
+                    algorithm: SIGNATURE_ALGORITHM.to_string(),
+                    public_key_hex: r.signature.public_key_hex.clone(),
+                    payload_sha256: sha256_hex(&m_bytes),
+                    signature_hex: hex::encode(sk.sign(&m_bytes).to_bytes()),
+                };
+                r.bundle_manifest = Some(SignedBundleManifest {
+                    payload,
+                    signature: sig,
+                });
+                r
+            } else {
+                sign_report_fixture(&sk, meta, meth, summary, payments, csv_hash.clone())
+            }
+        };
+
+        // Valid baseline across all pools and transparent variants.
+        let mut p_t_inspected =
+            sample_report_payment("01", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        p_t_inspected.sender_identified = true;
+        p_t_inspected.classification = PaymentClassification::NoRiskIndicators;
+        p_t_inspected.verification_status = Some(VerificationStatus::TransparentInputsInspected);
+        p_t_inspected.risk_assessment = Some(RiskAssessment::NoFlags);
+        p_t_inspected.limitations = "Transparent inputs are observable on-chain.".to_string();
+
+        let mut p_t_coinbase =
+            sample_report_payment("02", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        p_t_coinbase.sender_identified = false;
+        p_t_coinbase.classification = PaymentClassification::NoRiskIndicators;
+        p_t_coinbase.verification_status = Some(VerificationStatus::TransparentInputsInspected);
+        p_t_coinbase.risk_assessment = Some(RiskAssessment::NoFlags);
+        p_t_coinbase.limitations = "Coinbase reward output.".to_string();
+
+        let mut p_t_pot =
+            sample_report_payment("03", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        p_t_pot.sender_identified = true;
+        p_t_pot.classification = PaymentClassification::PotentialRisk;
+        p_t_pot.verification_status = Some(VerificationStatus::TransparentInputsInspected);
+        p_t_pot.risk_assessment = Some(RiskAssessment::PotentialFlags);
+
+        let mut p_t_high =
+            sample_report_payment("04", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        p_t_high.sender_identified = true;
+        p_t_high.classification = PaymentClassification::HighRisk;
+        p_t_high.verification_status = Some(VerificationStatus::TransparentInputsInspected);
+        p_t_high.risk_assessment = Some(RiskAssessment::HighRisk);
+
+        let p_t_mixed = sample_report_payment("05", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        let p_s = sample_report_payment("06", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        let p_o = sample_report_payment("07", DetectedPool::Orchard, 0, 10_000, 120, 200);
+        let p_i = sample_report_payment("08", DetectedPool::Ironwood, 0, 10_000, 120, 200);
+
+        let valid_all = vec![
+            p_t_inspected,
+            p_t_coinbase,
+            p_t_pot,
+            p_t_high,
+            p_t_mixed,
+            p_s,
+            p_o,
+            p_i,
+        ];
+        for (schema, ver) in [
+            (REPORT_SCHEMA_VERSION_1_1_0, "0.2.7"),
+            (REPORT_SCHEMA_VERSION_1_0_0, "0.2.7"),
+            (REPORT_SCHEMA_VERSION_1_0_0, "0.2.0"),
+        ] {
+            let r = sign_with(schema, ver, valid_all.clone());
+            verify_report_json(&serde_json::to_string(&r).unwrap())
+                .unwrap_or_else(|e| panic!("valid baseline must pass on {schema}/{ver}: {e}"));
+        }
+
+        // Contradictory cases rejected on BOTH schema 1.1.0 and modern 1.0.0.
+        let mut contradictions: Vec<(&str, ReportPayment)> = Vec::new();
+        for (name, pool) in [
+            ("sapling", DetectedPool::Sapling),
+            ("orchard", DetectedPool::Orchard),
+            ("ironwood", DetectedPool::Ironwood),
+        ] {
+            let mut s_sender = sample_report_payment("a1", pool, 0, 10_000, 120, 200);
+            s_sender.sender_identified = true;
+            contradictions.push((name, s_sender));
+
+            let mut s_norisk = sample_report_payment("a2", pool, 0, 10_000, 120, 200);
+            s_norisk.classification = PaymentClassification::NoRiskIndicators;
+            s_norisk.risk_assessment = Some(RiskAssessment::NoFlags);
+            contradictions.push((name, s_norisk));
+
+            let mut s_risk_mismatch = sample_report_payment("a3", pool, 0, 10_000, 120, 200);
+            s_risk_mismatch.risk_assessment = Some(RiskAssessment::NoFlags);
+            contradictions.push((name, s_risk_mismatch));
+
+            let mut s_vs = sample_report_payment("a4", pool, 0, 10_000, 120, 200);
+            s_vs.verification_status = Some(VerificationStatus::TransparentInputsInspected);
+            contradictions.push((name, s_vs));
+        }
+
+        // Mixed/shielded-funded transparent contradictions.
+        let mut m_sender =
+            sample_report_payment("b1", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        m_sender.sender_identified = true;
+        contradictions.push(("mixed_sender_true", m_sender));
+
+        let mut m_norisk =
+            sample_report_payment("b2", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        m_norisk.classification = PaymentClassification::NoRiskIndicators;
+        m_norisk.risk_assessment = Some(RiskAssessment::NoFlags);
+        contradictions.push(("mixed_no_risk", m_norisk));
+
+        let mut m_risk_only =
+            sample_report_payment("b3", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        m_risk_only.risk_assessment = Some(RiskAssessment::NoFlags);
+        contradictions.push(("mixed_risk_no_flags", m_risk_only));
+
+        let mut m_blank_lim =
+            sample_report_payment("b4", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        m_blank_lim.limitations = "   ".to_string();
+        contradictions.push(("unverifiable_t_blank_lim", m_blank_lim));
+
+        // Transparent-only claiming unverifiable or shielded verification status.
+        let mut t_unv = sample_report_payment("c1", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        t_unv.sender_identified = true;
+        t_unv.verification_status = Some(VerificationStatus::TransparentInputsInspected);
+        t_unv.classification = PaymentClassification::Unverifiable;
+        t_unv.risk_assessment = Some(RiskAssessment::InsufficientVisibility);
+        contradictions.push(("t_inspected_unverifiable", t_unv));
+
+        let mut t_shielded_vs =
+            sample_report_payment("c2", DetectedPool::Transparent, 0, 10_000, 120, 200);
+        t_shielded_vs.verification_status = Some(VerificationStatus::ShieldedUnverifiable);
+        contradictions.push(("t_shielded_vs", t_shielded_vs));
+
+        // Missing verification_status / risk_assessment on modern report.
+        let mut no_vs = sample_report_payment("d1", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        no_vs.verification_status = None;
+        contradictions.push(("missing_vs", no_vs));
+
+        let mut no_ra = sample_report_payment("d2", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        no_ra.risk_assessment = None;
+        contradictions.push(("missing_ra", no_ra));
+
+        for (schema, ver) in [
+            (REPORT_SCHEMA_VERSION_1_1_0, "0.2.7"),
+            (REPORT_SCHEMA_VERSION_1_0_0, "0.2.7"),
+            (REPORT_SCHEMA_VERSION_1_0_0, "0.2.0"),
+        ] {
+            for (label, bad_p) in &contradictions {
+                let r = sign_with(schema, ver, vec![bad_p.clone()]);
+                let err = verify_report_json(&serde_json::to_string(&r).unwrap())
+                    .expect_err(&format!("{label} must fail on {schema}/{ver}"));
+                assert!(
+                    matches!(err, ReportError::ClassificationConsistencyViolation { .. }),
+                    "expected ClassificationConsistencyViolation for {label} on {schema}/{ver}, got {err}"
+                );
+            }
+        }
+
+        // True legacy v0.1.0 report (even with contradictory shielded sender_identified=true)
+        // still verifies with named legacy_classification_consistency_exemption warning.
+        let mut legacy_meta = sample_modern_metadata(&sk);
+        legacy_meta.report_schema_version = REPORT_SCHEMA_VERSION_1_0_0.to_string();
+        legacy_meta.tool_version = "0.1.0".to_string();
+        legacy_meta.report_id = None;
+        legacy_meta.signing_key_fingerprint = None;
+        legacy_meta.scanned_ranges.clear();
+        legacy_meta.unscanned_gaps = None;
+        legacy_meta.coverage_complete = None;
+        legacy_meta.min_confirmations_applied = None;
+        legacy_meta.excluded_unconfirmed_count = None;
+        legacy_meta.end_block_hash = String::new();
+        let mut legacy_p = sample_report_payment("e1", DetectedPool::Sapling, 0, 10_000, 120, 200);
+        legacy_p.confirmations = None;
+        legacy_p.verification_status = None;
+        legacy_p.risk_assessment = None;
+        legacy_p.sender_identified = true;
+        let legacy_r = sign_report_fixture(
+            &sk,
+            legacy_meta,
+            default_methodology(&[]),
+            summarize_report_payments(std::slice::from_ref(&legacy_p)).unwrap(),
+            vec![legacy_p],
+            csv_hash,
+        );
+        let dir = make_isolated_temp_dir("issue5_legacy_exempt");
+        let json_path = dir.join("audit_report.json");
+        fs::write(&json_path, serde_json::to_string_pretty(&legacy_r).unwrap()).unwrap();
+        let verified_legacy = verify_report_file(
+            &json_path,
+            VerifyOptions {
+                json_only: true,
+                expected_pubkey: Some(&hex::encode(sk.verifying_key().to_bytes())),
+                ..Default::default()
+            },
+        )
+        .expect("true legacy v0.1.0 report must verify with exemption");
+        assert!(
+            verified_legacy
+                .legacy_exemptions
+                .iter()
+                .any(|e| e == "legacy_classification_consistency_exemption")
+        );
+        assert!(
+            verified_legacy
+                .legacy_warning()
+                .unwrap()
+                .contains("legacy_classification_consistency_exemption")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
