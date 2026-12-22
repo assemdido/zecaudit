@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -334,6 +334,7 @@ pub enum ReportError {
     AmountOverflow,
     SigningKeyNotFound(String),
     SigningKeyAlreadyExists(String),
+    InsecureKeyDirectory(String),
     KeyPermissionFailed,
     SymlinkNotAllowed(String),
     NotRegularFile(String),
@@ -541,6 +542,12 @@ impl fmt::Display for ReportError {
                 write!(
                     f,
                     "refusing to overwrite existing Ed25519 signing key file at '{path}'"
+                )
+            }
+            ReportError::InsecureKeyDirectory(path) => {
+                write!(
+                    f,
+                    "refusing to create or read Ed25519 signing key inside world-writable non-sticky directory '{path}'; move the key to a private directory (0700)"
                 )
             }
             ReportError::KeyPermissionFailed => {
@@ -911,6 +918,617 @@ pub(crate) fn reject_symlinked_path_and_parents(path: &Path) -> Result<(), Repor
 }
 
 #[cfg(unix)]
+fn is_world_writable_sticky(mode: u32) -> bool {
+    (mode & 0o002) != 0 && (mode & 0o1000) != 0
+}
+
+#[cfg(unix)]
+fn check_key_parent_dir_mode(dir_display: &Path, mode: u32) -> Result<Option<String>, ReportError> {
+    if is_world_writable_non_sticky(mode) {
+        return Err(ReportError::InsecureKeyDirectory(
+            dir_display.display().to_string(),
+        ));
+    }
+    if is_world_writable_sticky(mode) {
+        return Ok(Some(format!(
+            "warning: Ed25519 signing key directory '{}' is world-writable with the sticky bit set; store signing keys in a private directory (0700) instead",
+            dir_display.display()
+        )));
+    }
+    Ok(None)
+}
+
+/// Validates ALL existing ancestor directories for a signing key path without creating directories.
+/// Refuses any world-writable non-sticky directory (`0o0777`) anywhere above the key file on Unix.
+/// When the full parent already exists and is world-writable with the sticky bit (`0o1777`), returns
+/// a warning message; when the key lives inside a private (`0o0700`) subdirectory beneath a sticky
+/// ancestor (such as `/tmp`), no warning is emitted.
+fn check_key_parent_dir_before_access(key_file: &Path) -> Result<Option<String>, ReportError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = normalized_parent_dir(key_file);
+        let full_parent = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|_| ReportError::KeyIoFailed)?
+                .join(parent)
+        };
+
+        let mut cur = PathBuf::new();
+        let mut missing_child = false;
+        let mut last_existing: Option<(PathBuf, u32)> = None;
+
+        for comp in full_parent.components() {
+            match comp {
+                Component::Prefix(p) => {
+                    cur.push(p.as_os_str());
+                    continue;
+                }
+                Component::RootDir => {
+                    cur.push(comp.as_os_str());
+                }
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    cur.push("..");
+                }
+                Component::Normal(name) => {
+                    cur.push(name);
+                }
+            }
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(ReportError::SymlinkNotAllowed(cur.display().to_string()));
+                    }
+                    if !meta.is_dir() {
+                        return Err(ReportError::KeyIoFailed);
+                    }
+                    let mode = meta.permissions().mode();
+                    if is_world_writable_non_sticky(mode) {
+                        return Err(ReportError::InsecureKeyDirectory(cur.display().to_string()));
+                    }
+                    last_existing = Some((cur.clone(), mode));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing_child = true;
+                    break;
+                }
+                Err(_) => return Err(ReportError::KeyIoFailed),
+            }
+        }
+
+        if !missing_child
+            && let Some((dir_path, mode)) = last_existing
+            && is_world_writable_sticky(mode)
+        {
+            return Ok(Some(format!(
+                "warning: Ed25519 signing key directory '{}' is world-writable with the sticky bit set; store signing keys in a private directory (0700) instead",
+                dir_path.display()
+            )));
+        }
+        Ok(None)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = key_file;
+        Ok(None)
+    }
+}
+
+/// Anchored `openat`/`O_NOFOLLOW` directory operations on Linux and macOS (zero external crates).
+/// Eliminates path re-resolution TOCTOU windows for key creation/loading, atomic temp-file writes,
+/// and bundle staging/rename/cleanup. Other Unix platforms and Windows fall back cleanly to
+/// path-based checks as documented in SECURITY.md.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+))]
+mod dirfd_ops {
+    use std::ffi::{CString, c_char, c_int};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+
+    use super::ReportError;
+
+    #[cfg(target_os = "linux")]
+    type ModeT = u32;
+    #[cfg(target_os = "macos")]
+    type ModeT = u16;
+
+    #[cfg(target_os = "linux")]
+    const AT_FDCWD: c_int = -100;
+    #[cfg(target_os = "linux")]
+    const AT_REMOVEDIR: c_int = 0x200;
+    #[cfg(target_os = "linux")]
+    const O_RDONLY: c_int = 0;
+    #[cfg(target_os = "linux")]
+    const O_WRONLY: c_int = 1;
+    #[cfg(target_os = "linux")]
+    const O_CREAT: c_int = 0o100;
+    #[cfg(target_os = "linux")]
+    const O_EXCL: c_int = 0o200;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    const O_DIRECTORY: c_int = 0o200000;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    const O_NOFOLLOW: c_int = 0o400000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_DIRECTORY: c_int = 0o40000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: c_int = 0o100000;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: c_int = 0o2000000;
+    #[cfg(target_os = "linux")]
+    pub(super) const ELOOP: i32 = 40;
+    #[cfg(target_os = "linux")]
+    pub(super) const ENOTDIR: i32 = 20;
+
+    #[cfg(target_os = "macos")]
+    const AT_FDCWD: c_int = -2;
+    #[cfg(target_os = "macos")]
+    const AT_REMOVEDIR: c_int = 0x0080;
+    #[cfg(target_os = "macos")]
+    const O_RDONLY: c_int = 0;
+    #[cfg(target_os = "macos")]
+    const O_WRONLY: c_int = 1;
+    #[cfg(target_os = "macos")]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(target_os = "macos")]
+    const O_EXCL: c_int = 0x0800;
+    #[cfg(target_os = "macos")]
+    const O_DIRECTORY: c_int = 0x100000;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: c_int = 0x1000000;
+    #[cfg(target_os = "macos")]
+    pub(super) const ELOOP: i32 = 62;
+    #[cfg(target_os = "macos")]
+    pub(super) const ENOTDIR: i32 = 20;
+
+    unsafe extern "C" {
+        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
+        fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: ModeT) -> c_int;
+        fn renameat(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+        ) -> c_int;
+        fn linkat(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_int,
+        ) -> c_int;
+        fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
+    }
+
+    fn to_cstring_bytes(bytes: &[u8]) -> io::Result<CString> {
+        CString::new(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    fn open_base_dir(abs: bool) -> io::Result<File> {
+        let base = if abs { c"/" } else { c"." };
+        // SAFETY: `base` is a valid static NUL-terminated C string and `openat` returns either a
+        // fresh owned fd (>= 0) or -1 with errno set.
+        let fd = unsafe { openat(AT_FDCWD, base.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(File::from(owned))
+    }
+
+    pub(super) fn open_dir_nofollow_at_bytes(dir: &File, comp: &[u8]) -> io::Result<File> {
+        let c_name = to_cstring_bytes(comp)?;
+        // SAFETY: `dir.as_raw_fd()` is open for the duration of the call, `c_name` is a valid
+        // NUL-terminated C string, and `openat` returns either a fresh fd or -1.
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is uniquely owned and valid.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(File::from(owned))
+    }
+
+    pub(super) fn open_dir_nofollow_at(dir: &File, name: &str) -> io::Result<File> {
+        open_dir_nofollow_at_bytes(dir, name.as_bytes())
+    }
+
+    pub(super) fn open_file_read_nofollow_at(dir: &File, name: &str) -> io::Result<File> {
+        let c_name = to_cstring_bytes(name.as_bytes())?;
+        // SAFETY: `dir` is open and `c_name` is valid NUL-terminated UTF-8 bytes.
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is uniquely owned and valid.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(File::from(owned))
+    }
+
+    pub(super) fn create_new_file_at(dir: &File, name: &str, mode: u32) -> io::Result<File> {
+        let c_name = to_cstring_bytes(name.as_bytes())?;
+        // SAFETY: `dir` is open, `c_name` is valid, and `O_CREAT` guarantees `openat` reads the
+        // `mode` variadic argument as `unsigned int` (promoted from `mode_t` on both Linux/macOS).
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                mode,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is uniquely owned and valid.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(File::from(owned))
+    }
+
+    pub(super) fn mkdir_at_bytes(dir: &File, comp: &[u8], mode: u32) -> io::Result<()> {
+        let c_name = to_cstring_bytes(comp)?;
+        // SAFETY: `dir` is open and `c_name` is valid.
+        let rc = unsafe { mkdirat(dir.as_raw_fd(), c_name.as_ptr(), mode as ModeT) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn mkdir_at(dir: &File, name: &str, mode: u32) -> io::Result<()> {
+        mkdir_at_bytes(dir, name.as_bytes(), mode)
+    }
+
+    pub(super) fn link_at(dir: &File, old_name: &str, new_name: &str) -> io::Result<()> {
+        let c_old = to_cstring_bytes(old_name.as_bytes())?;
+        let c_new = to_cstring_bytes(new_name.as_bytes())?;
+        // SAFETY: `dir` is open and both C strings are valid. `flags = 0` avoids following symlinks
+        // at the target name.
+        let rc = unsafe {
+            linkat(
+                dir.as_raw_fd(),
+                c_old.as_ptr(),
+                dir.as_raw_fd(),
+                c_new.as_ptr(),
+                0,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn rename_at(dir: &File, old_name: &str, new_name: &str) -> io::Result<()> {
+        let c_old = to_cstring_bytes(old_name.as_bytes())?;
+        let c_new = to_cstring_bytes(new_name.as_bytes())?;
+        // SAFETY: `dir` is open and both C strings are valid.
+        let rc = unsafe {
+            renameat(
+                dir.as_raw_fd(),
+                c_old.as_ptr(),
+                dir.as_raw_fd(),
+                c_new.as_ptr(),
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn unlink_file_at(dir: &File, name: &str) -> io::Result<()> {
+        let c_name = to_cstring_bytes(name.as_bytes())?;
+        // SAFETY: `dir` is open and `c_name` is valid.
+        let rc = unsafe { unlinkat(dir.as_raw_fd(), c_name.as_ptr(), 0) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn unlink_dir_at_bytes(dir: &File, comp: &[u8]) -> io::Result<()> {
+        let c_name = to_cstring_bytes(comp)?;
+        // SAFETY: `dir` is open and `c_name` is valid.
+        let rc = unsafe { unlinkat(dir.as_raw_fd(), c_name.as_ptr(), AT_REMOVEDIR) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn unlink_dir_at(dir: &File, name: &str) -> io::Result<()> {
+        unlink_dir_at_bytes(dir, name.as_bytes())
+    }
+
+    pub(super) fn is_symlink_open_err(err: &io::Error, path_hint: &Path) -> bool {
+        match err.raw_os_error() {
+            Some(ELOOP) => true,
+            Some(ENOTDIR) => {
+                std::fs::symlink_metadata(path_hint).is_ok_and(|m| m.file_type().is_symlink())
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn open_dir_nofollow_walk_with_policy(
+        path: &Path,
+        enforce_key_dir_policy: bool,
+    ) -> Result<File, ReportError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut cur = open_base_dir(path.is_absolute()).map_err(|_| ReportError::KeyIoFailed)?;
+        let mut display = if path.is_absolute() {
+            std::path::PathBuf::from("/")
+        } else {
+            std::path::PathBuf::new()
+        };
+        if enforce_key_dir_policy {
+            let meta = cur.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+            if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                let err_path = if display.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    display.display().to_string()
+                };
+                return Err(ReportError::InsecureKeyDirectory(err_path));
+            }
+        }
+        for comp in path.components() {
+            match comp {
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => continue,
+                Component::ParentDir => {
+                    display.push("..");
+                    cur = open_dir_nofollow_at_bytes(&cur, b"..").map_err(|err| {
+                        if is_symlink_open_err(&err, &display) {
+                            ReportError::SymlinkNotAllowed(display.display().to_string())
+                        } else {
+                            ReportError::KeyIoFailed
+                        }
+                    })?;
+                }
+                Component::Normal(name) => {
+                    display.push(name);
+                    cur = open_dir_nofollow_at_bytes(&cur, name.as_bytes()).map_err(|err| {
+                        if is_symlink_open_err(&err, &display) {
+                            ReportError::SymlinkNotAllowed(display.display().to_string())
+                        } else {
+                            ReportError::KeyIoFailed
+                        }
+                    })?;
+                }
+            }
+            if enforce_key_dir_policy {
+                let meta = cur.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+                if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                    return Err(ReportError::InsecureKeyDirectory(
+                        display.display().to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(cur)
+    }
+
+    pub(super) fn open_dir_nofollow_walk(path: &Path) -> Result<File, ReportError> {
+        open_dir_nofollow_walk_with_policy(path, false)
+    }
+
+    pub(super) fn ensure_private_parent_dir_anchored<F>(
+        parent: &Path,
+        mut set_dir_mode: F,
+        enforce_key_dir_policy: bool,
+    ) -> Result<File, ReportError>
+    where
+        F: FnMut(&File) -> io::Result<()>,
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut cur = open_base_dir(parent.is_absolute()).map_err(|_| ReportError::KeyIoFailed)?;
+        let mut display = if parent.is_absolute() {
+            std::path::PathBuf::from("/")
+        } else {
+            std::path::PathBuf::new()
+        };
+        if enforce_key_dir_policy {
+            let meta = cur.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+            if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                let err_path = if display.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    display.display().to_string()
+                };
+                return Err(ReportError::InsecureKeyDirectory(err_path));
+            }
+        }
+        let mut created: Vec<(File, Vec<u8>)> = Vec::new();
+        let mut creating = false;
+
+        let rollback_created = |created_dirs: Vec<(File, Vec<u8>)>| {
+            for (parent_fd, name) in created_dirs.into_iter().rev() {
+                let _ = unlink_dir_at_bytes(&parent_fd, &name);
+            }
+        };
+
+        for comp in parent.components() {
+            let comp_bytes = match comp {
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => continue,
+                Component::ParentDir => {
+                    display.push("..");
+                    b"..".to_vec()
+                }
+                Component::Normal(name) => {
+                    display.push(name);
+                    name.as_bytes().to_vec()
+                }
+            };
+
+            if !creating {
+                match open_dir_nofollow_at_bytes(&cur, &comp_bytes) {
+                    Ok(next) => {
+                        if enforce_key_dir_policy {
+                            let meta = next.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+                            if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                                return Err(ReportError::InsecureKeyDirectory(
+                                    display.display().to_string(),
+                                ));
+                            }
+                        }
+                        cur = next;
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        if enforce_key_dir_policy {
+                            let meta = cur.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+                            if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                                let err_path = if display
+                                    .parent()
+                                    .is_some_and(|p| !p.as_os_str().is_empty())
+                                {
+                                    display.parent().unwrap().display().to_string()
+                                } else {
+                                    ".".to_string()
+                                };
+                                return Err(ReportError::InsecureKeyDirectory(err_path));
+                            }
+                        }
+                        creating = true;
+                    }
+                    Err(err) if is_symlink_open_err(&err, &display) => {
+                        return Err(ReportError::SymlinkNotAllowed(
+                            display.display().to_string(),
+                        ));
+                    }
+                    Err(_) => return Err(ReportError::KeyIoFailed),
+                }
+            }
+
+            // Hold a dup of `cur` so rollback can unlink via the exact anchored parent dirfd.
+            match mkdir_at_bytes(&cur, &comp_bytes, 0o700) {
+                Ok(()) => {
+                    let parent_clone = cur.try_clone().map_err(|_| ReportError::KeyIoFailed)?;
+                    created.push((parent_clone, comp_bytes.clone()));
+                    let next = match open_dir_nofollow_at_bytes(&cur, &comp_bytes) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            let is_sym = is_symlink_open_err(&err, &display);
+                            rollback_created(created);
+                            return Err(if is_sym {
+                                ReportError::SymlinkNotAllowed(display.display().to_string())
+                            } else {
+                                ReportError::KeyIoFailed
+                            });
+                        }
+                    };
+                    if set_dir_mode(&next).is_err()
+                        || next
+                            .set_permissions(std::fs::Permissions::from_mode(0o700))
+                            .is_err()
+                    {
+                        drop(next);
+                        rollback_created(created);
+                        return Err(ReportError::KeyPermissionFailed);
+                    }
+                    if cur.sync_all().is_err() {
+                        drop(next);
+                        rollback_created(created);
+                        return Err(ReportError::KeyIoFailed);
+                    }
+                    cur = next;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let next = match open_dir_nofollow_at_bytes(&cur, &comp_bytes) {
+                        Ok(f) => f,
+                        Err(open_err) => {
+                            let is_sym = is_symlink_open_err(&open_err, &display);
+                            rollback_created(created);
+                            return Err(if is_sym {
+                                ReportError::SymlinkNotAllowed(display.display().to_string())
+                            } else {
+                                ReportError::KeyIoFailed
+                            });
+                        }
+                    };
+                    if set_dir_mode(&next).is_err()
+                        || next
+                            .set_permissions(std::fs::Permissions::from_mode(0o700))
+                            .is_err()
+                    {
+                        drop(next);
+                        rollback_created(created);
+                        return Err(ReportError::KeyPermissionFailed);
+                    }
+                    cur = next;
+                }
+                Err(_) => {
+                    rollback_created(created);
+                    return Err(ReportError::KeyIoFailed);
+                }
+            }
+        }
+
+        Ok(cur)
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))
+))]
 fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     let f = File::open(dir)?;
     f.sync_all()
@@ -922,9 +1540,14 @@ fn fsync_dir(_dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn apply_dir_mode_0700(dir: &Path) -> std::io::Result<()> {
+type DirModeTarget = File;
+#[cfg(not(unix))]
+type DirModeTarget = Path;
+
+#[cfg(unix)]
+fn apply_dir_mode_0700(dir: &File) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    dir.set_permissions(fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(not(unix))]
@@ -943,12 +1566,25 @@ fn apply_file_mode_0600(_file: &File) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+)))]
 fn ensure_private_parent_dir_with_hook<F>(
     parent: &Path,
     mut set_dir_mode: F,
 ) -> Result<(), ReportError>
 where
-    F: FnMut(&Path) -> std::io::Result<()>,
+    F: FnMut(&DirModeTarget) -> std::io::Result<()>,
 {
     if parent.as_os_str().is_empty() || parent == Path::new(".") {
         return Ok(());
@@ -990,7 +1626,11 @@ where
         match builder.create(&dir) {
             Ok(()) => {
                 created_dirs.push(dir.clone());
-                if set_dir_mode(&dir).is_err() {
+                #[cfg(unix)]
+                let mode_res = File::open(&dir).and_then(|f| set_dir_mode(&f));
+                #[cfg(not(unix))]
+                let mode_res = set_dir_mode(&dir);
+                if mode_res.is_err() {
                     for created in created_dirs.into_iter().rev() {
                         let _ = fs::remove_dir(&created);
                     }
@@ -1011,9 +1651,11 @@ where
                 if !meta.is_dir() {
                     return Err(ReportError::KeyIoFailed);
                 }
-                // Re-impose 0700 on a newly created directory created concurrently during the race
-                // so a retry or racing creator cannot proceed with permissive permissions.
-                set_dir_mode(&dir).map_err(|_| ReportError::KeyPermissionFailed)?;
+                #[cfg(unix)]
+                let mode_res = File::open(&dir).and_then(|f| set_dir_mode(&f));
+                #[cfg(not(unix))]
+                let mode_res = set_dir_mode(&dir);
+                mode_res.map_err(|_| ReportError::KeyPermissionFailed)?;
             }
             Err(_) => {
                 for created in created_dirs.into_iter().rev() {
@@ -1044,6 +1686,7 @@ fn is_signing_key_temp_name(entry_name: &str, key_file_name: &str) -> Option<u32
 }
 
 fn detect_stale_signing_key_temp_files(parent: &Path, key_file_name: &str) -> Vec<String> {
+    #[allow(unused_mut)]
     let mut warnings = Vec::new();
     let current_pid = std::process::id();
     let Ok(entries) = fs::read_dir(parent) else {
@@ -1086,8 +1729,11 @@ fn random_hex_16() -> String {
 
 /// Writes `key_hex` atomically to `key_file` using a unique `create_new` temp file in the same
 /// directory, fatal `0600` permissions on Unix, `fsync`, non-overwriting `hard_link` publish,
-/// temp unlink, and directory `fsync`. Returns `Ok((true, warnings))` if this call created
-/// `key_file`, or `Ok((false, warnings))` if another writer won the race and `exclusive` is `false`.
+/// temp unlink, and directory `fsync`. On Linux/macOS, operations are anchored to an opened
+/// `dirfd` (`openat`/`O_NOFOLLOW`/`linkat`/`unlinkat`). Refuses world-writable non-sticky key
+/// directories on Unix and emits a warning for world-writable sticky key directories.
+/// Returns `Ok((true, warnings))` if this call created `key_file`, or `Ok((false, warnings))` if
+/// another writer won the race and `exclusive` is `false`.
 fn write_signing_key_atomic_with_hooks<FD, FF>(
     key_file: &Path,
     key_hex: &str,
@@ -1096,95 +1742,274 @@ fn write_signing_key_atomic_with_hooks<FD, FF>(
     mut set_file_mode: FF,
 ) -> Result<(bool, Vec<String>), ReportError>
 where
-    FD: FnMut(&Path) -> std::io::Result<()>,
+    FD: FnMut(&DirModeTarget) -> std::io::Result<()>,
     FF: FnMut(&File) -> std::io::Result<()>,
 {
     reject_symlinked_path_and_parents(key_file)?;
+    let _ = check_key_parent_dir_before_access(key_file)?;
     let parent = normalized_parent_dir(key_file);
-    ensure_private_parent_dir_with_hook(parent, set_dir_mode)?;
-
     let file_name = key_file
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or(ReportError::KeyIoFailed)?;
-    let warnings = detect_stale_signing_key_temp_files(parent, file_name);
-    let tmp_path = parent.join(format!(
+    let tmp_name = format!(
         ".{file_name}.tmp.{}.{}",
         std::process::id(),
         random_hex_16()
-    ));
+    );
 
-    let write_res: Result<(), ReportError> = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent_dir = dirfd_ops::ensure_private_parent_dir_anchored(parent, set_dir_mode, true)?;
+        let parent_mode = parent_dir
+            .metadata()
+            .map_err(|_| ReportError::KeyIoFailed)?
+            .permissions()
+            .mode();
+        #[allow(unused_mut)]
+        let mut warnings = Vec::new();
+        if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
+            warnings.push(dir_warn);
         }
-        let mut file = opts.open(&tmp_path).map_err(|_| ReportError::KeyIoFailed)?;
-        set_file_mode(&file).map_err(|_| ReportError::KeyPermissionFailed)?;
-        file.write_all(key_hex.as_bytes())
-            .map_err(|_| ReportError::KeyIoFailed)?;
-        file.sync_all().map_err(|_| ReportError::KeyIoFailed)?;
-        drop(file);
-        Ok(())
-    })();
+        warnings.extend(detect_stale_signing_key_temp_files(parent, file_name));
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+        let write_res: Result<(), ReportError> = (|| {
+            let mut file = dirfd_ops::create_new_file_at(&parent_dir, &tmp_name, 0o600)
+                .map_err(|_| ReportError::KeyIoFailed)?;
+            set_file_mode(&file).map_err(|_| ReportError::KeyPermissionFailed)?;
+            file.write_all(key_hex.as_bytes())
+                .map_err(|_| ReportError::KeyIoFailed)?;
+            file.sync_all().map_err(|_| ReportError::KeyIoFailed)?;
+            drop(file);
+            Ok(())
+        })();
 
-    // Re-check symlink policy immediately before publishing.
-    if let Err(err) = reject_symlinked_path_and_parents(key_file) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    match fs::hard_link(&tmp_path, key_file) {
-        Ok(()) => {
-            fs::remove_file(&tmp_path).map_err(|_| ReportError::KeyIoFailed)?;
-            fsync_dir(parent).map_err(|_| ReportError::KeyIoFailed)?;
-            Ok((true, warnings))
+        if let Err(err) = write_res {
+            let _ = dirfd_ops::unlink_file_at(&parent_dir, &tmp_name);
+            return Err(err);
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(&tmp_path);
-            if exclusive {
-                Err(ReportError::SigningKeyAlreadyExists(
-                    key_file.display().to_string(),
-                ))
-            } else {
-                Ok((false, warnings))
+
+        match dirfd_ops::link_at(&parent_dir, &tmp_name, file_name) {
+            Ok(()) => {
+                dirfd_ops::unlink_file_at(&parent_dir, &tmp_name)
+                    .map_err(|_| ReportError::KeyIoFailed)?;
+                parent_dir
+                    .sync_all()
+                    .map_err(|_| ReportError::KeyIoFailed)?;
+                Ok((true, warnings))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = dirfd_ops::unlink_file_at(&parent_dir, &tmp_name);
+                if exclusive {
+                    Err(ReportError::SigningKeyAlreadyExists(
+                        key_file.display().to_string(),
+                    ))
+                } else {
+                    Ok((false, warnings))
+                }
+            }
+            Err(_) => {
+                let _ = dirfd_ops::unlink_file_at(&parent_dir, &tmp_name);
+                Err(ReportError::KeyIoFailed)
             }
         }
-        Err(_) => {
+    }
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    )))]
+    {
+        ensure_private_parent_dir_with_hook(parent, set_dir_mode)?;
+        #[allow(unused_mut)]
+        let mut warnings = Vec::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = fs::metadata(parent)
+                .map_err(|_| ReportError::KeyIoFailed)?
+                .permissions()
+                .mode();
+            if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
+                warnings.push(dir_warn);
+            }
+        }
+        warnings.extend(detect_stale_signing_key_temp_files(parent, file_name));
+        let tmp_path = parent.join(&tmp_name);
+
+        let write_res: Result<(), ReportError> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path).map_err(|_| ReportError::KeyIoFailed)?;
+            set_file_mode(&file).map_err(|_| ReportError::KeyPermissionFailed)?;
+            file.write_all(key_hex.as_bytes())
+                .map_err(|_| ReportError::KeyIoFailed)?;
+            file.sync_all().map_err(|_| ReportError::KeyIoFailed)?;
+            drop(file);
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp_path);
-            Err(ReportError::KeyIoFailed)
+            return Err(err);
+        }
+
+        if let Err(err) = reject_symlinked_path_and_parents(key_file) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        match fs::hard_link(&tmp_path, key_file) {
+            Ok(()) => {
+                fs::remove_file(&tmp_path).map_err(|_| ReportError::KeyIoFailed)?;
+                fsync_dir(parent).map_err(|_| ReportError::KeyIoFailed)?;
+                Ok((true, warnings))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp_path);
+                if exclusive {
+                    Err(ReportError::SigningKeyAlreadyExists(
+                        key_file.display().to_string(),
+                    ))
+                } else {
+                    Ok((false, warnings))
+                }
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(ReportError::KeyIoFailed)
+            }
         }
     }
 }
 
 /// Reads a secret key file with symlink rejection on the path and all parent directories,
-/// regular-file validation, permissive-mode warning on Unix (inspected on the open handle),
-/// and strict byte bounds into `Zeroizing<String>`.
-pub(crate) fn read_secret_file_bounded(
+/// world-writable key directory enforcement on Unix, regular-file validation, permissive-mode
+/// warning on Unix (inspected on the open handle), and strict byte bounds into `Zeroizing<String>`.
+fn read_secret_file_bounded_with_warnings(
     path: &Path,
     max_bytes: u64,
-) -> Result<Zeroizing<String>, ReportError> {
+) -> Result<(Zeroizing<String>, Vec<String>), ReportError> {
     reject_symlinked_path_and_parents(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(ReportError::SymlinkNotAllowed(path.display().to_string()));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ReportError::SigningKeyNotFound(path.display().to_string()));
-        }
-        Err(_) => return Err(ReportError::KeyIoFailed),
-    }
+    let _ = check_key_parent_dir_before_access(path)?;
+    #[allow(unused_mut)]
+    let mut warnings = Vec::new();
 
-    let file = File::open(path).map_err(|_| ReportError::KeyIoFailed)?;
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    let file = {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = normalized_parent_dir(path);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(ReportError::KeyIoFailed)?;
+        let parent_dir = match dirfd_ops::open_dir_nofollow_walk_with_policy(parent, true) {
+            Ok(d) => d,
+            Err(ReportError::KeyIoFailed) => match fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ReportError::SigningKeyNotFound(path.display().to_string()));
+                }
+                _ => return Err(ReportError::KeyIoFailed),
+            },
+            Err(err) => return Err(err),
+        };
+        let parent_mode = parent_dir
+            .metadata()
+            .map_err(|_| ReportError::KeyIoFailed)?
+            .permissions()
+            .mode();
+        if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
+            warnings.push(dir_warn);
+        }
+        dirfd_ops::open_file_read_nofollow_at(&parent_dir, file_name).map_err(|err| {
+            if dirfd_ops::is_symlink_open_err(&err, path) {
+                ReportError::SymlinkNotAllowed(path.display().to_string())
+            } else if err.kind() == std::io::ErrorKind::NotFound {
+                ReportError::SigningKeyNotFound(path.display().to_string())
+            } else {
+                ReportError::KeyIoFailed
+            }
+        })?
+    };
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    )))]
+    let file = {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ReportError::SymlinkNotAllowed(path.display().to_string()));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ReportError::SigningKeyNotFound(path.display().to_string()));
+            }
+            Err(_) => return Err(ReportError::KeyIoFailed),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = normalized_parent_dir(path);
+            let parent_mode = fs::metadata(parent)
+                .map_err(|_| ReportError::KeyIoFailed)?
+                .permissions()
+                .mode();
+            if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
+                warnings.push(dir_warn);
+            }
+        }
+        File::open(path).map_err(|_| ReportError::KeyIoFailed)?
+    };
+
     let meta = file.metadata().map_err(|_| ReportError::KeyIoFailed)?;
     if !meta.is_file() {
         return Err(ReportError::NotRegularFile(path.display().to_string()));
@@ -1194,10 +2019,10 @@ pub(crate) fn read_secret_file_bounded(
     {
         use std::os::unix::fs::PermissionsExt;
         if (meta.permissions().mode() & 0o077) != 0 {
-            eprintln!(
+            warnings.push(format!(
                 "warning: Ed25519 signing key file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect key material",
                 path.display()
-            );
+            ));
         }
     }
 
@@ -1210,7 +2035,7 @@ pub(crate) fn read_secret_file_bounded(
     }
     let raw_bytes = std::mem::take(&mut *buf);
     match String::from_utf8(raw_bytes) {
-        Ok(s) => Ok(Zeroizing::new(s)),
+        Ok(s) => Ok((Zeroizing::new(s), warnings)),
         Err(err) => {
             let _zeroed = Zeroizing::new(err.into_bytes());
             Err(ReportError::InvalidSigningKey)
@@ -1218,10 +2043,22 @@ pub(crate) fn read_secret_file_bounded(
     }
 }
 
-/// Loads an existing Ed25519 signing key from `key_file`, zeroizing intermediate secret buffers.
-/// Never prints or includes raw private key bytes in errors or logs.
-pub fn load_existing_signing_key(key_file: &Path) -> Result<SigningKey, ReportError> {
-    let raw = read_secret_file_bounded(key_file, MAX_KEY_FILE_BYTES)?;
+#[cfg(test)]
+pub(crate) fn read_secret_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Zeroizing<String>, ReportError> {
+    let (contents, warnings) = read_secret_file_bounded_with_warnings(path, max_bytes)?;
+    for w in warnings {
+        eprintln!("{w}");
+    }
+    Ok(contents)
+}
+
+fn load_existing_signing_key_with_warnings(
+    key_file: &Path,
+) -> Result<(SigningKey, Vec<String>), ReportError> {
+    let (raw, warnings) = read_secret_file_bounded_with_warnings(key_file, MAX_KEY_FILE_BYTES)?;
     let decoded =
         Zeroizing::new(hex::decode(raw.trim()).map_err(|_| ReportError::InvalidSigningKey)?);
     if decoded.len() != 32 {
@@ -1229,14 +2066,26 @@ pub fn load_existing_signing_key(key_file: &Path) -> Result<SigningKey, ReportEr
     }
     let mut key_bytes = Zeroizing::new([0u8; 32]);
     key_bytes.copy_from_slice(&decoded);
-    Ok(SigningKey::from_bytes(&key_bytes))
+    Ok((SigningKey::from_bytes(&key_bytes), warnings))
+}
+
+/// Loads an existing Ed25519 signing key from `key_file`, zeroizing intermediate secret buffers.
+/// Never prints or includes raw private key bytes in errors or logs.
+pub fn load_existing_signing_key(key_file: &Path) -> Result<SigningKey, ReportError> {
+    let (sk, warnings) = load_existing_signing_key_with_warnings(key_file)?;
+    for w in warnings {
+        eprintln!("{w}");
+    }
+    Ok(sk)
 }
 
 /// Explicitly generates a new Ed25519 signing key atomically at `key_file` with 0600 permissions
 /// on Unix (and 0700 on any newly created parent directories). Fails closed if `key_file` already
-/// exists or if `key_file` or any parent directory is a symlink.
+/// exists, if `key_file` or any parent directory is a symlink, or if the parent directory is
+/// world-writable without the sticky bit.
 pub fn init_signing_key(key_file: &Path) -> Result<SigningKeyInitResult, ReportError> {
     reject_symlinked_path_and_parents(key_file)?;
+    let _ = check_key_parent_dir_before_access(key_file)?;
     match fs::symlink_metadata(key_file) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(ReportError::SymlinkNotAllowed(
@@ -1282,13 +2131,17 @@ fn load_or_generate_signing_key_with_warnings(
     key_file: &Path,
 ) -> Result<(SigningKey, bool, Vec<String>), ReportError> {
     reject_symlinked_path_and_parents(key_file)?;
+    let _ = check_key_parent_dir_before_access(key_file)?;
     match fs::symlink_metadata(key_file) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(ReportError::SymlinkNotAllowed(
                 key_file.display().to_string(),
             ));
         }
-        Ok(_) => return Ok((load_existing_signing_key(key_file)?, false, Vec::new())),
+        Ok(_) => {
+            let (sk, warnings) = load_existing_signing_key_with_warnings(key_file)?;
+            return Ok((sk, false, warnings));
+        }
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
             return Err(ReportError::KeyIoFailed);
         }
@@ -1300,7 +2153,7 @@ fn load_or_generate_signing_key_with_warnings(
     let signing_key = SigningKey::from_bytes(&seed);
     let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
-    let (won, warnings) = write_signing_key_atomic_with_hooks(
+    let (won, mut warnings) = write_signing_key_atomic_with_hooks(
         key_file,
         &key_hex,
         false,
@@ -1311,7 +2164,9 @@ fn load_or_generate_signing_key_with_warnings(
     if won {
         Ok((signing_key, true, warnings))
     } else {
-        Ok((load_existing_signing_key(key_file)?, false, warnings))
+        let (sk, load_warnings) = load_existing_signing_key_with_warnings(key_file)?;
+        warnings.extend(load_warnings);
+        Ok((sk, false, warnings))
     }
 }
 
@@ -1713,17 +2568,42 @@ pub(crate) fn normalized_parent_dir(target: &Path) -> &Path {
 }
 
 /// Writes `bytes` to a sibling temporary file in the same directory (with `unix_mode` on Unix),
-/// calls `sync_all()`, and atomically renames it into place at `target`.
+/// calls `sync_all()`, and atomically renames it into place at `target`. On Linux/macOS, temp
+/// creation, rename, and parent `fsync` are anchored to an opened `dirfd`.
 fn write_file_atomic_with_mode(
     target: &Path,
     bytes: &[u8],
     unix_mode: u32,
 ) -> Result<(), ReportError> {
     let parent = normalized_parent_dir(target);
-    #[cfg(unix)]
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("report");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        random_hex_16()
+    );
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(parent)
+        let parent_dir = dirfd_ops::open_dir_nofollow_walk(parent)
+            .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        if let Ok(meta) = parent_dir.metadata()
             && is_world_writable_non_sticky(meta.permissions().mode())
         {
             eprintln!(
@@ -1731,52 +2611,91 @@ fn write_file_atomic_with_mode(
                 parent.display()
             );
         }
-    }
-    #[cfg(not(unix))]
-    let _ = unix_mode;
 
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("report");
-    let nan = format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        random_hex_16()
-    );
-    let tmp_path = parent.join(nan);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = dirfd_ops::create_new_file_at(&parent_dir, &tmp_name, unix_mode)?;
+            f.set_permissions(fs::Permissions::from_mode(unix_mode))?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(unix_mode);
+        if let Err(err) = write_res {
+            let _ = dirfd_ops::unlink_file_at(&parent_dir, &tmp_name);
+            return Err(ReportError::WriteReportFailed(err.to_string()));
         }
-        let mut f = opts.open(&tmp_path)?;
+
+        if let Err(err) = dirfd_ops::rename_at(&parent_dir, &tmp_name, file_name) {
+            let _ = dirfd_ops::unlink_file_at(&parent_dir, &tmp_name);
+            return Err(ReportError::WriteReportFailed(err.to_string()));
+        }
+        parent_dir
+            .sync_all()
+            .map_err(|err| ReportError::WriteReportFailed(err.to_string()))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    )))]
+    {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(unix_mode))?;
+            if let Ok(meta) = fs::metadata(parent)
+                && is_world_writable_non_sticky(meta.permissions().mode())
+            {
+                eprintln!(
+                    "warning: report output directory '{}' is world-writable without the sticky bit; exported files are written with {unix_mode:04o} permissions, but a private directory (0700/0755) is recommended",
+                    parent.display()
+                );
+            }
         }
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+
+        let tmp_path = parent.join(&tmp_name);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(unix_mode);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(unix_mode))?;
+            }
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ReportError::WriteReportFailed(err.to_string()));
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ReportError::WriteReportFailed(err.to_string()));
+        }
+        fsync_dir(parent).map_err(|err| ReportError::WriteReportFailed(err.to_string()))?;
         Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ReportError::WriteReportFailed(err.to_string()));
     }
-
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ReportError::WriteReportFailed(err.to_string()));
-    }
-    fsync_dir(parent).map_err(|err| ReportError::WriteReportFailed(err.to_string()))?;
-
-    Ok(())
 }
 
 /// Writes `bytes` atomically with `0600` permissions on Unix.
@@ -1826,8 +2745,148 @@ fn validate_bundle_dir_contents(dir: &Path) -> Result<Vec<PathBuf>, ReportError>
     Ok(files)
 }
 
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+))]
+fn validate_bundle_dir_contents_at(
+    parent_dir: &File,
+    dir_name: &str,
+    dir_display: &Path,
+) -> Result<(File, Vec<String>), ReportError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir_file = match dirfd_ops::open_dir_nofollow_at(parent_dir, dir_name) {
+        Ok(f) => f,
+        Err(err) if dirfd_ops::is_symlink_open_err(&err, dir_display) => {
+            return Err(ReportError::SymlinkNotAllowed(
+                dir_display.display().to_string(),
+            ));
+        }
+        Err(err) if err.raw_os_error() == Some(dirfd_ops::ENOTDIR) => {
+            return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
+                "output path '{}' exists and is not a directory",
+                dir_display.display()
+            )));
+        }
+        Err(err) => return Err(ReportError::OutDirCreateFailed(err.to_string())),
+    };
+    let dir_meta = dir_file
+        .metadata()
+        .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+    let path_meta = fs::symlink_metadata(dir_display)
+        .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+    if path_meta.file_type().is_symlink() {
+        return Err(ReportError::SymlinkNotAllowed(
+            dir_display.display().to_string(),
+        ));
+    }
+    if path_meta.dev() != dir_meta.dev() || path_meta.ino() != dir_meta.ino() {
+        return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
+            "output directory '{}' changed concurrently during validation",
+            dir_display.display()
+        )));
+    }
+
+    let mut names = Vec::new();
+    let entries =
+        fs::read_dir(dir_display).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        let name = entry.file_name();
+        let name_str = name.to_str().unwrap_or("");
+        let ft = entry
+            .file_type()
+            .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        if ft.is_symlink() {
+            return Err(ReportError::SymlinkNotAllowed(
+                dir_display.join(&name).display().to_string(),
+            ));
+        }
+        if !BUNDLE_FILENAMES.contains(&name_str) || !ft.is_file() {
+            return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
+                "output directory '{}' contains unexpected non-bundle entry '{}'; use a dedicated report directory",
+                dir_display.display(),
+                name.to_string_lossy()
+            )));
+        }
+        let item_file = match dirfd_ops::open_file_read_nofollow_at(&dir_file, name_str) {
+            Ok(f) => f,
+            Err(err) if dirfd_ops::is_symlink_open_err(&err, &dir_display.join(name_str)) => {
+                return Err(ReportError::SymlinkNotAllowed(
+                    dir_display.join(name_str).display().to_string(),
+                ));
+            }
+            Err(err) => return Err(ReportError::OutDirCreateFailed(err.to_string())),
+        };
+        let item_meta = item_file
+            .metadata()
+            .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        if !item_meta.is_file() {
+            return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
+                "output directory '{}' contains unexpected non-regular entry '{}'; use a dedicated report directory",
+                dir_display.display(),
+                name_str
+            )));
+        }
+        names.push(name_str.to_string());
+    }
+    Ok((dir_file, names))
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+))]
+fn remove_validated_bundle_dir_at(
+    parent_dir: &File,
+    dir_name: &str,
+    dir_display: &Path,
+) -> Result<(), ReportError> {
+    let (dir_file, names) = validate_bundle_dir_contents_at(parent_dir, dir_name, dir_display)?;
+    for name in names {
+        dirfd_ops::unlink_file_at(&dir_file, &name)
+            .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    }
+    drop(dir_file);
+    dirfd_ops::unlink_dir_at(parent_dir, dir_name)
+        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    Ok(())
+}
+
 /// Removes a bundle directory ONLY after re-validating that it contains strictly expected bundle
 /// files and no symlinks or foreign entries. Never calls recursive `remove_dir_all`.
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+)))]
 fn remove_validated_bundle_dir(dir: &Path) -> Result<(), ReportError> {
     let files = validate_bundle_dir_contents(dir)?;
     for path in files {
@@ -1911,6 +2970,20 @@ fn recover_and_cleanup_bundle_temps(
     normalized: &Path,
     parent: &Path,
     out_dir_name: &str,
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    parent_dir: &File,
     warnings: &mut Vec<String>,
 ) -> Result<(), ReportError> {
     let entries = match fs::read_dir(parent) {
@@ -1927,9 +3000,9 @@ fn recover_and_cleanup_bundle_temps(
             continue;
         };
         if is_scoped_bundle_temp_name(name_str, "backup", out_dir_name) {
-            orphan_backups.push(entry.path());
+            orphan_backups.push((name_str.to_string(), entry.path()));
         } else if is_scoped_bundle_temp_name(name_str, "staging", out_dir_name) {
-            stale_stagings.push(entry.path());
+            stale_stagings.push((name_str.to_string(), entry.path()));
         }
     }
     orphan_backups.sort();
@@ -1949,16 +3022,58 @@ fn recover_and_cleanup_bundle_temps(
                 orphan_backups.len()
             )));
         }
-        let backup = &orphan_backups[0];
-        let _ = validate_bundle_dir_contents(backup)?;
-        fs::rename(backup, normalized).map_err(|e| {
-            ReportError::WriteReportFailed(format!(
-                "failed to recover orphan backup '{}' to '{}': {e}",
-                backup.display(),
-                normalized.display()
-            ))
-        })?;
-        fsync_dir(parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        let (backup_name, backup) = &orphan_backups[0];
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        ))]
+        {
+            let _ = validate_bundle_dir_contents_at(parent_dir, backup_name, backup)?;
+            dirfd_ops::rename_at(parent_dir, backup_name, out_dir_name).map_err(|e| {
+                ReportError::WriteReportFailed(format!(
+                    "failed to recover orphan backup '{}' to '{}': {e}",
+                    backup.display(),
+                    normalized.display()
+                ))
+            })?;
+            parent_dir
+                .sync_all()
+                .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        }
+        #[cfg(not(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        )))]
+        {
+            let _ = backup_name;
+            let _ = validate_bundle_dir_contents(backup)?;
+            fs::rename(backup, normalized).map_err(|e| {
+                ReportError::WriteReportFailed(format!(
+                    "failed to recover orphan backup '{}' to '{}': {e}",
+                    backup.display(),
+                    normalized.display()
+                ))
+            })?;
+            fsync_dir(parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        }
         warnings.push(format!(
             "warning: recovered orphan backup bundle '{}' back to '{}' after a previous interrupted export",
             backup.display(),
@@ -1966,9 +3081,44 @@ fn recover_and_cleanup_bundle_temps(
         ));
     }
 
-    for stale in stale_stagings {
-        remove_validated_bundle_dir(&stale)?;
-        fsync_dir(parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    for (stale_name, stale) in stale_stagings {
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        ))]
+        {
+            remove_validated_bundle_dir_at(parent_dir, &stale_name, &stale)?;
+            parent_dir
+                .sync_all()
+                .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        }
+        #[cfg(not(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        )))]
+        {
+            let _ = stale_name;
+            remove_validated_bundle_dir(&stale)?;
+            fsync_dir(parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        }
         warnings.push(format!(
             "warning: removed stale staging directory '{}' left by a previous interrupted export",
             stale.display()
@@ -1978,9 +3128,52 @@ fn recover_and_cleanup_bundle_temps(
     Ok(())
 }
 
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+))]
+fn write_bundle_file_in_staging_at(
+    dir: &File,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), ReportError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = dirfd_ops::create_new_file_at(dir, name, 0o600)
+        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    f.write_all(bytes)
+        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    f.sync_all()
+        .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+)))]
 fn write_bundle_file_in_staging(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), ReportError> {
     let path = dir.join(name);
-    let mut opts = OpenOptions::new();
+    let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -2012,21 +3205,149 @@ fn publish_report_bundle_inner(
 ) -> Result<PublishedBundle, ReportError> {
     let (normalized, parent, out_dir_name) = normalize_and_validate_bundle_out_dir(out_dir)?;
 
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    let parent_dir = if !parent.as_os_str().is_empty() && parent != Path::new(".") {
+        dirfd_ops::ensure_private_parent_dir_anchored(&parent, apply_dir_mode_0700, false)
+            .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?
+    } else {
+        dirfd_ops::open_dir_nofollow_walk(Path::new("."))
+            .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?
+    };
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    )))]
     if !parent.as_os_str().is_empty() && parent != Path::new(".") {
         ensure_private_parent_dir_with_hook(&parent, apply_dir_mode_0700)
             .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
     }
 
+    #[allow(unused_mut)]
     let mut warnings = Vec::new();
-    recover_and_cleanup_bundle_temps(&normalized, &parent, &out_dir_name, &mut warnings)?;
+    recover_and_cleanup_bundle_temps(
+        &normalized,
+        &parent,
+        &out_dir_name,
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        ))]
+        &parent_dir,
+        &mut warnings,
+    )?;
 
-    #[cfg(unix)]
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    let existing_mode = match dirfd_ops::open_dir_nofollow_at(&parent_dir, &out_dir_name) {
+        Ok(f) => {
+            use std::os::unix::fs::PermissionsExt;
+            f.metadata().ok().map(|m| m.permissions().mode() & 0o777)
+        }
+        Err(_) => None,
+    };
+    #[cfg(all(
+        unix,
+        not(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        ))
+    ))]
     let existing_mode = fs::symlink_metadata(&normalized).ok().map(|m| {
         use std::os::unix::fs::PermissionsExt;
         m.permissions().mode() & 0o777
     });
 
-    #[cfg(unix)]
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = parent_dir.metadata()
+            && is_world_writable_non_sticky(meta.permissions().mode())
+        {
+            eprintln!(
+                "warning: report output parent directory '{}' is world-writable without the sticky bit; exported files are written with 0600 permissions, but a private directory (0700/0755) is recommended",
+                parent.display()
+            );
+        }
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        ))
+    ))]
     {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = fs::metadata(&parent)
@@ -2039,214 +3360,464 @@ fn publish_report_bundle_inner(
         }
     }
 
-    let staging_dir = parent.join(format!(
+    let staging_name = format!(
         ".zecaudit_bundle_staging.{out_dir_name}.{}.{}",
         std::process::id(),
         random_hex_16()
-    ));
-    fs::create_dir(&staging_dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
-    #[cfg(unix)]
-    {
+    );
+    let staging_dir = parent.join(&staging_name);
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    let res = {
         use std::os::unix::fs::PermissionsExt;
         let mode = existing_mode.unwrap_or(0o700);
-        if let Err(err) = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(mode)) {
-            let _ = remove_validated_bundle_dir(&staging_dir);
+        dirfd_ops::mkdir_at(&parent_dir, &staging_name, mode)
+            .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        let staging_file = match dirfd_ops::open_dir_nofollow_at(&parent_dir, &staging_name) {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+                return Err(ReportError::OutDirCreateFailed(err.to_string()));
+            }
+        };
+        if let Err(err) = staging_file.set_permissions(fs::Permissions::from_mode(mode)) {
+            drop(staging_file);
+            let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
             return Err(ReportError::OutDirCreateFailed(err.to_string()));
         }
-    }
 
-    let stage_res: Result<(), ReportError> = (|| {
-        #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::CsvWrite) {
-            return Err(ReportError::WriteReportFailed(
-                "simulated crash before csv write".to_string(),
-            ));
-        }
-        write_bundle_file_in_staging(&staging_dir, "audit_report.csv", csv_bytes)?;
-        #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::JsonWrite) {
-            return Err(ReportError::WriteReportFailed(
-                "simulated crash after csv write".to_string(),
-            ));
-        }
-        write_bundle_file_in_staging(&staging_dir, "audit_report.json", json_bytes)?;
-        #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::PdfWrite) {
-            return Err(ReportError::WriteReportFailed(
-                "simulated crash after json write".to_string(),
-            ));
-        }
-        write_bundle_file_in_staging(&staging_dir, "audit_report.pdf", pdf_bytes)?;
-        fsync_dir(&staging_dir).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
-        #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::StagingFsync) {
-            return Err(ReportError::WriteReportFailed(
-                "simulated crash after staging fsync".to_string(),
-            ));
-        }
-        Ok(())
-    })();
+        let stage_res: Result<(), ReportError> = (|| {
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::CsvWrite) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash before csv write".to_string(),
+                ));
+            }
+            write_bundle_file_in_staging_at(&staging_file, "audit_report.csv", csv_bytes)?;
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::JsonWrite) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash after csv write".to_string(),
+                ));
+            }
+            write_bundle_file_in_staging_at(&staging_file, "audit_report.json", json_bytes)?;
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::PdfWrite) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash after json write".to_string(),
+                ));
+            }
+            write_bundle_file_in_staging_at(&staging_file, "audit_report.pdf", pdf_bytes)?;
+            staging_file
+                .sync_all()
+                .map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::StagingFsync) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash after staging fsync".to_string(),
+                ));
+            }
+            Ok(())
+        })();
+        drop(staging_file);
 
-    if let Err(err) = stage_res {
-        let _ = remove_validated_bundle_dir(&staging_dir);
-        return Err(err);
-    }
+        if let Err(err) = stage_res {
+            let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+            return Err(err);
+        }
 
-    let out_existed = match fs::symlink_metadata(&normalized) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let _ = remove_validated_bundle_dir(&staging_dir);
-            return Err(ReportError::SymlinkNotAllowed(
-                normalized.display().to_string(),
-            ));
-        }
-        Ok(_) => true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => {
-            let _ = remove_validated_bundle_dir(&staging_dir);
-            return Err(ReportError::OutDirCreateFailed(err.to_string()));
-        }
-    };
+        let out_existed = match dirfd_ops::open_dir_nofollow_at(&parent_dir, &out_dir_name) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) if dirfd_ops::is_symlink_open_err(&err, &normalized) => {
+                let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+                return Err(ReportError::SymlinkNotAllowed(
+                    normalized.display().to_string(),
+                ));
+            }
+            Err(err) => {
+                let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+                return Err(ReportError::OutDirCreateFailed(err.to_string()));
+            }
+        };
 
-    if !out_existed {
-        if let Err(err) = fs::rename(&staging_dir, &normalized) {
-            let _ = remove_validated_bundle_dir(&staging_dir);
-            return Err(ReportError::WriteReportFailed(err.to_string()));
-        }
-        #[cfg(test)]
-        let post_fsync_res: std::io::Result<()> =
-            if crash_point == Some(BundleCrashPoint::PostPublishFsyncFailure) {
-                Err(std::io::Error::other(
-                    "simulated post-publish fsync failure",
-                ))
-            } else {
-                fsync_dir(&parent)
-            };
-        #[cfg(not(test))]
-        let post_fsync_res: std::io::Result<()> = fsync_dir(&parent);
-        if let Err(err) = post_fsync_res {
-            warnings.push(format!(
-                "warning: new report bundle IS LIVE at '{}', but post-publish parent directory fsync failed ({err}); durability across power loss is not guaranteed",
-                normalized.display()
-            ));
-        }
-    } else {
-        let backup_dir = parent.join(format!(
-            ".zecaudit_bundle_backup.{out_dir_name}.{}.{}",
-            std::process::id(),
-            random_hex_16()
-        ));
-        if let Err(err) = fs::rename(&normalized, &backup_dir) {
-            let _ = remove_validated_bundle_dir(&staging_dir);
-            return Err(ReportError::WriteReportFailed(err.to_string()));
-        }
-        if let Err(err) = fsync_dir(&parent) {
-            let rollback_res =
-                fs::rename(&backup_dir, &normalized).and_then(|()| fsync_dir(&parent));
-            let _ = remove_validated_bundle_dir(&staging_dir);
-            return Err(match rollback_res {
-                Ok(()) => ReportError::WriteReportFailed(format!(
-                    "parent directory fsync after backup rename failed ({err}); previous bundle was rolled back"
-                )),
-                Err(rb_err) => ReportError::WriteReportFailed(format!(
-                    "parent directory fsync after backup rename failed ({err}) and rollback failed ({rb_err}); backup remains at '{}'",
-                    backup_dir.display()
-                )),
-            });
-        }
-        #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::BackupRenameHardCrash) {
-            return Err(ReportError::WriteReportFailed(
-                "simulated hard crash after backup rename".to_string(),
-            ));
-        }
-        #[cfg(test)]
-        let swap_res: Result<(), std::io::Error> =
-            if crash_point == Some(BundleCrashPoint::BackupRenameRollback) {
-                Err(std::io::Error::other(
-                    "simulated failure after backup rename before publish",
-                ))
-            } else {
-                fs::rename(&staging_dir, &normalized)
-            };
-        #[cfg(not(test))]
-        let swap_res: Result<(), std::io::Error> = fs::rename(&staging_dir, &normalized);
-        if let Err(err) = swap_res {
-            let rollback_res =
-                fs::rename(&backup_dir, &normalized).and_then(|()| fsync_dir(&parent));
-            let _ = remove_validated_bundle_dir(&staging_dir);
-            return Err(match rollback_res {
-                Ok(()) => ReportError::WriteReportFailed(format!(
-                    "bundle publish rename failed ({err}); previous bundle was rolled back"
-                )),
-                Err(rb_err) => ReportError::WriteReportFailed(format!(
-                    "bundle publish rename failed ({err}) and rollback failed ({rb_err}); backup remains at '{}'",
-                    backup_dir.display()
-                )),
-            });
-        }
-        #[cfg(test)]
-        let post_fsync_res: std::io::Result<()> =
-            if crash_point == Some(BundleCrashPoint::PostPublishFsyncFailure) {
-                Err(std::io::Error::other(
-                    "simulated post-publish fsync failure",
-                ))
-            } else {
-                fsync_dir(&parent)
-            };
-        #[cfg(not(test))]
-        let post_fsync_res: std::io::Result<()> = fsync_dir(&parent);
-        if let Err(err) = post_fsync_res {
-            warnings.push(format!(
-                "warning: new report bundle IS LIVE at '{}', but post-publish parent directory fsync failed ({err}); durability across power loss is not guaranteed",
-                normalized.display()
-            ));
-        }
-        #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::PublishBeforeCleanup) {
-            return Err(ReportError::WriteReportFailed(
-                "simulated crash after publish before backup cleanup".to_string(),
-            ));
-        }
-        #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::InjectForeignFileInBackup) {
-            let _ = fs::write(backup_dir.join("foreign_keep.txt"), b"do-not-delete");
-        }
-        #[cfg(test)]
-        let cleanup_res: Result<(), ReportError> =
-            if crash_point == Some(BundleCrashPoint::PostPublishCleanupFailure) {
-                Err(ReportError::WriteReportFailed(
-                    "simulated backup cleanup failure".to_string(),
-                ))
-            } else {
-                remove_validated_bundle_dir(&backup_dir)
-            };
-        #[cfg(not(test))]
-        let cleanup_res: Result<(), ReportError> = remove_validated_bundle_dir(&backup_dir);
-        match cleanup_res {
-            Ok(()) => {
-                if let Err(err) = fsync_dir(&parent) {
+        if !out_existed {
+            if let Err(err) = dirfd_ops::rename_at(&parent_dir, &staging_name, &out_dir_name) {
+                let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+                return Err(ReportError::WriteReportFailed(err.to_string()));
+            }
+            #[cfg(test)]
+            let post_fsync_res: std::io::Result<()> =
+                if crash_point == Some(BundleCrashPoint::PostPublishFsyncFailure) {
+                    Err(std::io::Error::other(
+                        "simulated post-publish fsync failure",
+                    ))
+                } else {
+                    parent_dir.sync_all()
+                };
+            #[cfg(not(test))]
+            let post_fsync_res: std::io::Result<()> = parent_dir.sync_all();
+            if let Err(err) = post_fsync_res {
+                warnings.push(format!(
+                    "warning: new report bundle IS LIVE at '{}', but post-publish parent directory fsync failed ({err}); durability across power loss is not guaranteed",
+                    normalized.display()
+                ));
+            }
+        } else {
+            let backup_name = format!(
+                ".zecaudit_bundle_backup.{out_dir_name}.{}.{}",
+                std::process::id(),
+                random_hex_16()
+            );
+            let backup_dir = parent.join(&backup_name);
+            if let Err(err) = dirfd_ops::rename_at(&parent_dir, &out_dir_name, &backup_name) {
+                let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+                return Err(ReportError::WriteReportFailed(err.to_string()));
+            }
+            if let Err(err) = parent_dir.sync_all() {
+                let rollback_res = dirfd_ops::rename_at(&parent_dir, &backup_name, &out_dir_name)
+                    .and_then(|()| parent_dir.sync_all());
+                let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+                return Err(match rollback_res {
+                    Ok(()) => ReportError::WriteReportFailed(format!(
+                        "parent directory fsync after backup rename failed ({err}); previous bundle was rolled back"
+                    )),
+                    Err(rb_err) => ReportError::WriteReportFailed(format!(
+                        "parent directory fsync after backup rename failed ({err}) and rollback failed ({rb_err}); backup remains at '{}'",
+                        backup_dir.display()
+                    )),
+                });
+            }
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::BackupRenameHardCrash) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated hard crash after backup rename".to_string(),
+                ));
+            }
+            #[cfg(test)]
+            let swap_res: Result<(), std::io::Error> =
+                if crash_point == Some(BundleCrashPoint::BackupRenameRollback) {
+                    Err(std::io::Error::other(
+                        "simulated failure after backup rename before publish",
+                    ))
+                } else {
+                    dirfd_ops::rename_at(&parent_dir, &staging_name, &out_dir_name)
+                };
+            #[cfg(not(test))]
+            let swap_res: Result<(), std::io::Error> =
+                dirfd_ops::rename_at(&parent_dir, &staging_name, &out_dir_name);
+            if let Err(err) = swap_res {
+                let rollback_res = dirfd_ops::rename_at(&parent_dir, &backup_name, &out_dir_name)
+                    .and_then(|()| parent_dir.sync_all());
+                let _ = remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+                return Err(match rollback_res {
+                    Ok(()) => ReportError::WriteReportFailed(format!(
+                        "bundle publish rename failed ({err}); previous bundle was rolled back"
+                    )),
+                    Err(rb_err) => ReportError::WriteReportFailed(format!(
+                        "bundle publish rename failed ({err}) and rollback failed ({rb_err}); backup remains at '{}'",
+                        backup_dir.display()
+                    )),
+                });
+            }
+            #[cfg(test)]
+            let post_fsync_res: std::io::Result<()> =
+                if crash_point == Some(BundleCrashPoint::PostPublishFsyncFailure) {
+                    Err(std::io::Error::other(
+                        "simulated post-publish fsync failure",
+                    ))
+                } else {
+                    parent_dir.sync_all()
+                };
+            #[cfg(not(test))]
+            let post_fsync_res: std::io::Result<()> = parent_dir.sync_all();
+            if let Err(err) = post_fsync_res {
+                warnings.push(format!(
+                    "warning: new report bundle IS LIVE at '{}', but post-publish parent directory fsync failed ({err}); durability across power loss is not guaranteed",
+                    normalized.display()
+                ));
+            }
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::PublishBeforeCleanup) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash after publish before backup cleanup".to_string(),
+                ));
+            }
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::InjectForeignFileInBackup) {
+                let _ = fs::write(backup_dir.join("foreign_keep.txt"), b"do-not-delete");
+            }
+            #[cfg(test)]
+            let cleanup_res: Result<(), ReportError> =
+                if crash_point == Some(BundleCrashPoint::PostPublishCleanupFailure) {
+                    Err(ReportError::WriteReportFailed(
+                        "simulated backup cleanup failure".to_string(),
+                    ))
+                } else {
+                    remove_validated_bundle_dir_at(&parent_dir, &backup_name, &backup_dir)
+                };
+            #[cfg(not(test))]
+            let cleanup_res: Result<(), ReportError> =
+                remove_validated_bundle_dir_at(&parent_dir, &backup_name, &backup_dir);
+            match cleanup_res {
+                Ok(()) => {
+                    if let Err(err) = parent_dir.sync_all() {
+                        warnings.push(format!(
+                            "warning: new report bundle IS LIVE at '{}', but parent directory fsync after backup cleanup failed ({err})",
+                            normalized.display()
+                        ));
+                    }
+                }
+                Err(err) => {
                     warnings.push(format!(
-                        "warning: new report bundle IS LIVE at '{}', but parent directory fsync after backup cleanup failed ({err})",
-                        normalized.display()
+                        "warning: new report bundle IS LIVE at '{}', but previous backup directory '{}' could not be removed ({err}); it may contain previous report/memo artifacts and should be inspected and removed manually",
+                        normalized.display(),
+                        backup_dir.display()
                     ));
                 }
             }
-            Err(err) => {
-                warnings.push(format!(
-                    "warning: new report bundle IS LIVE at '{}', but previous backup directory '{}' could not be removed ({err}); it may contain previous report/memo artifacts and should be inspected and removed manually",
-                    normalized.display(),
-                    backup_dir.display()
-                ));
+        }
+
+        Ok(PublishedBundle {
+            json_path: normalized.join("audit_report.json"),
+            csv_path: normalized.join("audit_report.csv"),
+            pdf_path: normalized.join("audit_report.pdf"),
+            warnings,
+        })
+    };
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    )))]
+    let res = {
+        fs::create_dir(&staging_dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = existing_mode.unwrap_or(0o700);
+            if let Err(err) = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(mode)) {
+                let _ = remove_validated_bundle_dir(&staging_dir);
+                return Err(ReportError::OutDirCreateFailed(err.to_string()));
             }
         }
-    }
 
-    Ok(PublishedBundle {
-        json_path: normalized.join("audit_report.json"),
-        csv_path: normalized.join("audit_report.csv"),
-        pdf_path: normalized.join("audit_report.pdf"),
-        warnings,
-    })
+        let stage_res: Result<(), ReportError> = (|| {
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::CsvWrite) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash before csv write".to_string(),
+                ));
+            }
+            write_bundle_file_in_staging(&staging_dir, "audit_report.csv", csv_bytes)?;
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::JsonWrite) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash after csv write".to_string(),
+                ));
+            }
+            write_bundle_file_in_staging(&staging_dir, "audit_report.json", json_bytes)?;
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::PdfWrite) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash after json write".to_string(),
+                ));
+            }
+            write_bundle_file_in_staging(&staging_dir, "audit_report.pdf", pdf_bytes)?;
+            fsync_dir(&staging_dir).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::StagingFsync) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash after staging fsync".to_string(),
+                ));
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = stage_res {
+            let _ = remove_validated_bundle_dir(&staging_dir);
+            return Err(err);
+        }
+
+        let out_existed = match fs::symlink_metadata(&normalized) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = remove_validated_bundle_dir(&staging_dir);
+                return Err(ReportError::SymlinkNotAllowed(
+                    normalized.display().to_string(),
+                ));
+            }
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                let _ = remove_validated_bundle_dir(&staging_dir);
+                return Err(ReportError::OutDirCreateFailed(err.to_string()));
+            }
+        };
+
+        if !out_existed {
+            if let Err(err) = fs::rename(&staging_dir, &normalized) {
+                let _ = remove_validated_bundle_dir(&staging_dir);
+                return Err(ReportError::WriteReportFailed(err.to_string()));
+            }
+            #[cfg(test)]
+            let post_fsync_res: std::io::Result<()> =
+                if crash_point == Some(BundleCrashPoint::PostPublishFsyncFailure) {
+                    Err(std::io::Error::other(
+                        "simulated post-publish fsync failure",
+                    ))
+                } else {
+                    fsync_dir(&parent)
+                };
+            #[cfg(not(test))]
+            let post_fsync_res: std::io::Result<()> = fsync_dir(&parent);
+            if let Err(err) = post_fsync_res {
+                warnings.push(format!(
+                    "warning: new report bundle IS LIVE at '{}', but post-publish parent directory fsync failed ({err}); durability across power loss is not guaranteed",
+                    normalized.display()
+                ));
+            }
+        } else {
+            let backup_dir = parent.join(format!(
+                ".zecaudit_bundle_backup.{out_dir_name}.{}.{}",
+                std::process::id(),
+                random_hex_16()
+            ));
+            if let Err(err) = fs::rename(&normalized, &backup_dir) {
+                let _ = remove_validated_bundle_dir(&staging_dir);
+                return Err(ReportError::WriteReportFailed(err.to_string()));
+            }
+            if let Err(err) = fsync_dir(&parent) {
+                let rollback_res =
+                    fs::rename(&backup_dir, &normalized).and_then(|()| fsync_dir(&parent));
+                let _ = remove_validated_bundle_dir(&staging_dir);
+                return Err(match rollback_res {
+                    Ok(()) => ReportError::WriteReportFailed(format!(
+                        "parent directory fsync after backup rename failed ({err}); previous bundle was rolled back"
+                    )),
+                    Err(rb_err) => ReportError::WriteReportFailed(format!(
+                        "parent directory fsync after backup rename failed ({err}) and rollback failed ({rb_err}); backup remains at '{}'",
+                        backup_dir.display()
+                    )),
+                });
+            }
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::BackupRenameHardCrash) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated hard crash after backup rename".to_string(),
+                ));
+            }
+            #[cfg(test)]
+            let swap_res: Result<(), std::io::Error> =
+                if crash_point == Some(BundleCrashPoint::BackupRenameRollback) {
+                    Err(std::io::Error::other(
+                        "simulated failure after backup rename before publish",
+                    ))
+                } else {
+                    fs::rename(&staging_dir, &normalized)
+                };
+            #[cfg(not(test))]
+            let swap_res: Result<(), std::io::Error> = fs::rename(&staging_dir, &normalized);
+            if let Err(err) = swap_res {
+                let rollback_res =
+                    fs::rename(&backup_dir, &normalized).and_then(|()| fsync_dir(&parent));
+                let _ = remove_validated_bundle_dir(&staging_dir);
+                return Err(match rollback_res {
+                    Ok(()) => ReportError::WriteReportFailed(format!(
+                        "bundle publish rename failed ({err}); previous bundle was rolled back"
+                    )),
+                    Err(rb_err) => ReportError::WriteReportFailed(format!(
+                        "bundle publish rename failed ({err}) and rollback failed ({rb_err}); backup remains at '{}'",
+                        backup_dir.display()
+                    )),
+                });
+            }
+            #[cfg(test)]
+            let post_fsync_res: std::io::Result<()> =
+                if crash_point == Some(BundleCrashPoint::PostPublishFsyncFailure) {
+                    Err(std::io::Error::other(
+                        "simulated post-publish fsync failure",
+                    ))
+                } else {
+                    fsync_dir(&parent)
+                };
+            #[cfg(not(test))]
+            let post_fsync_res: std::io::Result<()> = fsync_dir(&parent);
+            if let Err(err) = post_fsync_res {
+                warnings.push(format!(
+                    "warning: new report bundle IS LIVE at '{}', but post-publish parent directory fsync failed ({err}); durability across power loss is not guaranteed",
+                    normalized.display()
+                ));
+            }
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::PublishBeforeCleanup) {
+                return Err(ReportError::WriteReportFailed(
+                    "simulated crash after publish before backup cleanup".to_string(),
+                ));
+            }
+            #[cfg(test)]
+            if crash_point == Some(BundleCrashPoint::InjectForeignFileInBackup) {
+                let _ = fs::write(backup_dir.join("foreign_keep.txt"), b"do-not-delete");
+            }
+            #[cfg(test)]
+            let cleanup_res: Result<(), ReportError> =
+                if crash_point == Some(BundleCrashPoint::PostPublishCleanupFailure) {
+                    Err(ReportError::WriteReportFailed(
+                        "simulated backup cleanup failure".to_string(),
+                    ))
+                } else {
+                    remove_validated_bundle_dir(&backup_dir)
+                };
+            #[cfg(not(test))]
+            let cleanup_res: Result<(), ReportError> = remove_validated_bundle_dir(&backup_dir);
+            match cleanup_res {
+                Ok(()) => {
+                    if let Err(err) = fsync_dir(&parent) {
+                        warnings.push(format!(
+                            "warning: new report bundle IS LIVE at '{}', but parent directory fsync after backup cleanup failed ({err})",
+                            normalized.display()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "warning: new report bundle IS LIVE at '{}', but previous backup directory '{}' could not be removed ({err}); it may contain previous report/memo artifacts and should be inspected and removed manually",
+                        normalized.display(),
+                        backup_dir.display()
+                    ));
+                }
+            }
+        }
+
+        Ok(PublishedBundle {
+            json_path: normalized.join("audit_report.json"),
+            csv_path: normalized.join("audit_report.csv"),
+            pdf_path: normalized.join("audit_report.pdf"),
+            warnings,
+        })
+    };
+
+    res
 }
 
 #[cfg(test)]
@@ -2612,20 +4183,24 @@ fn export_reports_inner(
     min_confirmations: u64,
     network: Option<&str>,
     generate_signing_key: bool,
+    allow_immutable_db: bool,
     #[cfg(test)] crash_point: Option<BundleCrashPoint>,
 ) -> Result<ExportResult, ReportError> {
-    // Validate key path and bundle output directory before touching SQLite or creating any files.
+    // Validate key path, key directory permissions, and bundle output directory before touching
+    // SQLite or creating any files.
     reject_symlinked_path_and_parents(key_file)?;
+    let _ = check_key_parent_dir_before_access(key_file)?;
     let _ = normalize_and_validate_bundle_out_dir(out_dir)?;
 
-    let store = AuditStore::open_read_only(db_path)?;
+    let store = AuditStore::open_read_only_with_options(db_path, allow_immutable_db)?;
     let prepared =
         prepare_unsigned_report(&store, include_memos, issuer, min_confirmations, network)?;
 
     let (signing_key, signing_key_generated, mut warnings) = if generate_signing_key {
         load_or_generate_signing_key_with_warnings(key_file)?
     } else {
-        (load_existing_signing_key(key_file)?, false, Vec::new())
+        let (sk, load_warnings) = load_existing_signing_key_with_warnings(key_file)?;
+        (sk, false, load_warnings)
     };
 
     let bundle = sign_prepared_report(prepared, &signing_key)?;
@@ -2678,7 +4253,7 @@ fn export_reports_inner(
 /// key. Note that with `generate_signing_key == true`, a newly created signing key may remain
 /// on disk if bundle publishing subsequently fails.
 #[allow(clippy::too_many_arguments)]
-pub fn export_reports(
+pub fn export_reports_with_options(
     db_path: &Path,
     key_file: &Path,
     out_dir: &Path,
@@ -2687,6 +4262,7 @@ pub fn export_reports(
     min_confirmations: u64,
     network: Option<&str>,
     generate_signing_key: bool,
+    allow_immutable_db: bool,
 ) -> Result<ExportResult, ReportError> {
     export_reports_inner(
         db_path,
@@ -2697,8 +4273,34 @@ pub fn export_reports(
         min_confirmations,
         network,
         generate_signing_key,
+        allow_immutable_db,
         #[cfg(test)]
         None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn export_reports(
+    db_path: &Path,
+    key_file: &Path,
+    out_dir: &Path,
+    include_memos: bool,
+    issuer: Option<&str>,
+    min_confirmations: u64,
+    network: Option<&str>,
+    generate_signing_key: bool,
+) -> Result<ExportResult, ReportError> {
+    export_reports_with_options(
+        db_path,
+        key_file,
+        out_dir,
+        include_memos,
+        issuer,
+        min_confirmations,
+        network,
+        generate_signing_key,
+        false,
     )
 }
 
@@ -5238,6 +6840,12 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create isolated temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .expect("set isolated temp dir mode 0700");
+        }
         dir
     }
 
@@ -8781,6 +10389,10 @@ mod tests {
         let dir = make_isolated_temp_dir("issue11_symlinks");
         let real_dir = dir.join("real_dir");
         fs::create_dir_all(&real_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let sym_parent = dir.join("sym_parent");
         symlink(&real_dir, &sym_parent).unwrap();
 
@@ -8845,6 +10457,15 @@ mod tests {
         // 1. Failure setting file permissions (0600) is fatal and cleans up temp file.
         let key_path = dir.join("existing").join("signing.key");
         fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                key_path.parent().unwrap(),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
         let err_file = write_signing_key_atomic_with_hooks(
             &key_path,
             &format!("{}\n", "11".repeat(32)),
@@ -9418,6 +11039,16 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        let ro_err = AuditStore::open_read_only(&old_db)
+            .err()
+            .expect("unmigrated pre-1.1.0 DB must be rejected in read-only mode");
+        assert!(
+            matches!(&ro_err, StoreError::InvalidSchema(msg) if msg.contains("open the database read-write first to migrate")),
+            "unexpected error: {ro_err}"
+        );
+        // After read-write migration, read-only open succeeds and preserves unrecorded=None.
+        let rw_old = AuditStore::open(&old_db).expect("migrate old_db read-write");
+        drop(rw_old);
         let ro_old = AuditStore::open_read_only(&old_db).unwrap();
         let (r_old, _) = build_signed_report(&ro_old, &sk, false, None, 1, None).unwrap();
         assert_eq!(r_old.metadata.missing_prev_hash_override, None);
@@ -10241,6 +11872,7 @@ mod tests {
             1,
             None,
             true,
+            false,
             Some(BundleCrashPoint::CsvWrite),
         )
         .expect_err("simulated publish failure must return error");
@@ -10296,6 +11928,11 @@ mod tests {
         // 3. Stale signing-key temp file left by another PID triggers warning without deleting it.
         let stale_dir = dir.join("stale_dir");
         fs::create_dir_all(&stale_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stale_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let stale_key = stale_dir.join("signing.key");
         let stale_tmp = stale_dir.join(format!(".signing.key.tmp.999999.{}", "ab".repeat(16)));
         fs::write(&stale_tmp, b"stale").unwrap();
@@ -10422,6 +12059,253 @@ mod tests {
         );
         verify_report_json(&serde_json::to_string(&r2).unwrap())
             .expect("migrated override+strict+NULL report must verify");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue11_world_writable_key_directory_refused_non_sticky_and_warned_sticky() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = make_isolated_temp_dir("issue11_ww_keydir");
+        let db_path = dir.join("audit.db");
+        let out_dir = dir.join("bundle");
+        let mut store = AuditStore::open(&db_path).unwrap();
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"aa".repeat(32),
+                20,
+                &[],
+            )
+            .unwrap();
+        drop(store);
+
+        // 1. World-writable non-sticky directory (0777) -> refused on create, generate, load, export-pubkey.
+        let ww_dir = dir.join("world_writable_0777");
+        fs::create_dir_all(&ww_dir).unwrap();
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o0777)).unwrap();
+        let ww_key = ww_dir.join("signing.key");
+        assert!(matches!(
+            init_signing_key(&ww_key).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(!ww_key.exists());
+
+        assert!(matches!(
+            export_reports(&db_path, &ww_key, &out_dir, false, None, 1, None, true).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(!ww_key.exists());
+
+        // Nested new subdirectory under a 0777 ancestor is also refused before creating child dir.
+        let nested_ww_key = ww_dir.join("sub").join("signing.key");
+        assert!(matches!(
+            init_signing_key(&nested_ww_key).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(!ww_dir.join("sub").exists());
+
+        // Existing key placed inside a 0777 directory is refused on load and export-pubkey.
+        let priv_dir = dir.join("priv_0700");
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o0700)).unwrap();
+        let good_key = priv_dir.join("signing.key");
+        init_signing_key(&good_key).expect("init in private dir");
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o0777)).unwrap();
+        assert!(matches!(
+            load_existing_signing_key(&good_key).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(matches!(
+            export_public_key(&good_key, &dir.join("pub.hex")).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(!dir.join("pub.hex").exists());
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o0700)).unwrap();
+
+        // 2. World-writable sticky directory (1777) -> allowed with explicit warning on create and read.
+        let sticky_dir = dir.join("sticky_1777");
+        fs::create_dir_all(&sticky_dir).unwrap();
+        fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let sticky_key = sticky_dir.join("signing.key");
+        let init_sticky = init_signing_key(&sticky_key).expect("init in sticky dir must warn");
+        assert!(
+            init_sticky
+                .warnings
+                .iter()
+                .any(|w| w.contains("sticky bit")),
+            "expected sticky-bit warning on init, got: {:?}",
+            init_sticky.warnings
+        );
+        let exp_sticky =
+            export_reports(&db_path, &sticky_key, &out_dir, false, None, 1, None, false)
+                .expect("export reading key from sticky dir must succeed with warning");
+        assert!(
+            exp_sticky.warnings.iter().any(|w| w.contains("sticky bit")),
+            "expected sticky-bit warning on export, got: {:?}",
+            exp_sticky.warnings
+        );
+
+        // 3. Private 0700 subdirectory inside a 1777 sticky directory emits NO sticky-bit warning.
+        let child_key = sticky_dir.join("private_sub").join("signing.key");
+        let init_child = init_signing_key(&child_key).expect("init in 0700 child of 1777");
+        assert!(
+            !init_child.warnings.iter().any(|w| w.contains("sticky bit")),
+            "private 0700 child under sticky dir must not warn: {:?}",
+            init_child.warnings
+        );
+
+        // 4. Private 0700 subdirectory inside a 0777 non-sticky ancestor MUST be refused on create and read.
+        let nested_priv_under_ww = ww_dir.join("priv_under_0777");
+        fs::create_dir_all(&nested_priv_under_ww).unwrap();
+        fs::set_permissions(&nested_priv_under_ww, fs::Permissions::from_mode(0o0700)).unwrap();
+        let nested_key = nested_priv_under_ww.join("signing.key");
+        assert!(matches!(
+            init_signing_key(&nested_key).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(matches!(
+            export_reports(&db_path, &nested_key, &out_dir, false, None, 1, None, true).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        // Seed a key while ancestor is temporarily 0700, then restore ancestor to 0777 and verify read refuses.
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o0700)).unwrap();
+        init_signing_key(&nested_key).expect("init while ancestor is 0700");
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o0777)).unwrap();
+        assert!(matches!(
+            load_existing_signing_key(&nested_key).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(matches!(
+            export_public_key(&nested_key, &dir.join("pub_nested.hex")).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(!dir.join("pub_nested.hex").exists());
+
+        let _ = fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue11_dirfd_openat_rejects_symlinked_key_and_parent_components() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = make_isolated_temp_dir("issue11_dirfd_key");
+        let real_dir = dir.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let real_key = real_dir.join("signing.key");
+        init_signing_key(&real_key).expect("init real key");
+
+        // Symlinked key file rejected via openat(O_NOFOLLOW).
+        let key_link = dir.join("key_link.key");
+        symlink(&real_key, &key_link).unwrap();
+        assert!(matches!(
+            read_secret_file_bounded(&key_link, MAX_KEY_FILE_BYTES).err(),
+            Some(ReportError::SymlinkNotAllowed(_))
+        ));
+        assert!(matches!(
+            init_signing_key(&key_link).err(),
+            Some(ReportError::SymlinkNotAllowed(_))
+        ));
+
+        // Dangling symlink rejected on create and read.
+        let dangling_link = dir.join("dangling.key");
+        symlink(dir.join("missing.key"), &dangling_link).unwrap();
+        assert!(matches!(
+            init_signing_key(&dangling_link).err(),
+            Some(ReportError::SymlinkNotAllowed(_))
+        ));
+        assert!(matches!(
+            read_secret_file_bounded(&dangling_link, MAX_KEY_FILE_BYTES).err(),
+            Some(ReportError::SymlinkNotAllowed(_))
+        ));
+
+        // Symlinked parent dir rejected on create and read.
+        let sym_parent = dir.join("sym_parent");
+        symlink(&real_dir, &sym_parent).unwrap();
+        assert!(matches!(
+            load_existing_signing_key(&sym_parent.join("signing.key")).err(),
+            Some(ReportError::SymlinkNotAllowed(_))
+        ));
+        assert!(matches!(
+            init_signing_key(&sym_parent.join("new.key")).err(),
+            Some(ReportError::SymlinkNotAllowed(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue14_dirfd_bundle_publish_anchors_operations_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_isolated_temp_dir("issue14_dirfd_bundle");
+        let out_dir = dir.join("bundle");
+
+        // First publish + replace via dirfd/renameat/unlinkat succeeds.
+        let pub1 = publish_report_bundle(&out_dir, b"{\"v\":1}", b"c1", b"%PDF-1")
+            .expect("initial dirfd bundle publish");
+        assert!(pub1.warnings.is_empty());
+        assert_eq!(
+            fs::read(out_dir.join("audit_report.json")).unwrap(),
+            b"{\"v\":1}"
+        );
+
+        let pub2 = publish_report_bundle(&out_dir, b"{\"v\":2}", b"c2", b"%PDF-2")
+            .expect("replacement dirfd bundle publish");
+        assert!(pub2.warnings.is_empty());
+        assert_eq!(
+            fs::read(out_dir.join("audit_report.json")).unwrap(),
+            b"{\"v\":2}"
+        );
+
+        // Symlinked bundle file inside out_dir is rejected.
+        let target_file = dir.join("target.json");
+        fs::write(&target_file, b"outside").unwrap();
+        fs::remove_file(out_dir.join("audit_report.json")).unwrap();
+        symlink(&target_file, out_dir.join("audit_report.json")).unwrap();
+        assert!(matches!(
+            publish_report_bundle(&out_dir, b"{\"v\":3}", b"c3", b"%PDF-3").err(),
+            Some(ReportError::SymlinkNotAllowed(_))
+        ));
+
+        // Symlinked out_dir is rejected.
+        let real_out = dir.join("real_out");
+        fs::create_dir_all(&real_out).unwrap();
+        let sym_out = dir.join("sym_out");
+        symlink(&real_out, &sym_out).unwrap();
+        assert!(matches!(
+            publish_report_bundle(&sym_out, b"{\"v\":3}", b"c3", b"%PDF-3").err(),
+            Some(ReportError::SymlinkNotAllowed(_))
+        ));
+
+        // Foreign file injected into backup prevents AT_REMOVEDIR cleanup and preserves the file.
+        let safe_out = dir.join("safe_out");
+        publish_report_bundle(&safe_out, b"{\"a\":1}", b"c1", b"%PDF-1").unwrap();
+        let res = publish_report_bundle_inner(
+            &safe_out,
+            b"{\"a\":2}",
+            b"c2",
+            b"%PDF-2",
+            Some(BundleCrashPoint::InjectForeignFileInBackup),
+        )
+        .expect("live bundle remains valid with warning");
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains("could not be removed")),
+            "expected backup cleanup warning when foreign file present: {:?}",
+            res.warnings
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

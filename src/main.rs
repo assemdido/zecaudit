@@ -15,7 +15,7 @@ use crate::keys::{MAX_GAP_LIMIT, decode_uivk_file, inspect_uivk_file};
 use crate::network::CliNetwork;
 use crate::report::{
     DEFAULT_MIN_CONFIRMATIONS, EXIT_CODE_VALID, EXIT_CODE_VALID_UNPINNED, VerificationResult,
-    VerifyOptions, VerifyVerdict, export_public_key, export_reports, init_signing_key,
+    VerifyOptions, VerifyVerdict, export_public_key, export_reports_with_options, init_signing_key,
     verify_report_file,
 };
 use crate::scanner::{
@@ -141,6 +141,10 @@ enum Commands {
         /// Optional Zcash network filter (required if the database contains scan runs for multiple networks).
         #[arg(long, value_enum)]
         network: Option<CliNetwork>,
+
+        /// Explicitly allow SQLite immutable=1 read-only fallback on static read-only filesystems (refused by default; never used on locked DBs or when uncheckpointed -wal or hot -journal sidecars exist).
+        #[arg(long, default_value_t = false)]
+        allow_immutable_db: bool,
     },
 
     /// Export the Ed25519 public key (hex) from a local signing key file for independent out-of-band distribution.
@@ -349,7 +353,8 @@ async fn main() -> ExitCode {
             issuer,
             min_confirmations,
             network,
-        } => match export_reports(
+            allow_immutable_db,
+        } => match export_reports_with_options(
             &db,
             &key_file,
             &out_dir,
@@ -358,6 +363,7 @@ async fn main() -> ExitCode {
             min_confirmations,
             network.map(CliNetwork::as_str),
             generate_signing_key,
+            allow_immutable_db,
         ) {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
@@ -515,6 +521,12 @@ mod tests {
             nanos
         ));
         fs::create_dir_all(&dir).expect("create temp test dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .expect("set temp test dir mode 0700");
+        }
         dir
     }
 
@@ -1046,6 +1058,21 @@ mod tests {
                     newly_inserted INTEGER NOT NULL,
                     already_recorded INTEGER NOT NULL,
                     scanned_at_unix INTEGER NOT NULL
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                    UNIQUE(network, txid, pool, output_index)
                 );
                 ",
             )
@@ -2833,9 +2860,17 @@ mod tests {
             fs::set_permissions(&tricky_dir, fs::Permissions::from_mode(0o555)).unwrap();
         }
 
-        let ro_result = AuditStore::open_read_only(&db_path);
+        let default_err = AuditStore::open_read_only(&db_path)
+            .err()
+            .expect("open_read_only without opt-in must refuse automatic immutable=1 fallback");
+        assert!(matches!(
+            default_err,
+            StoreError::ImmutableFallbackDisabled { .. }
+        ));
+
+        let ro_result = AuditStore::open_read_only_with_options(&db_path, true);
         let ro_store = ro_result.expect(
-            "open_read_only must succeed on 0444 DB inside 0555 dir?with#chars via encoded URI",
+            "open_read_only_with_options(..., true) must succeed on 0444 DB inside 0555 dir?with#chars via encoded URI",
         );
         let latest = ro_store
             .latest_scan_run_for_network("regtest")
@@ -3661,5 +3696,61 @@ mod tests {
         assert!(err_lines.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue13_gitignore_covers_standard_artifacts_and_readme_warns_custom_out_dir() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read .gitignore");
+        for pattern in [
+            ".secrets/",
+            "*.key",
+            "*.uivk",
+            "*.db",
+            "*.db-wal",
+            "*.db-shm",
+            "*.db-journal",
+            "*.sqlite",
+            "*.sqlite-journal",
+            "reports_out/",
+            "reports_mainnet/",
+            "reports_testnet/",
+            "audit_report.*",
+        ] {
+            assert!(
+                gitignore.lines().any(|l| l.trim() == pattern),
+                ".gitignore missing expected rule '{pattern}'"
+            );
+        }
+        let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
+        assert!(
+            readme.contains("reports_custom/") && readme.contains("NOT covered by `.gitignore`"),
+            "README.md must warn that custom output directories like reports_custom/ are not covered by .gitignore"
+        );
+    }
+
+    #[test]
+    fn issue2_cli_export_report_allow_immutable_db_flag() {
+        let default_cli = Cli::try_parse_from(["zecaudit", "export-report"])
+            .expect("parse default export-report args");
+        match default_cli.command {
+            crate::Commands::ExportReport {
+                allow_immutable_db, ..
+            } => assert!(
+                !allow_immutable_db,
+                "--allow-immutable-db must default false"
+            ),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let opted_in_cli =
+            Cli::try_parse_from(["zecaudit", "export-report", "--allow-immutable-db"])
+                .expect("parse export-report with --allow-immutable-db");
+        match opted_in_cli.command {
+            crate::Commands::ExportReport {
+                allow_immutable_db, ..
+            } => assert!(allow_immutable_db, "--allow-immutable-db must parse true"),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
