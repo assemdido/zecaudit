@@ -89,7 +89,7 @@ flowchart LR
 ### Cryptographic Report Integrity vs. Data Completeness, CSV Ledger, and Pure-Rust PDF
 
 - **Cryptographic Integrity vs. Data Completeness:** Every exported JSON and PDF report explicitly distinguishes between **Cryptographic Integrity** (Ed25519 + SHA-256 prove that `audit_report.json` and `audit_report.csv` have not been modified since signing) and **Data Completeness** (completeness depends on scanning from the true wallet birthday/creation height through the target tip, recorded in `metadata.scanned_height_range`, against a trustworthy Zaino indexer).
-- **JSON Report (`audit_report.json`):** Contains `metadata` (including optional `issuer`, `scanned_height_range`, `end_block_hash` bound to `cum_end` with strict 64-hex validation during export and non-legacy verification, `signing_key_fingerprint`, and `memos_included`), `methodology_and_limitations`, `summary`, `payments`, `csv_sha256`, and `signature` (`Ed25519`, `public_key_hex`, `payload_sha256`, `signature_hex`). Verification enforces regular-file and `64 MiB` input bounds, `#[serde(deny_unknown_fields)]`, recomputes `SHA-256` over the canonical unsigned payload (including `issuer` and `csv_sha256`), cross-checks `metadata.signing_key_fingerprint`, and verifies the Ed25519 signature strictly (`ed25519-dalek 3` `verify_strict`).
+- **JSON Report (`audit_report.json`):** Contains `metadata` (including optional `issuer`, `scanned_height_range`, `end_block_hash` bound to `cum_end` with strict 64-hex validation during export and non-legacy verification, `signing_key_fingerprint`, and `memos_included`), `methodology_and_limitations`, `summary`, `payments`, `csv_sha256`, and `signature` (`Ed25519`, `public_key_hex`, `payload_sha256`, `signature_hex`). Verification enforces regular-file and `64 MiB` input bounds, `#[serde(deny_unknown_fields)]`, recomputes `SHA-256` over the canonical unsigned payload (including `issuer` and `csv_sha256`), cross-checks `metadata.signing_key_fingerprint`, verifies the Ed25519 signature strictly (`ed25519-dalek 3` `verify_strict`), and performs semantic validation (supported `report_schema_version`, version-bound legacy detection keyed strictly to signed `report_schema_version` and `tool_version`, coverage structure and `coverage_complete` consistency, per-payment network/duplicate `(txid, pool, output_index)`/exact `amount_zec`/in-coverage height/recomputed `confirmations`, checked summary recomputation, JSON/CSV memo policy consistency, and rejecting empty `csv_sha256` unless `--json-only` is passed).
 - **CSV Accounting Ledger (`audit_report.csv`):** Generated with the `csv` crate (RFC 4180 compliant) in deterministic order (`block_height ASC, txid ASC, pool ASC, output_index ASC`) with fixed-point `amount_zec` formatting, invisible/Bidi Unicode stripping, and CSV formula injection protection (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`). Its `SHA-256` digest is embedded in `audit_report.json` prior to Ed25519 signing and verified in `O(1)` streaming memory (`512 MiB` cap) by `verify-report`.
 - **PDF Report (`audit_report.pdf`):** Rendered in pure Rust via `pdf-writer` using standard built-in PDF Type1 fonts (`Helvetica`, `Helvetica-Bold`, `Courier`) with zero external `.ttf` files or native system libraries, displaying optional sanitized `Issuer:` metadata in the report header.
 
@@ -143,7 +143,7 @@ cargo build --release
 cargo test -- --ignored
 ```
 
-All 106 automated tests (105 offline default + 1 `#[ignore]` live Mainnet TLS check) verify:
+All 114 automated tests (113 offline default + 1 `#[ignore]` live Mainnet TLS check) verify:
 - Zero key leakage in `inspect-key` outputs and error messages, `64 KiB` regular-file bounds on key/pubkey inputs, `zeroize` buffer handling for raw UIVK and Ed25519 keys, symlink rejection and permissive Unix key-file (`0644`) warnings, and zero-allocation case-insensitive `UFVK` (`uview1...`/`uviewtest1...`) Least Privilege rejection.
 - `https://` WebPKI TLS endpoint configuration (client-only `tonic`, split `8 MiB`/`16 MiB` decoding limits, explicit `15s` connect, `60s` unary/stream-open, `30s` per-message, and `600s`/`300s` total stream deadlines, embedded URL credential rejection), incremental `GetBlockRange` count/continuity/EOF/byte-budget guardrails, fail-closed `32`-byte `CompactTx.txid` validation, mid-chunk retry isolation, fail-closed plaintext `http://` policy with `--allow-insecure-remote` opt-in, and live Mainnet TLS `GetLightdInfo` (`#[ignore]`).
 - `GetLightdInfo` `chain_name` and canonical Sapling activation height validation across `mainnet`, `testnet`, and `regtest`, plus `GetTransaction` memo `txid`, block-height, output-index, and decryption integrity checks.
@@ -397,7 +397,7 @@ zecaudit export-pubkey \
   --out ./issuer_signing.pub
 ```
 
-`verify-report` recomputes the canonical payload SHA-256 digest, verifies the Ed25519 signature strictly, pins `public_key_hex` against `--expected-pubkey <HEX_OR_FILE>` (warning on `stderr` if omitted), and **requires** companion `audit_report.csv` verification whenever `csv_sha256` is present (failing with `CsvFileMissing` if deleted unless `--json-only` is explicitly passed):
+`verify-report` recomputes the canonical payload SHA-256 digest, verifies the Ed25519 signature strictly, cross-checks `metadata.signing_key_fingerprint` against the embedded public key, validates report semantics (supported `report_schema_version`, version-bound legacy detection keyed strictly to `report_schema_version` and `tool_version`, coverage intervals and `coverage_complete` consistency, per-payment network/duplicate `(txid, pool, output_index)`/exact `amount_zec`/in-coverage height/recomputed `confirmations`, checked summary recomputation, and JSON/CSV memo policy consistency), pins `public_key_hex` against `--expected-pubkey <HEX_OR_FILE>` (returning a distinct `VALID_UNPINNED` verdict and exit code `3` with a `stderr` warning if omitted), and **requires** a non-empty valid `csv_sha256` and companion `audit_report.csv` verification unless `--json-only` is explicitly passed (without `--csv`):
 
 ```bash
 # Recommended: verify JSON + sibling CSV pinned against the issuer's published public key file
@@ -424,7 +424,13 @@ Output on an unmodified report and CSV signed by the pinned public key (exit cod
 VALID
 ```
 
-Output if the report, CSV, or signing key fails verification (non-zero exit code `1`):
+Output when `--expected-pubkey` is omitted and the report passes cryptographic and semantic verification against its embedded key (distinct exit code `3`, plus a warning on `stderr`):
+
+```text
+VALID_UNPINNED signing_key_fingerprint=<16-hex-fingerprint>
+```
+
+Output if the report, CSV, semantics, or signing key fails verification (non-zero exit code `1`):
 
 ```text
 INVALID: SHA-256 payload digest mismatch (report content was modified)
