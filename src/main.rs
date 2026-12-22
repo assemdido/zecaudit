@@ -14,9 +14,10 @@ use clap::{Parser, Subcommand};
 use crate::keys::{MAX_GAP_LIMIT, decode_uivk_file, inspect_uivk_file};
 use crate::network::{CliNetwork, NetworkParams, RegtestActivationHeights};
 use crate::report::{
-    DEFAULT_MIN_CONFIRMATIONS, EXIT_CODE_VALID, EXIT_CODE_VALID_UNPINNED, VerificationResult,
-    VerifyOptions, VerifyVerdict, export_public_key, export_reports_with_options, init_signing_key,
-    validate_min_confirmations, verify_report_file,
+    DEFAULT_MIN_CONFIRMATIONS, EXIT_CODE_VALID, EXIT_CODE_VALID_UNPINNED,
+    EXIT_CODE_VALID_UNPINNED_WITH_SCAN_WARNINGS, EXIT_CODE_VALID_WITH_SCAN_WARNINGS,
+    VerificationResult, VerifyOptions, VerifyVerdict, export_public_key,
+    export_reports_with_options, init_signing_key, validate_min_confirmations, verify_report_file,
 };
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
@@ -118,7 +119,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_missing_prev_hash: bool,
 
-        /// Explicitly allow Mainnet/Testnet Sapling activation height mismatches reported by GetLightdInfo (rejected by default; emits a loud stderr warning and is NOT recorded in signed audit reports).
+        /// Explicitly allow Mainnet/Testnet Sapling activation height mismatches reported by GetLightdInfo (rejected by default; emits a loud stderr warning and is recorded in SQLite and signed schema 1.2.0 audit reports).
         #[arg(long, default_value_t = false)]
         allow_sapling_activation_mismatch: bool,
 
@@ -206,11 +207,11 @@ enum Commands {
         #[arg(long, conflicts_with = "json_only")]
         csv: Option<PathBuf>,
 
-        /// Optional explicit path to audit_report.pdf (for schema 1.1.0 bundles; sibling audit_report.pdf is also verified automatically whenever present unless --json-only is set).
+        /// Optional explicit path to audit_report.pdf (for schema 1.1.0/1.2.0 bundles; sibling audit_report.pdf is also verified automatically whenever present unless --json-only is set).
         #[arg(long, conflicts_with = "json_only")]
         pdf: Option<PathBuf>,
 
-        /// Skip companion audit_report.csv and audit_report.pdf verification explicitly (otherwise missing CSV fails verification and present schema 1.1.0 PDF is verified).
+        /// Skip companion audit_report.csv and audit_report.pdf verification explicitly (otherwise missing CSV fails verification and present schema 1.1.0/1.2.0 PDF is verified).
         #[arg(long, default_value_t = false, conflicts_with = "csv")]
         json_only: bool,
 
@@ -230,6 +231,17 @@ fn format_verify_cli_result(result: &VerificationResult) -> (String, u8) {
             ),
             EXIT_CODE_VALID_UNPINNED,
         ),
+        VerifyVerdict::ValidPinnedWithScanWarnings => (
+            "VALID_WITH_SCAN_WARNINGS".to_string(),
+            EXIT_CODE_VALID_WITH_SCAN_WARNINGS,
+        ),
+        VerifyVerdict::ValidUnpinnedWithScanWarnings => (
+            format!(
+                "VALID_UNPINNED_WITH_SCAN_WARNINGS signing_key_fingerprint={}",
+                result.signing_key_fingerprint
+            ),
+            EXIT_CODE_VALID_UNPINNED_WITH_SCAN_WARNINGS,
+        ),
     }
 }
 
@@ -247,6 +259,7 @@ fn execute_verify_report(
             if let Some(warning) = result.legacy_warning() {
                 stderr_lines.push(warning);
             }
+            stderr_lines.extend(result.scan_integrity_warnings);
             stderr_lines.extend(result.pdf_warnings);
             (exit_code, Some(verdict_line), stderr_lines)
         }
@@ -359,7 +372,7 @@ async fn main() -> ExitCode {
             };
 
             let params = NetworkParams::new(network, regtest_activations);
-            let (mut client, tip_height, initial_grpc_requests, sapling_override_used) =
+            let (mut client, tip_height, initial_grpc_requests, sapling_override) =
                 match connect_and_validate_zaino_with_params(
                     &endpoint,
                     params,
@@ -403,7 +416,7 @@ async fn main() -> ExitCode {
                 ScanRuntimeOptions {
                     deadlines,
                     allow_missing_prev_hash,
-                    sapling_activation_override_used: sapling_override_used,
+                    sapling_activation_override: sapling_override,
                     regtest_activations,
                     ..Default::default()
                 },
@@ -2573,6 +2586,7 @@ mod tests {
         legacy_report.metadata.excluded_unconfirmed_count = None;
         legacy_report.metadata.pool_coverage = None;
         legacy_report.metadata.missing_prev_hash_override = None;
+        legacy_report.metadata.scan_integrity = None;
         legacy_report.bundle_manifest = None;
         for p in &mut legacy_report.payments {
             p.confirmations = None;
@@ -3775,6 +3789,7 @@ mod tests {
             "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height). Export fails closed if any stored donation falls outside metadata.scanned_ranges.".to_string();
         empty_csv_report.metadata.pool_coverage = None;
         empty_csv_report.metadata.missing_prev_hash_override = None;
+        empty_csv_report.metadata.scan_integrity = None;
         empty_csv_report.bundle_manifest = None;
         empty_csv_report.csv_sha256 = String::new();
         #[derive(serde::Serialize)]

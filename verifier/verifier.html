@@ -537,8 +537,8 @@
         </div>
 
         <div class="dropzone" id="drop-pdf">
-          <label class="dropzone-label" for="input-pdf">audit_report.pdf (Optional -- Recommended for schema 1.1.0)</label>
-          <p class="dropzone-hint">Drop audit_report.pdf here or pick from disk. Verified against the signed bundle_manifest in schema 1.1.0 reports.</p>
+          <label class="dropzone-label" for="input-pdf">audit_report.pdf (Optional -- Recommended for schema 1.1.0 / 1.2.0)</label>
+          <p class="dropzone-hint">Drop audit_report.pdf here or pick from disk. Verified against the signed bundle_manifest in schema 1.1.0 / 1.2.0 reports.</p>
           <input id="input-pdf" type="file" accept=".pdf,application/pdf">
           <div class="file-status" id="status-pdf">No file selected</div>
         </div>
@@ -658,9 +658,9 @@
       return obj !== null && obj !== undefined && Object.prototype.hasOwnProperty.call(obj, key);
     }
 
-    var SUPPORTED_SCHEMA_VERSION_SET = new Set(["1.0.0", "1.1.0"]);
+    var SUPPORTED_SCHEMA_VERSION_SET = new Set(["1.0.0", "1.1.0", "1.2.0"]);
     var SUPPORTED_REPORT_SCHEMA_VERSIONS = Object.freeze(
-      Object.assign(Object.create(null), { "1.0.0": true, "1.1.0": true })
+      Object.assign(Object.create(null), { "1.0.0": true, "1.1.0": true, "1.2.0": true })
     );
     var SUPPORTED_REPORT_NETWORKS = new Set(["mainnet", "testnet", "regtest"]);
     var VALID_POOL_COVERAGE_STATUSES = new Set([
@@ -1988,6 +1988,21 @@
       return out;
     }
 
+    function parseUintArray(val, minVal, maxVal, ctx) {
+      if (!Array.isArray(val)) {
+        throw new Error(ctx + " must be an array of integers");
+      }
+      var out = [];
+      for (var i = 0; i < val.length; i++) {
+        var el = val[i];
+        if (!(el instanceof JsonInt) || el.value < minVal || el.value > maxVal) {
+          throw new Error(ctx + "[" + i + "] must be an integer in [" + minVal.toString() + ", " + maxVal.toString() + "]");
+        }
+        out.push(el.value);
+      }
+      return out;
+    }
+
     function validatePoolSummary(raw, ctx) {
       assertAllowedKeys(raw, ["count", "total_zat", "total_zec"], ctx);
       return {
@@ -2053,6 +2068,53 @@
         affected_scan_runs: affectedScanRuns,
         missing_prev_hash_blocks: missingPrevHashBlocks,
         unrecorded_scan_runs: unrecordedScanRuns
+      };
+    }
+
+    function validateScanIntegrity(raw, ctx) {
+      assertAllowedKeys(
+        raw,
+        ["quarantine", "sapling_activation_override", "unrecorded_scan_runs"],
+        ctx
+      );
+      var rawQ = reqObj(raw, "quarantine", ctx);
+      assertAllowedKeys(
+        rawQ,
+        ["transparent_stream_incomplete", "quarantined_txs", "affected_scan_runs", "affected_height_ranges"],
+        ctx + ".quarantine"
+      );
+      var qRanges = [];
+      if (hasOwn(rawQ, "affected_height_ranges")) {
+        qRanges = parseStringArray(rawQ.affected_height_ranges, ctx + ".quarantine.affected_height_ranges");
+      }
+      var quarantine = {
+        transparent_stream_incomplete: reqBool(rawQ, "transparent_stream_incomplete", ctx + ".quarantine"),
+        quarantined_txs: reqBigIntRange(rawQ, "quarantined_txs", 0n, U64_MAX, ctx + ".quarantine"),
+        affected_scan_runs: reqBigIntRange(rawQ, "affected_scan_runs", 0n, U64_MAX, ctx + ".quarantine"),
+        affected_height_ranges: qRanges
+      };
+
+      var rawOv = reqObj(raw, "sapling_activation_override", ctx);
+      assertAllowedKeys(
+        rawOv,
+        ["used", "affected_scan_runs", "expected_height", "reported_heights"],
+        ctx + ".sapling_activation_override"
+      );
+      var repHeights = [];
+      if (hasOwn(rawOv, "reported_heights")) {
+        repHeights = parseUintArray(rawOv.reported_heights, 0n, U64_MAX, ctx + ".sapling_activation_override.reported_heights");
+      }
+      var saplingOv = {
+        used: reqBool(rawOv, "used", ctx + ".sapling_activation_override"),
+        affected_scan_runs: reqBigIntRange(rawOv, "affected_scan_runs", 0n, U64_MAX, ctx + ".sapling_activation_override"),
+        expected_height: optBigIntRange(rawOv, "expected_height", 0n, U64_MAX, ctx + ".sapling_activation_override"),
+        reported_heights: repHeights
+      };
+
+      return {
+        quarantine: quarantine,
+        sapling_activation_override: saplingOv,
+        unrecorded_scan_runs: optBigIntRange(raw, "unrecorded_scan_runs", 0n, U64_MAX, ctx)
       };
     }
 
@@ -2165,17 +2227,18 @@
           "min_confirmations_applied", "excluded_unconfirmed_count",
           "end_block_hash", "transparent_gap_limit", "latest_scan_run_id",
           "latest_scan_at_utc", "total_scan_runs", "memos_included", "generated_at_utc",
-          "pool_coverage", "missing_prev_hash_override"
+          "pool_coverage", "missing_prev_hash_override", "scan_integrity"
         ],
         "metadata"
       );
 
       var schemaVersion = reqString(rawMeta, "report_schema_version", "metadata");
       if (!SUPPORTED_SCHEMA_VERSION_SET.has(schemaVersion) || !hasOwn(SUPPORTED_REPORT_SCHEMA_VERSIONS, schemaVersion)) {
-        throw new Error("Unsupported report_schema_version '" + schemaVersion + "' (supported: 1.0.0, 1.1.0)");
+        throw new Error("Unsupported report_schema_version '" + schemaVersion + "' (supported: 1.0.0, 1.1.0, 1.2.0)");
       }
       var hasPoolCoverage = hasOwn(rawMeta, "pool_coverage") && rawMeta.pool_coverage !== null;
       var hasPrevHashOverride = hasOwn(rawMeta, "missing_prev_hash_override") && rawMeta.missing_prev_hash_override !== null;
+      var hasScanIntegrity = hasOwn(rawMeta, "scan_integrity") && rawMeta.scan_integrity !== null;
       var hasBundleManifest = hasOwn(raw, "bundle_manifest") && raw.bundle_manifest !== null;
 
       if (schemaVersion === "1.0.0") {
@@ -2185,11 +2248,21 @@
         if (hasPrevHashOverride) {
           throw new Error("Field 'metadata.missing_prev_hash_override' is not allowed in report_schema_version '1.0.0'");
         }
+        if (hasScanIntegrity) {
+          throw new Error("Field 'metadata.scan_integrity' is not allowed in report_schema_version '1.0.0'");
+        }
         if (hasBundleManifest) {
           throw new Error("Field 'bundle_manifest' is not allowed in report_schema_version '1.0.0'");
         }
-      } else if (schemaVersion === "1.1.0" && !hasBundleManifest) {
-        throw new Error("Schema 1.1.0 report is missing required field 'bundle_manifest'");
+      } else if (schemaVersion === "1.1.0") {
+        if (hasScanIntegrity) {
+          throw new Error("Field 'metadata.scan_integrity' is not allowed in report_schema_version '1.1.0'");
+        }
+        if (!hasBundleManifest) {
+          throw new Error("Schema 1.1.0 report is missing required field 'bundle_manifest'");
+        }
+      } else if (schemaVersion === "1.2.0" && !hasBundleManifest) {
+        throw new Error("Schema 1.2.0 report is missing required field 'bundle_manifest'");
       }
 
       var scannedRanges = [];
@@ -2205,6 +2278,9 @@
       var poolCoverage = hasPoolCoverage ? validatePoolCoverage(reqObj(rawMeta, "pool_coverage", "metadata"), "metadata.pool_coverage") : null;
       var missingPrevHashOverride = hasPrevHashOverride
         ? validateMissingPrevHashOverride(reqObj(rawMeta, "missing_prev_hash_override", "metadata"), "metadata.missing_prev_hash_override")
+        : null;
+      var scanIntegrity = hasScanIntegrity
+        ? validateScanIntegrity(reqObj(rawMeta, "scan_integrity", "metadata"), "metadata.scan_integrity")
         : null;
 
       var metadata = {
@@ -2231,7 +2307,8 @@
         memos_included: reqBool(rawMeta, "memos_included", "metadata"),
         generated_at_utc: reqString(rawMeta, "generated_at_utc", "metadata"),
         pool_coverage: poolCoverage,
-        missing_prev_hash_override: missingPrevHashOverride
+        missing_prev_hash_override: missingPrevHashOverride,
+        scan_integrity: scanIntegrity
       };
 
       var rawMeth = reqObj(raw, "methodology_and_limitations", "SignedAuditReport");
@@ -2388,6 +2465,47 @@
       return "{" + fields.join(",") + "}";
     }
 
+    function serializeUintArray(arr) {
+      var parts = [];
+      for (var i = 0; i < arr.length; i++) {
+        parts.push(arr[i].toString());
+      }
+      return "[" + parts.join(",") + "]";
+    }
+
+    function serializeScanIntegrity(si) {
+      var q = si.quarantine;
+      var qFields = [
+        "\"transparent_stream_incomplete\":" + (q.transparent_stream_incomplete ? "true" : "false"),
+        "\"quarantined_txs\":" + q.quarantined_txs.toString(),
+        "\"affected_scan_runs\":" + q.affected_scan_runs.toString()
+      ];
+      if (q.affected_height_ranges.length > 0) {
+        qFields.push("\"affected_height_ranges\":" + serializeStringArray(q.affected_height_ranges));
+      }
+
+      var ov = si.sapling_activation_override;
+      var ovFields = [
+        "\"used\":" + (ov.used ? "true" : "false"),
+        "\"affected_scan_runs\":" + ov.affected_scan_runs.toString()
+      ];
+      if (ov.expected_height !== null) {
+        ovFields.push("\"expected_height\":" + ov.expected_height.toString());
+      }
+      if (ov.reported_heights.length > 0) {
+        ovFields.push("\"reported_heights\":" + serializeUintArray(ov.reported_heights));
+      }
+
+      var fields = [
+        "\"quarantine\":{" + qFields.join(",") + "}",
+        "\"sapling_activation_override\":{" + ovFields.join(",") + "}"
+      ];
+      if (si.unrecorded_scan_runs !== null) {
+        fields.push("\"unrecorded_scan_runs\":" + si.unrecorded_scan_runs.toString());
+      }
+      return "{" + fields.join(",") + "}";
+    }
+
     function serializeMetadata(m) {
       var fields = [];
       fields.push("\"tool_name\":" + serializeJsonString(m.tool_name));
@@ -2433,6 +2551,9 @@
       }
       if (m.missing_prev_hash_override !== null) {
         fields.push("\"missing_prev_hash_override\":" + serializeMissingPrevHashOverride(m.missing_prev_hash_override));
+      }
+      if (m.scan_integrity !== null && m.scan_integrity !== undefined) {
+        fields.push("\"scan_integrity\":" + serializeScanIntegrity(m.scan_integrity));
       }
       return "{" + fields.join(",") + "}";
     }
@@ -2687,6 +2808,9 @@
       }
       if (schemaVersion !== "1.0.0") {
         dataCompleteness += " When present, metadata.missing_prev_hash_override reports totals across recorded surviving scan runs contributing to covered height intervals (counts may still reflect overlapping rescans), while unrecorded_scan_runs discloses contributing runs lacking recorded override metadata (omitting missing_prev_hash_override means no contributing run recorded override metadata, never that the override was unused).";
+      }
+      if (schemaVersion === "1.2.0") {
+        dataCompleteness += " When present, metadata.scan_integrity aggregates transparent quarantine counts/ranges and Sapling activation override provenance across recorded surviving scan runs contributing to covered height intervals (omitting metadata.scan_integrity or reporting unrecorded_scan_runs > 0 means scan integrity was not fully recorded, never that no quarantine or override occurred).";
       }
       var cryptographicIntegrity = schemaVersion === "1.0.0"
         ? "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation."
@@ -2960,6 +3084,153 @@
             "unrecorded_scan_runs (" + unrec.toString() +
             ") must be < total_scan_runs (" + metadata.total_scan_runs.toString() +
             ") when missing_prev_hash_override is present"
+          );
+        }
+      }
+    }
+
+    function validateScanIntegritySemantic(metadata, reportRanges) {
+      var si = metadata.scan_integrity;
+      if (si === null) {
+        return;
+      }
+
+      var q = si.quarantine;
+      var expectedIncomplete = q.quarantined_txs > 0n;
+      if (q.transparent_stream_incomplete !== expectedIncomplete) {
+        throw new Error(
+          "quarantine.transparent_stream_incomplete (" + String(q.transparent_stream_incomplete) +
+          ") must equal (quarantined_txs > 0) (" + String(expectedIncomplete) + ")"
+        );
+      }
+      if (q.quarantined_txs === 0n) {
+        if (q.affected_scan_runs !== 0n) {
+          throw new Error("quarantine.affected_scan_runs must be 0 when quarantined_txs is 0");
+        }
+        if (q.affected_height_ranges.length !== 0) {
+          throw new Error("quarantine.affected_height_ranges must be empty when quarantined_txs is 0");
+        }
+      } else {
+        if (q.affected_scan_runs === 0n ||
+            q.affected_scan_runs > q.quarantined_txs ||
+            q.affected_scan_runs > metadata.total_scan_runs) {
+          throw new Error(
+            "quarantine.affected_scan_runs (" + q.affected_scan_runs.toString() +
+            ") must be between 1 and min(quarantined_txs=" + q.quarantined_txs.toString() +
+            ", total_scan_runs=" + metadata.total_scan_runs.toString() + ") when quarantined_txs > 0"
+          );
+        }
+        if (q.affected_height_ranges.length === 0) {
+          throw new Error("quarantine.affected_height_ranges must be non-empty when quarantined_txs > 0");
+        }
+        if (BigInt(q.affected_height_ranges.length) > q.affected_scan_runs) {
+          throw new Error(
+            "quarantine.affected_height_ranges count (" + q.affected_height_ranges.length +
+            ") cannot exceed quarantine.affected_scan_runs (" + q.affected_scan_runs.toString() + ")"
+          );
+        }
+        var parsed = [];
+        for (var i = 0; i < q.affected_height_ranges.length; i++) {
+          parsed.push(parseHeightRange("scan_integrity.quarantine.affected_height_ranges", q.affected_height_ranges[i]));
+        }
+        for (var w = 1; w < parsed.length; w++) {
+          var e1 = parsed[w - 1][1];
+          var s2 = parsed[w][0];
+          if (s2 <= e1) {
+            throw new Error("quarantine.affected_height_ranges contains overlapping or unsorted intervals");
+          }
+          var nextAfterE1 = checkedAddU64(e1, 1n);
+          if (nextAfterE1 !== null && nextAfterE1 === s2) {
+            throw new Error("quarantine.affected_height_ranges contains unmerged adjacent intervals");
+          }
+        }
+        for (var p = 0; p < parsed.length; p++) {
+          var qs = parsed[p][0];
+          var qe = parsed[p][1];
+          var contained = false;
+          for (var r = 0; r < reportRanges.length; r++) {
+            if (reportRanges[r][0] <= qs && qe <= reportRanges[r][1]) {
+              contained = true;
+              break;
+            }
+          }
+          if (!contained) {
+            throw new Error(
+              "quarantine.affected_height_ranges entry '" + qs.toString() + "..=" + qe.toString() +
+              "' is not contained within report scanned_ranges"
+            );
+          }
+        }
+      }
+
+      var ov = si.sapling_activation_override;
+      if (!ov.used) {
+        if (ov.affected_scan_runs !== 0n) {
+          throw new Error("sapling_activation_override.affected_scan_runs must be 0 when used=false");
+        }
+        if (ov.expected_height !== null) {
+          throw new Error("sapling_activation_override.expected_height must be omitted when used=false");
+        }
+        if (ov.reported_heights.length !== 0) {
+          throw new Error("sapling_activation_override.reported_heights must be empty when used=false");
+        }
+      } else {
+        if (ov.affected_scan_runs === 0n || ov.affected_scan_runs > metadata.total_scan_runs) {
+          throw new Error(
+            "sapling_activation_override.affected_scan_runs (" + ov.affected_scan_runs.toString() +
+            ") must be between 1 and total_scan_runs (" + metadata.total_scan_runs.toString() + ") when used=true"
+          );
+        }
+        if (ov.expected_height === null) {
+          throw new Error("sapling_activation_override.expected_height must be present when used=true");
+        }
+        if (ov.expected_height === 0n) {
+          throw new Error("sapling_activation_override.expected_height must be >= 1 when used=true");
+        }
+        if (ov.reported_heights.length === 0) {
+          throw new Error("sapling_activation_override.reported_heights must be non-empty when used=true");
+        }
+        if (BigInt(ov.reported_heights.length) > ov.affected_scan_runs) {
+          throw new Error(
+            "sapling_activation_override.reported_heights count (" + ov.reported_heights.length +
+            ") cannot exceed sapling_activation_override.affected_scan_runs (" + ov.affected_scan_runs.toString() + ")"
+          );
+        }
+        for (var h = 1; h < ov.reported_heights.length; h++) {
+          if (ov.reported_heights[h] <= ov.reported_heights[h - 1]) {
+            throw new Error("sapling_activation_override.reported_heights must be strictly ascending without duplicates");
+          }
+        }
+        for (var k = 0; k < ov.reported_heights.length; k++) {
+          if (ov.reported_heights[k] === ov.expected_height) {
+            throw new Error(
+              "sapling_activation_override.reported_heights cannot equal expected_height (" +
+              ov.expected_height.toString() + ") when used=true"
+            );
+          }
+        }
+      }
+
+      if (si.unrecorded_scan_runs !== null) {
+        var unrec = si.unrecorded_scan_runs;
+        var maxAffected = q.affected_scan_runs >= ov.affected_scan_runs ? q.affected_scan_runs : ov.affected_scan_runs;
+        var combined = checkedAddU64(maxAffected, unrec);
+        if (combined === null) {
+          throw new Error("max affected_scan_runs + unrecorded_scan_runs overflow");
+        }
+        if (combined > metadata.total_scan_runs) {
+          throw new Error(
+            "max(quarantine.affected_scan_runs=" + q.affected_scan_runs.toString() +
+            ", sapling_activation_override.affected_scan_runs=" + ov.affected_scan_runs.toString() +
+            ") + unrecorded_scan_runs (" + unrec.toString() +
+            ") exceeds total_scan_runs (" + metadata.total_scan_runs.toString() + ")"
+          );
+        }
+        if (metadata.total_scan_runs > 0n && unrec >= metadata.total_scan_runs) {
+          throw new Error(
+            "unrecorded_scan_runs (" + unrec.toString() +
+            ") must be < total_scan_runs (" + metadata.total_scan_runs.toString() +
+            ") when scan_integrity is present"
           );
         }
       }
@@ -3929,8 +4200,10 @@
         addCheck("Coverage & Scanned Ranges", "FAIL", sanitizeDisplayText(err.message));
       }
 
-      // 7f. Schema 1.1.0 pool_coverage & missing_prev_hash_override semantic checks
-      if (report.metadata.report_schema_version === "1.1.0") {
+      // 7f. Schema 1.1.0 / 1.2.0 pool_coverage, missing_prev_hash_override & scan_integrity semantic checks
+      var hasScanWarnings = false;
+      var scanWarningMessages = [];
+      if (report.metadata.report_schema_version === "1.1.0" || report.metadata.report_schema_version === "1.2.0") {
         if (report.metadata.pool_coverage !== null) {
           if (validatedCoverage === null) {
             addCheck("Pool Coverage Consistency", "FAIL", "Cannot validate pool_coverage because overall scanned_ranges failed validation.");
@@ -3949,6 +4222,57 @@
             addCheck("Missing prev_hash Override Metadata", "PASS", "metadata.missing_prev_hash_override counts are internally consistent.");
           } catch (err) {
             addCheck("Missing prev_hash Override Metadata", "FAIL", "Invalid missing_prev_hash_override metadata: " + sanitizeDisplayText(err.message));
+          }
+        }
+      }
+      if (report.metadata.report_schema_version === "1.2.0") {
+        if (report.metadata.scan_integrity === null) {
+          hasScanWarnings = true;
+          var absentMsg = "schema 1.2.0 report omits metadata.scan_integrity (scan integrity not recorded; absence does not mean no quarantine or Sapling override occurred).";
+          scanWarningMessages.push(absentMsg);
+          addCheck("Scan Integrity (Schema 1.2.0)", "WARN", absentMsg);
+        } else if (validatedCoverage === null) {
+          addCheck("Scan Integrity (Schema 1.2.0)", "FAIL", "Cannot validate scan_integrity because overall scanned_ranges failed validation.");
+        } else {
+          try {
+            validateScanIntegritySemantic(report.metadata, validatedCoverage.effectiveRanges);
+            var si = report.metadata.scan_integrity;
+            var sq = si.quarantine;
+            var sov = si.sapling_activation_override;
+            var sUnrec = si.unrecorded_scan_runs !== null ? si.unrecorded_scan_runs : 0n;
+            if (sq.quarantined_txs > 0n) {
+              scanWarningMessages.push(
+                "Transparent stream incomplete: " + sq.quarantined_txs.toString() +
+                " malformed non-paying transparent transaction(s) quarantined across " +
+                sq.affected_scan_runs.toString() + " scan run(s) covering " +
+                sanitizeDisplayText(sq.affected_height_ranges.join(", ")) + "."
+              );
+            }
+            if (sov.used) {
+              var repStrs = [];
+              for (var rh = 0; rh < sov.reported_heights.length; rh++) {
+                repStrs.push(sov.reported_heights[rh].toString());
+              }
+              scanWarningMessages.push(
+                "--allow-sapling-activation-mismatch override was used across " +
+                sov.affected_scan_runs.toString() + " scan run(s) (expected height " +
+                (sov.expected_height !== null ? sov.expected_height.toString() : "0") +
+                ", reported height(s): " + repStrs.join(", ") + ")."
+              );
+            }
+            if (sUnrec > 0n) {
+              scanWarningMessages.push(
+                sUnrec.toString() + " contributing scan run(s) lacked recorded scan integrity metadata (unrecorded does not mean clean)."
+              );
+            }
+            if (scanWarningMessages.length > 0) {
+              hasScanWarnings = true;
+              addCheck("Scan Integrity (Schema 1.2.0)", "WARN", scanWarningMessages.join(" "));
+            } else {
+              addCheck("Scan Integrity (Schema 1.2.0)", "PASS", "No quarantined transparent transactions, Sapling activation overrides, or unrecorded scan runs reported.");
+            }
+          } catch (err) {
+            addCheck("Scan Integrity (Schema 1.2.0)", "FAIL", "Invalid scan_integrity metadata: " + sanitizeDisplayText(err.message));
           }
         }
       }
@@ -4387,7 +4711,9 @@
           "No audit_report.pdf selected. PDF integrity against bundle_manifest was NOT verified."
         );
         warnings.push(
-          "PDF NOT VERIFIED: no audit_report.pdf was provided for this schema 1.1.0 bundle. Do not trust any companion audit_report.pdf until verified."
+          "PDF NOT VERIFIED: no audit_report.pdf was provided for this schema " +
+            sanitizeDisplayText(report.metadata.report_schema_version) +
+            " bundle. Do not trust any companion audit_report.pdf until verified."
         );
       } else {
         pdfNotCoveredBySchema = true;
@@ -4438,9 +4764,16 @@
         );
       }
 
+      if (hasScanWarnings) {
+        for (var sw = 0; sw < scanWarningMessages.length; sw++) {
+          warnings.push(scanWarningMessages[sw]);
+        }
+      }
+
       // Final verdict classification:
       // - NEVER emit a pinned verdict when CSV integrity was NOT verified (jsonOnly / !csvVerified).
       // - ALWAYS visually distinguish legacy v0.1.x compatibility acceptance (statusLevel "warn").
+      // - ALWAYS downgrade schema 1.2.0 reports with scan_integrity warnings/absence (statusLevel "warn").
       var legacySuffix = isLegacy ? (" [Legacy v" + sanitizeDisplayText(report.metadata.tool_version) + " Compatibility]") : "";
       var statusCode;
       var statusTitle;
@@ -4455,42 +4788,74 @@
       } else if (!csvVerified) {
         statusLevel = "warn";
         if (pinnedKeyMatch) {
-          statusCode = "PARTIAL_JSON_ONLY_KEY_MATCH";
-          statusTitle = "PARTIAL VERIFICATION (JSON-Only -- CSV & PDF NOT Verified | Issuer Key Matched)" + legacySuffix;
-          summaryMessage = "JSON payload digest, semantics, Ed25519 signature, and expected issuer key matched, but companion CSV and PDF integrity were NOT checked. Do not treat this as a pinned full-bundle verdict.";
+          statusCode = hasScanWarnings ? "PARTIAL_JSON_ONLY_KEY_MATCH_SCAN_WARNINGS" : "PARTIAL_JSON_ONLY_KEY_MATCH";
+          statusTitle = "PARTIAL VERIFICATION (JSON-Only -- CSV & PDF NOT Verified | Issuer Key Matched" +
+            (hasScanWarnings ? " | Scan Integrity Warnings" : "") + ")" + legacySuffix;
+          summaryMessage = "JSON payload digest, semantics, Ed25519 signature, and expected issuer key matched, but companion CSV and PDF integrity were NOT checked" +
+            (hasScanWarnings ? " and scan integrity warnings were recorded" : "") + ". Do not treat this as a pinned full-bundle verdict.";
         } else {
-          statusCode = "PARTIAL_JSON_ONLY_UNPINNED";
-          statusTitle = "PARTIAL VERIFICATION (JSON-Only -- CSV & PDF NOT Verified | Unpinned Key)" + legacySuffix;
-          summaryMessage = "JSON signature and semantics match its embedded key, but issuer key pinning, CSV verification, and PDF verification were omitted.";
+          statusCode = hasScanWarnings ? "PARTIAL_JSON_ONLY_UNPINNED_SCAN_WARNINGS" : "PARTIAL_JSON_ONLY_UNPINNED";
+          statusTitle = "PARTIAL VERIFICATION (JSON-Only -- CSV & PDF NOT Verified | Unpinned Key" +
+            (hasScanWarnings ? " | Scan Integrity Warnings" : "") + ")" + legacySuffix;
+          summaryMessage = "JSON signature and semantics match its embedded key, but issuer key pinning, CSV verification, and PDF verification were omitted" +
+            (hasScanWarnings ? " and scan integrity warnings were recorded" : "") + ".";
         }
       } else if (pinnedKeyMatch && pdfVerified) {
-        statusCode = "VALID_PINNED";
-        statusTitle = "VALID (Pinned Key Match)" + legacySuffix;
-        statusLevel = isLegacy ? "warn" : "pass";
-        summaryMessage = "JSON payload digest, semantic invariants, companion CSV raw bytes and semantics, companion PDF raw bytes, Ed25519 strict signatures, bundle_manifest, key fingerprint, and pinned issuer public key all verified cleanly.";
+        if (hasScanWarnings) {
+          statusCode = "VALID_PINNED_WITH_SCAN_WARNINGS";
+          statusTitle = "VALID WITH SCAN WARNINGS (Pinned Key Match)" + legacySuffix;
+          statusLevel = "warn";
+          summaryMessage = "JSON, CSV, PDF, Ed25519 signatures, bundle_manifest, and pinned issuer key verified cleanly, but schema 1.2.0 scan integrity warnings are present or metadata.scan_integrity was not recorded.";
+        } else {
+          statusCode = "VALID_PINNED";
+          statusTitle = "VALID (Pinned Key Match)" + legacySuffix;
+          statusLevel = isLegacy ? "warn" : "pass";
+          summaryMessage = "JSON payload digest, semantic invariants, companion CSV raw bytes and semantics, companion PDF raw bytes, Ed25519 strict signatures, bundle_manifest, key fingerprint, and pinned issuer public key all verified cleanly.";
+        }
       } else if (pinnedKeyMatch) {
-        statusCode = pdfNotCoveredBySchema ? "VALID_PINNED_PDF_NOT_COVERED" : "VALID_PINNED_PDF_UNVERIFIED";
-        statusTitle = (pdfNotCoveredBySchema
-          ? "VALID (PINNED - PDF NOT COVERED BY SCHEMA 1.0.0)"
-          : "VALID (PINNED - PDF NOT VERIFIED)") + legacySuffix;
-        statusLevel = "warn";
-        summaryMessage = pdfNotCoveredBySchema
-          ? "JSON, semantics, CSV, Ed25519 signature, and pinned issuer key verified cleanly, but schema 1.0.0 does not cryptographically cover audit_report.pdf."
-          : "JSON, semantics, CSV, Ed25519 signatures, bundle_manifest, and pinned issuer key verified cleanly, but audit_report.pdf was NOT provided or verified.";
+        if (hasScanWarnings) {
+          statusCode = "VALID_PINNED_PDF_UNVERIFIED_WITH_SCAN_WARNINGS";
+          statusTitle = "VALID WITH SCAN WARNINGS (PINNED - PDF NOT VERIFIED)" + legacySuffix;
+          statusLevel = "warn";
+          summaryMessage = "JSON, semantics, CSV, Ed25519 signatures, bundle_manifest, and pinned issuer key verified cleanly, but audit_report.pdf was NOT verified and schema 1.2.0 scan integrity warnings are present or unrecorded.";
+        } else {
+          statusCode = pdfNotCoveredBySchema ? "VALID_PINNED_PDF_NOT_COVERED" : "VALID_PINNED_PDF_UNVERIFIED";
+          statusTitle = (pdfNotCoveredBySchema
+            ? "VALID (PINNED - PDF NOT COVERED BY SCHEMA 1.0.0)"
+            : "VALID (PINNED - PDF NOT VERIFIED)") + legacySuffix;
+          statusLevel = "warn";
+          summaryMessage = pdfNotCoveredBySchema
+            ? "JSON, semantics, CSV, Ed25519 signature, and pinned issuer key verified cleanly, but schema 1.0.0 does not cryptographically cover audit_report.pdf."
+            : "JSON, semantics, CSV, Ed25519 signatures, bundle_manifest, and pinned issuer key verified cleanly, but audit_report.pdf was NOT provided or verified.";
+        }
       } else if (pdfVerified) {
-        statusCode = "VALID_UNPINNED";
-        statusTitle = "VALID SIGNATURE (Unpinned Key)" + legacySuffix;
-        statusLevel = "warn";
-        summaryMessage = "JSON, semantics, CSV, and PDF digests and Ed25519 signatures are internally consistent with the embedded public key, but NO expected issuer public key was pinned.";
+        if (hasScanWarnings) {
+          statusCode = "VALID_UNPINNED_WITH_SCAN_WARNINGS";
+          statusTitle = "VALID SIGNATURE WITH SCAN WARNINGS (Unpinned Key)" + legacySuffix;
+          statusLevel = "warn";
+          summaryMessage = "JSON, semantics, CSV, and PDF digests and Ed25519 signatures match the embedded public key, but NO issuer key was pinned and schema 1.2.0 scan integrity warnings are present or unrecorded.";
+        } else {
+          statusCode = "VALID_UNPINNED";
+          statusTitle = "VALID SIGNATURE (Unpinned Key)" + legacySuffix;
+          statusLevel = "warn";
+          summaryMessage = "JSON, semantics, CSV, and PDF digests and Ed25519 signatures are internally consistent with the embedded public key, but NO expected issuer public key was pinned.";
+        }
       } else {
-        statusCode = pdfNotCoveredBySchema ? "VALID_UNPINNED_PDF_NOT_COVERED" : "VALID_UNPINNED_PDF_UNVERIFIED";
-        statusTitle = (pdfNotCoveredBySchema
-          ? "VALID_UNPINNED (PDF NOT COVERED BY SCHEMA 1.0.0)"
-          : "VALID_UNPINNED (PDF NOT VERIFIED)") + legacySuffix;
-        statusLevel = "warn";
-        summaryMessage = pdfNotCoveredBySchema
-          ? "JSON, semantics, and CSV match the embedded public key, but NO issuer key was pinned and schema 1.0.0 does not cryptographically cover audit_report.pdf."
-          : "JSON, semantics, and CSV match the embedded public key, but NO issuer key was pinned and audit_report.pdf was NOT provided or verified.";
+        if (hasScanWarnings) {
+          statusCode = "VALID_UNPINNED_PDF_UNVERIFIED_WITH_SCAN_WARNINGS";
+          statusTitle = "VALID_UNPINNED WITH SCAN WARNINGS (PDF NOT VERIFIED)" + legacySuffix;
+          statusLevel = "warn";
+          summaryMessage = "JSON, semantics, and CSV match the embedded public key, but NO issuer key was pinned, audit_report.pdf was NOT verified, and schema 1.2.0 scan integrity warnings are present or unrecorded.";
+        } else {
+          statusCode = pdfNotCoveredBySchema ? "VALID_UNPINNED_PDF_NOT_COVERED" : "VALID_UNPINNED_PDF_UNVERIFIED";
+          statusTitle = (pdfNotCoveredBySchema
+            ? "VALID_UNPINNED (PDF NOT COVERED BY SCHEMA 1.0.0)"
+            : "VALID_UNPINNED (PDF NOT VERIFIED)") + legacySuffix;
+          statusLevel = "warn";
+          summaryMessage = pdfNotCoveredBySchema
+            ? "JSON, semantics, and CSV match the embedded public key, but NO issuer key was pinned and schema 1.0.0 does not cryptographically cover audit_report.pdf."
+            : "JSON, semantics, and CSV match the embedded public key, but NO issuer key was pinned and audit_report.pdf was NOT provided or verified.";
+        }
       }
 
       return {
@@ -4506,6 +4871,7 @@
         derivedFingerprint: derivedFingerprint,
         isLegacy: isLegacy,
         legacyExemptions: legacyExemptions,
+        hasScanWarnings: hasScanWarnings,
         csvVerified: csvVerified,
         csvSkipped: csvSkipped,
         pdfVerified: pdfVerified,
@@ -4642,7 +5008,32 @@
         ["Confirmation Snapshot Height", (m.end_height !== null && m.end_height !== undefined) ? (m.end_height.toString() + " (confirmations measured at end_height, not live chain tip)") : "unknown", true],
         ["Coverage Complete", m.coverage_complete === null ? "(not specified -- legacy v0.1.x)" : (m.coverage_complete ? "true (contiguous)" : "false (GAPS DETECTED)"), false],
         ["Unscanned Gaps", m.unscanned_gaps === null ? "(not specified)" : (m.unscanned_gaps.length === 0 ? "None" : sanitizeDisplayText(m.unscanned_gaps.join(", "))), true],
-        ["Missing prev_hash Override", m.missing_prev_hash_override === null ? (m.report_schema_version === "1.1.0" ? "Not recorded (absence does not mean unused)" : "(not applicable -- schema 1.0.0)") : ((m.missing_prev_hash_override.used ? ("USED (" + m.missing_prev_hash_override.affected_scan_runs.toString() + " run(s), " + m.missing_prev_hash_override.missing_prev_hash_blocks.toString() + " block(s) omitted prev_hash)") : "false (strict prev_hash continuity enforced across recorded runs)") + ((m.missing_prev_hash_override.unrecorded_scan_runs !== null && m.missing_prev_hash_override.unrecorded_scan_runs > 0n) ? ("; " + m.missing_prev_hash_override.unrecorded_scan_runs.toString() + " contributing run(s) unrecorded") : "")), false],
+        ["Missing prev_hash Override", m.missing_prev_hash_override === null ? (m.report_schema_version !== "1.0.0" ? "Not recorded (absence does not mean unused)" : "(not applicable -- schema 1.0.0)") : ((m.missing_prev_hash_override.used ? ("USED (" + m.missing_prev_hash_override.affected_scan_runs.toString() + " run(s), " + m.missing_prev_hash_override.missing_prev_hash_blocks.toString() + " block(s) omitted prev_hash)") : "false (strict prev_hash continuity enforced across recorded runs)") + ((m.missing_prev_hash_override.unrecorded_scan_runs !== null && m.missing_prev_hash_override.unrecorded_scan_runs > 0n) ? ("; " + m.missing_prev_hash_override.unrecorded_scan_runs.toString() + " contributing run(s) unrecorded") : "")), false],
+        ["Scan Integrity", (function () {
+          if (m.scan_integrity === null) {
+            return m.report_schema_version === "1.2.0"
+              ? "Not recorded (absence does not mean clean)"
+              : "(not applicable -- pre-1.2.0 schema)";
+          }
+          var si = m.scan_integrity;
+          var parts = [];
+          if (si.quarantine.quarantined_txs > 0n) {
+            parts.push("quarantined=" + si.quarantine.quarantined_txs.toString() + " tx(s) across " + si.quarantine.affected_scan_runs.toString() + " run(s) (" + sanitizeDisplayText(si.quarantine.affected_height_ranges.join(", ")) + ")");
+          }
+          if (si.sapling_activation_override.used) {
+            var rList = [];
+            for (var rIdx = 0; rIdx < si.sapling_activation_override.reported_heights.length; rIdx++) {
+              rList.push(si.sapling_activation_override.reported_heights[rIdx].toString());
+            }
+            parts.push("sapling_override=USED (expected=" + (si.sapling_activation_override.expected_height !== null ? si.sapling_activation_override.expected_height.toString() : "0") + ", reported=[" + rList.join(", ") + "])");
+          }
+          if (si.unrecorded_scan_runs !== null && si.unrecorded_scan_runs > 0n) {
+            parts.push("unrecorded_scan_runs=" + si.unrecorded_scan_runs.toString());
+          }
+          return parts.length === 0
+            ? "Clean (0 quarantined transparent txs, no Sapling activation override recorded)"
+            : parts.join("; ");
+        })(), false],
         ["Pool Coverage", m.pool_coverage === null ? "(not recorded)" : ("T:" + m.pool_coverage.transparent.status + " S:" + m.pool_coverage.sapling.status + " O:" + m.pool_coverage.orchard.status + " I:" + m.pool_coverage.ironwood.status), true],
         ["Min Confirmations Applied", m.min_confirmations_applied !== null ? m.min_confirmations_applied.toString() : "(not specified)", true],
         ["Excluded Unconfirmed Count", m.excluded_unconfirmed_count !== null ? (m.excluded_unconfirmed_count.toString() + " (cannot be verified from report alone)") : "(not specified)", true],

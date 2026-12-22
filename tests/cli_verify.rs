@@ -632,7 +632,11 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
             scanned_transparent INTEGER,
             scanned_sapling INTEGER,
             scanned_orchard INTEGER,
-            scanned_ironwood INTEGER
+            scanned_ironwood INTEGER,
+            quarantined_transparent_txs INTEGER,
+            sapling_activation_override_used INTEGER,
+            sapling_expected_activation_height INTEGER,
+            sapling_reported_activation_height INTEGER
         );
         CREATE TABLE donations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -662,12 +666,12 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
             block_hash TEXT NOT NULL,
             PRIMARY KEY (network, height)
         );
-        PRAGMA user_version = 6;",
+        PRAGMA user_version = 7;",
     )
     .expect("create schema");
     conn.execute(
-        "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks)
-         VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, ?1, 20, 0, 0, 0, 1700000000, 1, 2)",
+        "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks, quarantined_transparent_txs, sapling_activation_override_used)
+         VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, ?1, 20, 0, 0, 0, 1700000000, 1, 2, 0, 0)",
         rusqlite::params!["aa".repeat(32)],
     )
     .expect("insert scan run");
@@ -705,7 +709,7 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
     let priv_hex = fs::read_to_string(&key_path).unwrap().trim().to_string();
     assert!(!String::from_utf8_lossy(&init_out.stdout).contains(&priv_hex));
 
-    // 3. export-report succeeds with schema 1.1.0 and signed missing_prev_hash_override.
+    // 3. export-report succeeds with schema 1.2.0 and signed missing_prev_hash_override.
     let exp_out = Command::new(BIN)
         .args([
             "export-report",
@@ -728,7 +732,7 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
     let pdf_path = out_dir.join("audit_report.pdf");
     let report_val: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
-    assert_eq!(report_val["metadata"]["report_schema_version"], "1.1.0");
+    assert_eq!(report_val["metadata"]["report_schema_version"], "1.2.0");
     assert_eq!(
         report_val["metadata"]["missing_prev_hash_override"]["used"],
         true
@@ -800,7 +804,11 @@ fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
             scanned_transparent INTEGER,
             scanned_sapling INTEGER,
             scanned_orchard INTEGER,
-            scanned_ironwood INTEGER
+            scanned_ironwood INTEGER,
+            quarantined_transparent_txs INTEGER,
+            sapling_activation_override_used INTEGER,
+            sapling_expected_activation_height INTEGER,
+            sapling_reported_activation_height INTEGER
         );
         CREATE TABLE donations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -830,12 +838,12 @@ fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
             block_hash TEXT NOT NULL,
             PRIMARY KEY (network, height)
         );
-        PRAGMA user_version = 6;",
+        PRAGMA user_version = 7;",
     )
     .expect("create schema");
     conn.execute(
-        "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks)
-         VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, ?1, 20, 0, 0, 0, 1700000000, 0, 0)",
+        "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks, quarantined_transparent_txs, sapling_activation_override_used)
+         VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, ?1, 20, 0, 0, 0, 1700000000, 0, 0, 0, 0)",
         rusqlite::params!["aa".repeat(32)],
     )
     .expect("insert scan run");
@@ -1381,4 +1389,390 @@ fn issue15_cli_binary_scan_defaults_and_bounds() {
         .expect("run regtest flag on mainnet");
     assert_eq!(rt_on_main.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&rt_on_main.stderr).contains("--regtest-*-activation-height"));
+}
+
+#[test]
+fn issue8_issue22_cli_binary_schema120_verdict_exit_codes_and_compat() {
+    let dir = TempDirGuard::new("issue8_22_cli_120");
+    let key_path = dir.path().join("keys").join("signing.key");
+    let init_out = Command::new(BIN)
+        .args(["init-signing-key", "--key-file", key_path.to_str().unwrap()])
+        .output()
+        .expect("init signing key");
+    assert_eq!(init_out.status.code(), Some(0));
+    let init_json: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    let pub_hex = init_json["public_key_hex"].as_str().unwrap().to_string();
+
+    let seed_db = |name: &str, sql_insert: &str| -> PathBuf {
+        let db_path = dir.path().join(name);
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE scan_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                start_height INTEGER NOT NULL,
+                end_height INTEGER NOT NULL,
+                end_block_hash TEXT NOT NULL DEFAULT '',
+                transparent_gap_limit INTEGER NOT NULL,
+                detected_count INTEGER NOT NULL,
+                newly_inserted INTEGER NOT NULL,
+                already_recorded INTEGER NOT NULL,
+                scanned_at_unix INTEGER NOT NULL,
+                allow_missing_prev_hash INTEGER,
+                missing_prev_hash_blocks INTEGER,
+                scanned_transparent INTEGER,
+                scanned_sapling INTEGER,
+                scanned_orchard INTEGER,
+                scanned_ironwood INTEGER,
+                quarantined_transparent_txs INTEGER,
+                sapling_activation_override_used INTEGER,
+                sapling_expected_activation_height INTEGER,
+                sapling_reported_activation_height INTEGER
+            );
+            CREATE TABLE donations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network TEXT NOT NULL,
+                txid TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                output_index INTEGER NOT NULL,
+                amount_zat INTEGER NOT NULL,
+                block_height INTEGER NOT NULL,
+                detected INTEGER NOT NULL,
+                sender_identified INTEGER NOT NULL,
+                classification TEXT NOT NULL,
+                limitations TEXT NOT NULL,
+                memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+                memo_text TEXT,
+                first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                UNIQUE(network, txid, pool, output_index)
+            );
+            CREATE TABLE network_state (
+                network TEXT PRIMARY KEY,
+                pending_rollback_height INTEGER,
+                max_used_transparent_index INTEGER
+            );
+            CREATE TABLE block_checkpoints (
+                network TEXT NOT NULL,
+                height INTEGER NOT NULL,
+                block_hash TEXT NOT NULL,
+                PRIMARY KEY (network, height)
+            );
+            PRAGMA user_version = 7;",
+        )
+        .expect("create v7 schema");
+        conn.execute_batch(sql_insert).expect("insert rows");
+        db_path
+    };
+
+    let export_bundle = |db_path: &Path, out_name: &str| -> PathBuf {
+        let out_dir = dir.path().join(out_name);
+        let out = Command::new(BIN)
+            .args([
+                "export-report",
+                "--db",
+                db_path.to_str().unwrap(),
+                "--key-file",
+                key_path.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run export-report");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "export failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out_dir.join("audit_report.json")
+    };
+
+    let h1 = "aa".repeat(32);
+
+    // 1. Clean 1.2.0 bundle -> exit 0 (pinned VALID), exit 3 (unpinned VALID_UNPINNED).
+    let clean_db = seed_db(
+        "clean.db",
+        &format!(
+            "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks, scanned_transparent, scanned_sapling, scanned_orchard, scanned_ironwood, quarantined_transparent_txs, sapling_activation_override_used)
+             VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, '{h1}', 20, 0, 0, 0, 1700000000, 0, 0, 1, 1, 1, 1, 0, 0);"
+        ),
+    );
+    let clean_json = export_bundle(&clean_db, "out_clean");
+    let v_clean = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            clean_json.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(v_clean.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&v_clean.stdout).trim(), "VALID");
+
+    // 2. Quarantined + Sapling override 1.2.0 bundle -> exit 5 (pinned), exit 6 (unpinned).
+    let warn_db = seed_db(
+        "warn.db",
+        &format!(
+            "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks, scanned_transparent, scanned_sapling, scanned_orchard, scanned_ironwood, quarantined_transparent_txs, sapling_activation_override_used, sapling_expected_activation_height, sapling_reported_activation_height)
+             VALUES ('regtest', 'http://127.0.0.1:28137', 1, 20, '{h1}', 20, 0, 0, 0, 1700000000, 0, 0, 1, 1, 1, 1, 2, 1, 280000, 123);"
+        ),
+    );
+    let warn_json = export_bundle(&warn_db, "out_warn");
+    let v_warn_pinned = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            warn_json.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(v_warn_pinned.status.code(), Some(5));
+    assert_eq!(
+        String::from_utf8_lossy(&v_warn_pinned.stdout).trim(),
+        "VALID_WITH_SCAN_WARNINGS"
+    );
+    let warn_err = String::from_utf8_lossy(&v_warn_pinned.stderr);
+    assert!(warn_err.contains("quarantined"), "stderr: {warn_err}");
+    assert!(warn_err.contains("280000"), "stderr: {warn_err}");
+    assert!(warn_err.contains("123"), "stderr: {warn_err}");
+
+    let v_warn_unpinned = Command::new(BIN)
+        .args(["verify-report", "--report", warn_json.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(v_warn_unpinned.status.code(), Some(6));
+    assert!(
+        String::from_utf8_lossy(&v_warn_unpinned.stdout)
+            .trim()
+            .starts_with("VALID_UNPINNED_WITH_SCAN_WARNINGS signing_key_fingerprint=")
+    );
+    let warn_unp_err = String::from_utf8_lossy(&v_warn_unpinned.stderr);
+    assert!(
+        warn_unp_err.contains("--expected-pubkey not supplied"),
+        "stderr: {warn_unp_err}"
+    );
+
+    // 3. All-NULL (migrated v6) DB exports 1.2.0 with scan_integrity omitted -> exit 5 warning.
+    let absent_db = seed_db(
+        "absent.db",
+        &format!(
+            "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks, scanned_transparent, scanned_sapling, scanned_orchard, scanned_ironwood)
+             VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, '{h1}', 20, 0, 0, 0, 1700000000, 0, 0, 1, 1, 1, 1);"
+        ),
+    );
+    let absent_json = export_bundle(&absent_db, "out_absent");
+    let absent_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&absent_json).unwrap()).unwrap();
+    assert!(absent_val["metadata"].get("scan_integrity").is_none());
+    let v_absent = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            absent_json.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(v_absent.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&v_absent.stderr).contains("omits metadata.scan_integrity"));
+
+    // 4. Schema 1.1.0 with injected metadata.scan_integrity fails closed (exit 1).
+    let sk_bytes = hex::decode(fs::read_to_string(&key_path).unwrap().trim()).unwrap();
+    let sk = SigningKey::from_bytes(&sk_bytes.try_into().unwrap());
+    let mut bad110_r: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&clean_json).unwrap()).unwrap();
+    bad110_r["metadata"]["report_schema_version"] = serde_json::json!("1.1.0");
+    let bad110_csv = fs::read(dir.path().join("out_clean").join("audit_report.csv")).unwrap();
+    let bad110_pdf = fs::read(dir.path().join("out_clean").join("audit_report.pdf")).unwrap();
+    let bad110_csv_sha = bad110_r["csv_sha256"].as_str().unwrap().to_string();
+    let orig_meta_str = fs::read_to_string(&clean_json).unwrap();
+    let orig_meta_val: serde_json::Value = serde_json::from_str(&orig_meta_str).unwrap();
+    let mut meta_obj = orig_meta_val["metadata"].clone();
+    meta_obj["report_schema_version"] = serde_json::json!("1.1.0");
+    // Build compact canonical bytes preserving ReportMetadata field order:
+    let meta_keys = [
+        "tool_name",
+        "tool_version",
+        "report_schema_version",
+        "report_id",
+        "signing_key_fingerprint",
+        "issuer",
+        "network",
+        "start_height",
+        "end_height",
+        "scanned_height_range",
+        "scanned_ranges",
+        "unscanned_gaps",
+        "coverage_complete",
+        "min_confirmations_applied",
+        "excluded_unconfirmed_count",
+        "end_block_hash",
+        "transparent_gap_limit",
+        "latest_scan_run_id",
+        "latest_scan_at_utc",
+        "total_scan_runs",
+        "memos_included",
+        "generated_at_utc",
+        "pool_coverage",
+        "missing_prev_hash_override",
+        "scan_integrity",
+    ];
+    let mut meta_parts = Vec::new();
+    for k in meta_keys {
+        if let Some(v) = meta_obj.get(k) {
+            if k == "pool_coverage" {
+                let mut pc_parts = Vec::new();
+                for pk in ["transparent", "sapling", "orchard", "ironwood"] {
+                    let entry = &v[pk];
+                    let mut e_parts = vec![format!(
+                        "\"status\":{}",
+                        serde_json::to_string(&entry["status"]).unwrap()
+                    )];
+                    if let Some(sr) = entry.get("scanned_ranges") {
+                        e_parts.push(format!(
+                            "\"scanned_ranges\":{}",
+                            serde_json::to_string(sr).unwrap()
+                        ));
+                    }
+                    pc_parts.push(format!("\"{pk}\":{{{}}}", e_parts.join(",")));
+                }
+                meta_parts.push(format!("\"pool_coverage\":{{{}}}", pc_parts.join(",")));
+            } else if k == "missing_prev_hash_override" {
+                let mut ov_parts = vec![
+                    format!("\"used\":{}", v["used"]),
+                    format!("\"affected_scan_runs\":{}", v["affected_scan_runs"]),
+                    format!(
+                        "\"missing_prev_hash_blocks\":{}",
+                        v["missing_prev_hash_blocks"]
+                    ),
+                ];
+                if let Some(u) = v.get("unrecorded_scan_runs") {
+                    ov_parts.push(format!("\"unrecorded_scan_runs\":{u}"));
+                }
+                meta_parts.push(format!(
+                    "\"missing_prev_hash_override\":{{{}}}",
+                    ov_parts.join(",")
+                ));
+            } else if k == "scan_integrity" {
+                let q = &v["quarantine"];
+                let mut q_parts = vec![
+                    format!(
+                        "\"transparent_stream_incomplete\":{}",
+                        q["transparent_stream_incomplete"]
+                    ),
+                    format!("\"quarantined_txs\":{}", q["quarantined_txs"]),
+                    format!("\"affected_scan_runs\":{}", q["affected_scan_runs"]),
+                ];
+                if let Some(r) = q.get("affected_height_ranges") {
+                    q_parts.push(format!(
+                        "\"affected_height_ranges\":{}",
+                        serde_json::to_string(r).unwrap()
+                    ));
+                }
+                let sov = &v["sapling_activation_override"];
+                let mut s_parts = vec![
+                    format!("\"used\":{}", sov["used"]),
+                    format!("\"affected_scan_runs\":{}", sov["affected_scan_runs"]),
+                ];
+                if let Some(e) = sov.get("expected_height") {
+                    s_parts.push(format!("\"expected_height\":{e}"));
+                }
+                if let Some(r) = sov.get("reported_heights") {
+                    s_parts.push(format!(
+                        "\"reported_heights\":{}",
+                        serde_json::to_string(r).unwrap()
+                    ));
+                }
+                let mut si_parts = vec![
+                    format!("\"quarantine\":{{{}}}", q_parts.join(",")),
+                    format!("\"sapling_activation_override\":{{{}}}", s_parts.join(",")),
+                ];
+                if let Some(u) = v.get("unrecorded_scan_runs") {
+                    si_parts.push(format!("\"unrecorded_scan_runs\":{u}"));
+                }
+                meta_parts.push(format!("\"scan_integrity\":{{{}}}", si_parts.join(",")));
+            } else {
+                meta_parts.push(format!("\"{k}\":{}", serde_json::to_string(v).unwrap()));
+            }
+        }
+    }
+    let meth_val = &orig_meta_val["methodology_and_limitations"];
+    let defs: Vec<String> = meth_val["classification_definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"label\":{},\"meaning\":{}}}",
+                serde_json::to_string(&d["label"]).unwrap(),
+                serde_json::to_string(&d["meaning"]).unwrap()
+            )
+        })
+        .collect();
+    let meth_str = format!(
+        "{{\"verification_scope\":{},\"cryptographic_integrity\":{},\"data_completeness\":{},\"shielded_pool_limitations\":{},\"classification_definitions\":[{}]}}",
+        serde_json::to_string(&meth_val["verification_scope"]).unwrap(),
+        serde_json::to_string(&meth_val["cryptographic_integrity"]).unwrap(),
+        serde_json::to_string(&meth_val["data_completeness"]).unwrap(),
+        serde_json::to_string(&meth_val["shielded_pool_limitations"]).unwrap(),
+        defs.join(",")
+    );
+    let sum_val = &orig_meta_val["summary"];
+    let fmt_ps = |p: &serde_json::Value| {
+        format!(
+            "{{\"count\":{},\"total_zat\":{},\"total_zec\":{}}}",
+            p["count"],
+            p["total_zat"],
+            serde_json::to_string(&p["total_zec"]).unwrap()
+        )
+    };
+    let sum_str = format!(
+        "{{\"transparent\":{},\"sapling\":{},\"orchard\":{},\"ironwood\":{},\"total\":{}}}",
+        fmt_ps(&sum_val["transparent"]),
+        fmt_ps(&sum_val["sapling"]),
+        fmt_ps(&sum_val["orchard"]),
+        fmt_ps(&sum_val["ironwood"]),
+        fmt_ps(&sum_val["total"])
+    );
+    let canon_str = format!(
+        "{{\"metadata\":{{{}}},\"methodology_and_limitations\":{meth_str},\"summary\":{sum_str},\"payments\":[],\"csv_sha256\":{}}}",
+        meta_parts.join(","),
+        serde_json::to_string(&bad110_csv_sha).unwrap()
+    );
+    let canon_bytes = canon_str.into_bytes();
+    bad110_r["signature"]["payload_sha256"] = serde_json::json!(sha256_hex(&canon_bytes));
+    bad110_r["signature"]["signature_hex"] =
+        serde_json::json!(hex::encode(sk.sign(&canon_bytes).to_bytes()));
+    let bad110_dir = dir.path().join("bad_110_inject");
+    fs::create_dir_all(&bad110_dir).unwrap();
+    let bad110_path = bad110_dir.join("audit_report.json");
+    fs::write(
+        &bad110_path,
+        serde_json::to_string_pretty(&bad110_r).unwrap(),
+    )
+    .unwrap();
+    fs::write(bad110_dir.join("audit_report.csv"), bad110_csv).unwrap();
+    fs::write(bad110_dir.join("audit_report.pdf"), bad110_pdf).unwrap();
+    let v_bad110 = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            bad110_path.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(v_bad110.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&v_bad110.stderr).contains("metadata.scan_integrity"),
+        "stderr: {}",
+        String::from_utf8_lossy(&v_bad110.stderr)
+    );
 }

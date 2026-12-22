@@ -31,7 +31,10 @@ use zcash_transparent::address::TransparentAddress;
 
 use crate::keys::{KeyError, MAX_GAP_LIMIT, derive_transparent_address_batch};
 use crate::network::{CliNetwork, NetworkParams, RegtestActivationHeights};
-use crate::store::{AuditStore, RollbackCounts, ScannedPools, StoreError};
+use crate::store::{
+    AuditStore, RollbackCounts, SaplingActivationOverrideRecord, ScanRunIntegrity, ScannedPools,
+    StoreError,
+};
 
 pub const DEFAULT_TRANSPARENT_GAP_LIMIT: u32 = 20;
 pub const DEFAULT_REORG_WINDOW: u64 = 10;
@@ -128,7 +131,7 @@ impl ScanDeadlines {
 pub struct ScanRuntimeOptions {
     pub deadlines: ScanDeadlines,
     pub allow_missing_prev_hash: bool,
-    pub sapling_activation_override_used: bool,
+    pub sapling_activation_override: SaplingActivationOverrideRecord,
     pub regtest_activations: RegtestActivationHeights,
     #[cfg(test)]
     pub compact_chunk_byte_budget_override: Option<usize>,
@@ -1577,8 +1580,8 @@ fn expected_sapling_activation_height(network: CliNetwork) -> Option<u64> {
 ///   accepted as public Testnet).
 /// - When `allow_sapling_activation_mismatch` is `true`, a Mainnet/Testnet Sapling activation
 ///   height mismatch returns `Ok` with `sapling_activation_override_used = true` and a loud
-///   warning naming both reported and expected heights (scan-output only; not recorded in signed
-///   audit reports).
+///   warning naming both reported and expected heights; this provenance is persisted in SQLite
+///   and included in signed schema 1.2.0 audit reports (pre-1.2.0 reports do not record it).
 /// - Zebra + Zaino Regtest servers report `chain_name = "test"` with a custom Sapling activation
 ///   height below public Testnet's height, so `regtest` accepts `"test"`/`"testnet"` only when
 ///   `sapling_activation_height < testnet_sapling_height` while still rejecting Testnet/Mainnet.
@@ -1615,7 +1618,7 @@ pub fn validate_lightd_info_for_params(
                     });
                 }
                 let warning = format!(
-                    "warning: --allow-sapling-activation-mismatch is enabled on {} (chain_name='{}'); server reported sapling_activation_height={}, expected {}. Proceeding with override (scan-output only; signed audit reports do NOT record use of this override).",
+                    "warning: --allow-sapling-activation-mismatch is enabled on {} (chain_name='{}'); server reported sapling_activation_height={}, expected {}. Proceeding with override (recorded in SQLite and signed schema 1.2.0 audit reports; pre-1.2.0 reports do not record this override).",
                     expected.as_str(),
                     sanitize_chain_name(server_chain_name),
                     sapling_activation_height,
@@ -1761,7 +1764,7 @@ async fn connect_and_validate_inner(
     params: NetworkParams,
     start_height: u64,
     allow_sapling_activation_mismatch: bool,
-) -> Result<(u64, u64, bool), ScanError> {
+) -> Result<(u64, u64, SaplingActivationOverrideRecord), ScanError> {
     if start_height == 0 || u32::try_from(start_height).is_err() {
         return Err(ScanError::InvalidStartHeight {
             value: start_height,
@@ -1809,7 +1812,16 @@ async fn connect_and_validate_inner(
         });
     }
 
-    Ok((tip_height, 2, validation.sapling_activation_override_used))
+    let sapling_override = if validation.sapling_activation_override_used {
+        SaplingActivationOverrideRecord {
+            used: true,
+            expected_height: validation.expected_sapling_activation_height,
+            reported_height: Some(validation.reported_sapling_activation_height),
+        }
+    } else {
+        SaplingActivationOverrideRecord::NOT_USED
+    };
+    Ok((tip_height, 2, sapling_override))
 }
 
 /// Connects to the Zaino / Lightwalletd gRPC endpoint (with automatic WebPKI TLS for `https://`,
@@ -1818,7 +1830,7 @@ async fn connect_and_validate_inner(
 /// and warning on private/link-local LAN `http://`), verifies `GetLightdInfo` (with optional
 /// loudly-warned Sapling activation height override), and validates that
 /// `start_height <= chain_tip_height` before any database access occurs.
-/// Returns `(client, tip_height, grpc_requests_made, sapling_activation_override_used)`.
+/// Returns `(client, tip_height, grpc_requests_made, sapling_activation_override)`.
 #[cfg(test)]
 pub async fn connect_and_validate_zaino_with_options(
     endpoint: &str,
@@ -1826,7 +1838,15 @@ pub async fn connect_and_validate_zaino_with_options(
     start_height: u64,
     allow_insecure_remote: bool,
     allow_sapling_activation_mismatch: bool,
-) -> Result<(CompactTxStreamerClient<Channel>, u64, u64, bool), ScanError> {
+) -> Result<
+    (
+        CompactTxStreamerClient<Channel>,
+        u64,
+        u64,
+        SaplingActivationOverrideRecord,
+    ),
+    ScanError,
+> {
     connect_and_validate_zaino_with_params(
         endpoint,
         NetworkParams::default_for(network),
@@ -1843,7 +1863,15 @@ pub async fn connect_and_validate_zaino_with_params(
     start_height: u64,
     allow_insecure_remote: bool,
     allow_sapling_activation_mismatch: bool,
-) -> Result<(CompactTxStreamerClient<Channel>, u64, u64, bool), ScanError> {
+) -> Result<
+    (
+        CompactTxStreamerClient<Channel>,
+        u64,
+        u64,
+        SaplingActivationOverrideRecord,
+    ),
+    ScanError,
+> {
     let network = params.network;
     let (grpc_endpoint, uses_tls) = build_grpc_endpoint(endpoint)?;
 
@@ -3680,10 +3708,15 @@ async fn stream_and_process_taddr_with_retry(
                         watched_taddrs,
                         derived_addr,
                     ) {
-                        outcome.quarantined_txs = outcome
-                            .quarantined_txs
-                            .checked_add(1)
-                            .ok_or(ScanError::AmountOverflow)?;
+                        // Only attribute quarantined non-paying txs to the chunk that covers their
+                        // height so multi-chunk scans with query_start_height = 1 do not
+                        // double-count an earlier chunk's quarantined tx into later chunks.
+                        if raw_tx.height >= chunk_start {
+                            outcome.quarantined_txs = outcome
+                                .quarantined_txs
+                                .checked_add(1)
+                                .ok_or(ScanError::AmountOverflow)?;
+                        }
                         continue;
                     }
                     return Err(ScanError::MalformedRawTransaction {
@@ -4356,7 +4389,7 @@ pub async fn scan_zaino_with_options(
 
         if chunk_quarantined_txs > 0 {
             eprintln!(
-                "warning: quarantined {chunk_quarantined_txs} malformed non-paying transparent transaction(s) in chunk {chunk_start}..={chunk_end}; transparent scan is marked incomplete and quarantined entries did not count as gap-limit activity (note: SQLite records full height coverage for this chunk and signed audit reports do not record transparent incompleteness)"
+                "warning: quarantined {chunk_quarantined_txs} malformed non-paying transparent transaction(s) in chunk {chunk_start}..={chunk_end}; transparent scan is marked incomplete and quarantined entries did not count as gap-limit activity (recorded in SQLite and signed schema 1.2.0 audit reports; pre-1.2.0 reports do not record transparent incompleteness)"
             );
         }
 
@@ -4378,6 +4411,10 @@ pub async fn scan_zaino_with_options(
                 chunk_missing_prev_hash_blocks,
             )),
             Some(scanned_pools),
+            Some(ScanRunIntegrity {
+                quarantined_transparent_txs: chunk_quarantined_txs,
+                sapling_activation_override: options.sapling_activation_override,
+            }),
         )?;
         total_newly_inserted = total_newly_inserted
             .checked_add(chunk_counts.newly_inserted)
@@ -4415,7 +4452,7 @@ pub async fn scan_zaino_with_options(
     summary.quarantined_transparent_txs = total_quarantined_transparent_txs;
     summary.transparent_stream_incomplete = total_quarantined_transparent_txs > 0;
     summary.compact_chunk_splits = total_compact_chunk_splits;
-    summary.sapling_activation_override_used = options.sapling_activation_override_used;
+    summary.sapling_activation_override_used = options.sapling_activation_override.used;
 
     let mut warnings = Vec::new();
     let mut missing_pools = Vec::new();
@@ -8112,6 +8149,8 @@ mod tests {
         fork_from_height: u64,
         block_range_delay_ms: u64,
         taddr_delay_ms: u64,
+        chain_name_override: Option<&'static str>,
+        sapling_activation_height_override: Option<u64>,
     }
 
     impl ScriptedTaddrMock {
@@ -8127,6 +8166,8 @@ mod tests {
                 fork_from_height: u64::MAX,
                 block_range_delay_ms: 0,
                 taddr_delay_ms: 0,
+                chain_name_override: None,
+                sapling_activation_height_override: None,
             }
         }
 
@@ -8162,10 +8203,12 @@ mod tests {
             Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
         fn call(&mut self, _req: Request<Empty>) -> Self::Future {
             let tip = self.0.tip_height;
+            let chain_name = self.0.chain_name_override.unwrap_or("regtest").to_string();
+            let sapling_h = self.0.sapling_activation_height_override.unwrap_or(1);
             Box::pin(async move {
                 Ok(Response::new(LightdInfo {
-                    chain_name: "regtest".to_string(),
-                    sapling_activation_height: 1,
+                    chain_name,
+                    sapling_activation_height: sapling_h,
                     block_height: tip,
                     ..Default::default()
                 }))
@@ -9441,7 +9484,8 @@ mod tests {
         let warning = res.warning.expect("override must produce warning");
         assert!(warning.contains("123"));
         assert!(warning.contains("280000"));
-        assert!(warning.contains("do NOT record"));
+        assert!(warning.contains("signed schema 1.2.0"));
+        assert!(warning.contains("pre-1.2.0"));
 
         // Chain-name mismatch STILL fails closed even with Sapling override enabled.
         let chain_err =
@@ -10472,5 +10516,137 @@ mod tests {
             super::parse_decrypted_memo(&raw_empty),
             (super::MemoStatus::Empty, None)
         );
+    }
+
+    #[tokio::test]
+    async fn issue8_quarantine_persisted_across_chunks_and_retries_without_double_counting() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode example UIVK");
+        let derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 25)
+            .expect("derive transparent batch");
+        let addr0 = derived[0].encoded.clone();
+        let other_addr = derived[24].encoded.clone();
+        let mut malformed_non_paying = build_taddr_payment_tx_bytes(&other_addr, 50_000, 10);
+        malformed_non_paying.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+
+        // Attempt 1 on chunk 1..=10 yields quarantined tx then transient Unavailable error.
+        // Attempt 2 on chunk 1..=10 yields the same quarantined tx and succeeds.
+        // Chunk 11..=20 queries from height 1 and sees the same height-10 malformed tx again;
+        // it must NOT double-count into chunk 11..=20.
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            addr0,
+            vec![
+                vec![
+                    Ok(RawTransaction {
+                        data: malformed_non_paying.clone(),
+                        height: 10,
+                    }),
+                    Err(tonic::Status::unavailable("transient drop")),
+                ],
+                vec![Ok(RawTransaction {
+                    data: malformed_non_paying.clone(),
+                    height: 10,
+                })],
+                vec![Ok(RawTransaction {
+                    data: malformed_non_paying,
+                    height: 10,
+                })],
+            ],
+        );
+        let mut mock = ScriptedTaddrMock::new(20);
+        mock.scripts = Arc::new(scripts);
+        let (endpoint, server) = spawn_scripted_mock(mock).await;
+        let mut store = AuditStore::open_in_memory().expect("open store");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect");
+
+        let out = super::scan_zaino_with_options(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            10,
+            false,
+            false,
+            init_rpcs,
+            super::ScanRuntimeOptions {
+                retry_backoff_base_ms_override: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("multi-chunk scan with retried quarantined tx succeeds");
+
+        assert_eq!(out.summary.quarantined_transparent_txs, 1);
+        assert!(out.summary.transparent_stream_incomplete);
+        let snap = store
+            .load_report_snapshot(Some("regtest"))
+            .unwrap()
+            .unwrap();
+        let si = snap.scan_integrity.expect("scan_integrity stored");
+        assert!(si.quarantine.transparent_stream_incomplete);
+        assert_eq!(si.quarantine.quarantined_txs, 1);
+        assert_eq!(si.quarantine.affected_scan_runs, 1);
+        assert_eq!(si.quarantine.affected_height_ranges, vec![(1, 10)]);
+        assert!(!si.sapling_activation_override.used);
+        assert_eq!(si.unrecorded_scan_runs, 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn issue22_sapling_override_recorded_with_heights_and_not_used_when_matching() {
+        // 1. Override flag with mismatched height records used=true with both expected & reported heights.
+        let mut mock_mismatch = ScriptedTaddrMock::new(10);
+        mock_mismatch.chain_name_override = Some("test");
+        mock_mismatch.sapling_activation_height_override = Some(123);
+        let (ep_mismatch, s1) = spawn_scripted_mock(mock_mismatch).await;
+        let (_c1, _t1, _r1, ov_mismatch) = super::connect_and_validate_zaino_with_options(
+            &ep_mismatch,
+            CliNetwork::Testnet,
+            1,
+            false,
+            true,
+        )
+        .await
+        .expect("override accepts mismatch");
+        assert_eq!(
+            ov_mismatch,
+            crate::store::SaplingActivationOverrideRecord {
+                used: true,
+                expected_height: Some(super::TESTNET_SAPLING_ACTIVATION_HEIGHT),
+                reported_height: Some(123),
+            }
+        );
+        s1.abort();
+
+        // 2. Override flag when server reports the matching expected height records NOT_USED.
+        let mut mock_match = ScriptedTaddrMock::new(10);
+        mock_match.chain_name_override = Some("test");
+        mock_match.sapling_activation_height_override =
+            Some(super::TESTNET_SAPLING_ACTIVATION_HEIGHT);
+        let (ep_match, s2) = spawn_scripted_mock(mock_match).await;
+        let (_c2, _t2, _r2, ov_match) = super::connect_and_validate_zaino_with_options(
+            &ep_match,
+            CliNetwork::Testnet,
+            1,
+            false,
+            true,
+        )
+        .await
+        .expect("matching height succeeds");
+        assert_eq!(
+            ov_match,
+            crate::store::SaplingActivationOverrideRecord::NOT_USED
+        );
+        s2.abort();
     }
 }

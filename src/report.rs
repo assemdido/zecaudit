@@ -26,15 +26,21 @@ use crate::store::{
 
 pub const REPORT_SCHEMA_VERSION_1_0_0: &str = "1.0.0";
 pub const REPORT_SCHEMA_VERSION_1_1_0: &str = "1.1.0";
-pub const REPORT_SCHEMA_VERSION: &str = REPORT_SCHEMA_VERSION_1_1_0;
-pub const SUPPORTED_REPORT_SCHEMA_VERSIONS: &[&str] =
-    &[REPORT_SCHEMA_VERSION_1_0_0, REPORT_SCHEMA_VERSION_1_1_0];
+pub const REPORT_SCHEMA_VERSION_1_2_0: &str = "1.2.0";
+pub const REPORT_SCHEMA_VERSION: &str = REPORT_SCHEMA_VERSION_1_2_0;
+pub const SUPPORTED_REPORT_SCHEMA_VERSIONS: &[&str] = &[
+    REPORT_SCHEMA_VERSION_1_0_0,
+    REPORT_SCHEMA_VERSION_1_1_0,
+    REPORT_SCHEMA_VERSION_1_2_0,
+];
 pub const SUPPORTED_REPORT_NETWORKS: &[&str] = &["mainnet", "testnet", "regtest"];
 pub const MAX_ZCASH_SUPPLY_ZAT: u64 = 2_100_000_000_000_000;
 pub const EXIT_CODE_VALID: u8 = 0;
 pub const EXIT_CODE_INVALID: u8 = 1;
 pub const EXIT_CODE_VALID_UNPINNED: u8 = 3;
 pub const EXIT_CODE_VERIFY_IO_ERROR: u8 = 4;
+pub const EXIT_CODE_VALID_WITH_SCAN_WARNINGS: u8 = 5;
+pub const EXIT_CODE_VALID_UNPINNED_WITH_SCAN_WARNINGS: u8 = 6;
 pub const SIGNATURE_ALGORITHM: &str = "Ed25519";
 pub const DEFAULT_MIN_CONFIRMATIONS: u64 = 1;
 pub const MIN_MIN_CONFIRMATIONS: u64 = 1;
@@ -77,6 +83,36 @@ pub struct MissingPrevHashOverride {
     pub used: bool,
     pub affected_scan_runs: usize,
     pub missing_prev_hash_blocks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecorded_scan_runs: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TransparentQuarantineSummary {
+    pub transparent_stream_incomplete: bool,
+    pub quarantined_txs: u64,
+    pub affected_scan_runs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_height_ranges: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SaplingActivationOverrideSummary {
+    pub used: bool,
+    pub affected_scan_runs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reported_heights: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScanIntegrity {
+    pub quarantine: TransparentQuarantineSummary,
+    pub sapling_activation_override: SaplingActivationOverrideSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unrecorded_scan_runs: Option<usize>,
 }
@@ -139,6 +175,8 @@ pub struct ReportMetadata {
     pub pool_coverage: Option<PoolCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_prev_hash_override: Option<MissingPrevHashOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_integrity: Option<ScanIntegrity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -271,10 +309,13 @@ pub struct VerifyOptions<'a> {
     pub expected_pubkey: Option<&'a str>,
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyVerdict {
     ValidPinned,
     ValidUnpinned,
+    ValidPinnedWithScanWarnings,
+    ValidUnpinnedWithScanWarnings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +323,7 @@ pub struct VerificationResult {
     pub verdict: VerifyVerdict,
     pub signing_key_fingerprint: String,
     pub legacy_exemptions: Vec<String>,
+    pub scan_integrity_warnings: Vec<String>,
     pub pdf_verified: bool,
     pub pdf_warnings: Vec<String>,
     pub report: SignedAuditReport,
@@ -289,7 +331,10 @@ pub struct VerificationResult {
 
 impl VerificationResult {
     pub fn unpinned_warning(&self) -> Option<String> {
-        if self.verdict == VerifyVerdict::ValidUnpinned {
+        if matches!(
+            self.verdict,
+            VerifyVerdict::ValidUnpinned | VerifyVerdict::ValidUnpinnedWithScanWarnings
+        ) {
             Some(format!(
                 "warning: --expected-pubkey not supplied; verified signature against the public key embedded inside the report itself ({}, fingerprint {}). Pass --expected-pubkey <HEX_OR_FILE> to pin the issuer's official public key.",
                 self.report.signature.public_key_hex, self.signing_key_fingerprint
@@ -394,6 +439,7 @@ pub enum ReportError {
     BundleManifestMismatch(String),
     InvalidPoolCoverage(String),
     InvalidMissingPrevHashOverride(String),
+    InvalidScanIntegrity(String),
     EmptyCsvSha256,
     InvalidCsvSha256,
     MissingSigningKeyFingerprint,
@@ -730,7 +776,7 @@ impl fmt::Display for ReportError {
             ReportError::MissingBundleManifest => {
                 write!(
                     f,
-                    "schema 1.1.0 report is missing required bundle_manifest binding JSON, CSV, and PDF"
+                    "schema 1.1.0/1.2.0 report is missing required bundle_manifest binding JSON, CSV, and PDF"
                 )
             }
             ReportError::BundleManifestHashMismatch => {
@@ -753,6 +799,9 @@ impl fmt::Display for ReportError {
             }
             ReportError::InvalidMissingPrevHashOverride(detail) => {
                 write!(f, "invalid missing_prev_hash_override metadata: {detail}")
+            }
+            ReportError::InvalidScanIntegrity(detail) => {
+                write!(f, "invalid scan_integrity metadata: {detail}")
             }
             ReportError::EmptyCsvSha256 => {
                 write!(
@@ -2329,6 +2378,9 @@ fn default_methodology_for_schema(
         if schema_version != REPORT_SCHEMA_VERSION_1_0_0 {
             s.push_str(" When present, metadata.missing_prev_hash_override reports totals across recorded surviving scan runs contributing to covered height intervals (counts may still reflect overlapping rescans), while unrecorded_scan_runs discloses contributing runs lacking recorded override metadata (omitting missing_prev_hash_override means no contributing run recorded override metadata, never that the override was unused).");
         }
+        if schema_version == REPORT_SCHEMA_VERSION_1_2_0 {
+            s.push_str(" When present, metadata.scan_integrity aggregates transparent quarantine counts/ranges and Sapling activation override provenance across recorded surviving scan runs contributing to covered height intervals (omitting metadata.scan_integrity or reporting unrecorded_scan_runs > 0 means scan integrity was not fully recorded, never that no quarantine or override occurred).");
+        }
         s
     } else {
         let mut s = format!(
@@ -2337,6 +2389,9 @@ fn default_methodology_for_schema(
         );
         if schema_version != REPORT_SCHEMA_VERSION_1_0_0 {
             s.push_str(" When present, metadata.missing_prev_hash_override reports totals across recorded surviving scan runs contributing to covered height intervals (counts may still reflect overlapping rescans), while unrecorded_scan_runs discloses contributing runs lacking recorded override metadata (omitting missing_prev_hash_override means no contributing run recorded override metadata, never that the override was unused).");
+        }
+        if schema_version == REPORT_SCHEMA_VERSION_1_2_0 {
+            s.push_str(" When present, metadata.scan_integrity aggregates transparent quarantine counts/ranges and Sapling activation override provenance across recorded surviving scan runs contributing to covered height intervals (omitting metadata.scan_integrity or reporting unrecorded_scan_runs > 0 means scan integrity was not fully recorded, never that no quarantine or override occurred).");
         }
         s
     };
@@ -3969,6 +4024,7 @@ struct PreparedUnsignedReport {
     now_unix: u64,
     missing_prev_hash_override: Option<MissingPrevHashOverride>,
     pool_coverage: PoolCoverage,
+    scan_integrity: Option<ScanIntegrity>,
     payments: Vec<ReportPayment>,
     summary: ReportSummary,
     csv_bytes: Vec<u8>,
@@ -4138,6 +4194,26 @@ fn prepare_unsigned_report(
             });
 
     let pool_coverage = map_pool_coverage(snapshot.pool_coverage);
+    let scan_integrity = snapshot.scan_integrity.map(|si| ScanIntegrity {
+        quarantine: TransparentQuarantineSummary {
+            transparent_stream_incomplete: si.quarantine.transparent_stream_incomplete,
+            quarantined_txs: si.quarantine.quarantined_txs,
+            affected_scan_runs: si.quarantine.affected_scan_runs,
+            affected_height_ranges: si
+                .quarantine
+                .affected_height_ranges
+                .into_iter()
+                .map(|(s, e)| format!("{s}..={e}"))
+                .collect(),
+        },
+        sapling_activation_override: SaplingActivationOverrideSummary {
+            used: si.sapling_activation_override.used,
+            affected_scan_runs: si.sapling_activation_override.affected_scan_runs,
+            expected_height: si.sapling_activation_override.expected_height,
+            reported_heights: si.sapling_activation_override.reported_heights,
+        },
+        unrecorded_scan_runs: (si.unrecorded_scan_runs > 0).then_some(si.unrecorded_scan_runs),
+    });
 
     Ok(PreparedUnsignedReport {
         network: coverage_tip_run.network,
@@ -4159,6 +4235,7 @@ fn prepare_unsigned_report(
         now_unix,
         missing_prev_hash_override,
         pool_coverage,
+        scan_integrity,
         payments,
         summary,
         csv_bytes,
@@ -4224,6 +4301,7 @@ fn sign_prepared_report(
         generated_at_utc: format_unix_utc(prepared.now_unix),
         pool_coverage: Some(prepared.pool_coverage),
         missing_prev_hash_override: prepared.missing_prev_hash_override,
+        scan_integrity: prepared.scan_integrity,
     };
 
     let canonical_bytes = canonical_payload_bytes(
@@ -4378,7 +4456,7 @@ fn export_reports_inner(
     })
 }
 
-/// Exports signed `audit_report.json` (schema 1.1.0 with `bundle_manifest`), deterministic
+/// Exports signed `audit_report.json` (schema 1.2.0 with `bundle_manifest`), deterministic
 /// `audit_report.csv`, and formatted `audit_report.pdf` as a single dedicated directory bundle.
 /// All SQLite, coverage, and semantic validations run BEFORE loading or generating the signing
 /// key. Note that with `generate_signing_key == true`, a newly created signing key may remain
@@ -5227,6 +5305,225 @@ fn validate_missing_prev_hash_override(metadata: &ReportMetadata) -> Result<(), 
     Ok(())
 }
 
+fn validate_scan_integrity(
+    metadata: &ReportMetadata,
+    report_ranges: &[(u64, u64)],
+) -> Result<(), ReportError> {
+    let Some(si) = &metadata.scan_integrity else {
+        return Ok(());
+    };
+
+    let q = &si.quarantine;
+    let expected_incomplete = q.quarantined_txs > 0;
+    if q.transparent_stream_incomplete != expected_incomplete {
+        return Err(ReportError::InvalidScanIntegrity(format!(
+            "quarantine.transparent_stream_incomplete ({}) must equal (quarantined_txs > 0) ({expected_incomplete})",
+            q.transparent_stream_incomplete
+        )));
+    }
+    if q.quarantined_txs == 0 {
+        if q.affected_scan_runs != 0 {
+            return Err(ReportError::InvalidScanIntegrity(
+                "quarantine.affected_scan_runs must be 0 when quarantined_txs is 0".to_string(),
+            ));
+        }
+        if !q.affected_height_ranges.is_empty() {
+            return Err(ReportError::InvalidScanIntegrity(
+                "quarantine.affected_height_ranges must be empty when quarantined_txs is 0"
+                    .to_string(),
+            ));
+        }
+    } else {
+        if q.affected_scan_runs == 0
+            || (q.affected_scan_runs as u64) > q.quarantined_txs
+            || q.affected_scan_runs > metadata.total_scan_runs
+        {
+            return Err(ReportError::InvalidScanIntegrity(format!(
+                "quarantine.affected_scan_runs ({}) must be between 1 and min(quarantined_txs={}, total_scan_runs={}) when quarantined_txs > 0",
+                q.affected_scan_runs, q.quarantined_txs, metadata.total_scan_runs
+            )));
+        }
+        if q.affected_height_ranges.is_empty() {
+            return Err(ReportError::InvalidScanIntegrity(
+                "quarantine.affected_height_ranges must be non-empty when quarantined_txs > 0"
+                    .to_string(),
+            ));
+        }
+        if q.affected_height_ranges.len() > q.affected_scan_runs {
+            return Err(ReportError::InvalidScanIntegrity(format!(
+                "quarantine.affected_height_ranges count ({}) cannot exceed quarantine.affected_scan_runs ({})",
+                q.affected_height_ranges.len(),
+                q.affected_scan_runs
+            )));
+        }
+        let mut parsed = Vec::with_capacity(q.affected_height_ranges.len());
+        for range_str in &q.affected_height_ranges {
+            let (s, e) = parse_height_range(
+                "scan_integrity.quarantine.affected_height_ranges",
+                range_str,
+            )
+            .map_err(|err| ReportError::InvalidScanIntegrity(err.to_string()))?;
+            parsed.push((s, e));
+        }
+        for window in parsed.windows(2) {
+            let (_s1, e1) = window[0];
+            let (s2, _e2) = window[1];
+            if s2 <= e1 {
+                return Err(ReportError::InvalidScanIntegrity(
+                    "quarantine.affected_height_ranges contains overlapping or unsorted intervals"
+                        .to_string(),
+                ));
+            }
+            if e1.checked_add(1) == Some(s2) {
+                return Err(ReportError::InvalidScanIntegrity(
+                    "quarantine.affected_height_ranges contains unmerged adjacent intervals"
+                        .to_string(),
+                ));
+            }
+        }
+        for &(qs, qe) in &parsed {
+            let contained = report_ranges.iter().any(|&(rs, re)| rs <= qs && qe <= re);
+            if !contained {
+                return Err(ReportError::InvalidScanIntegrity(format!(
+                    "quarantine.affected_height_ranges entry '{qs}..={qe}' is not contained within report scanned_ranges"
+                )));
+            }
+        }
+    }
+
+    let ov = &si.sapling_activation_override;
+    if !ov.used {
+        if ov.affected_scan_runs != 0 {
+            return Err(ReportError::InvalidScanIntegrity(
+                "sapling_activation_override.affected_scan_runs must be 0 when used=false"
+                    .to_string(),
+            ));
+        }
+        if ov.expected_height.is_some() {
+            return Err(ReportError::InvalidScanIntegrity(
+                "sapling_activation_override.expected_height must be omitted when used=false"
+                    .to_string(),
+            ));
+        }
+        if !ov.reported_heights.is_empty() {
+            return Err(ReportError::InvalidScanIntegrity(
+                "sapling_activation_override.reported_heights must be empty when used=false"
+                    .to_string(),
+            ));
+        }
+    } else {
+        if ov.affected_scan_runs == 0 || ov.affected_scan_runs > metadata.total_scan_runs {
+            return Err(ReportError::InvalidScanIntegrity(format!(
+                "sapling_activation_override.affected_scan_runs ({}) must be between 1 and total_scan_runs ({}) when used=true",
+                ov.affected_scan_runs, metadata.total_scan_runs
+            )));
+        }
+        let Some(exp_h) = ov.expected_height else {
+            return Err(ReportError::InvalidScanIntegrity(
+                "sapling_activation_override.expected_height must be present when used=true"
+                    .to_string(),
+            ));
+        };
+        if exp_h == 0 {
+            return Err(ReportError::InvalidScanIntegrity(
+                "sapling_activation_override.expected_height must be >= 1 when used=true"
+                    .to_string(),
+            ));
+        }
+        if ov.reported_heights.is_empty() {
+            return Err(ReportError::InvalidScanIntegrity(
+                "sapling_activation_override.reported_heights must be non-empty when used=true"
+                    .to_string(),
+            ));
+        }
+        if ov.reported_heights.len() > ov.affected_scan_runs {
+            return Err(ReportError::InvalidScanIntegrity(format!(
+                "sapling_activation_override.reported_heights count ({}) cannot exceed sapling_activation_override.affected_scan_runs ({})",
+                ov.reported_heights.len(),
+                ov.affected_scan_runs
+            )));
+        }
+        for window in ov.reported_heights.windows(2) {
+            if window[1] <= window[0] {
+                return Err(ReportError::InvalidScanIntegrity(
+                    "sapling_activation_override.reported_heights must be strictly ascending without duplicates".to_string(),
+                ));
+            }
+        }
+        for &rep_h in &ov.reported_heights {
+            if rep_h == exp_h {
+                return Err(ReportError::InvalidScanIntegrity(format!(
+                    "sapling_activation_override.reported_heights cannot equal expected_height ({exp_h}) when used=true"
+                )));
+            }
+        }
+    }
+
+    if let Some(unrec) = si.unrecorded_scan_runs {
+        let max_affected = q.affected_scan_runs.max(ov.affected_scan_runs);
+        let combined = max_affected.checked_add(unrec).ok_or_else(|| {
+            ReportError::InvalidScanIntegrity(
+                "max affected_scan_runs + unrecorded_scan_runs overflow".to_string(),
+            )
+        })?;
+        if combined > metadata.total_scan_runs {
+            return Err(ReportError::InvalidScanIntegrity(format!(
+                "max(quarantine.affected_scan_runs={}, sapling_activation_override.affected_scan_runs={}) + unrecorded_scan_runs ({unrec}) exceeds total_scan_runs ({})",
+                q.affected_scan_runs, ov.affected_scan_runs, metadata.total_scan_runs
+            )));
+        }
+        if metadata.total_scan_runs > 0 && unrec >= metadata.total_scan_runs {
+            return Err(ReportError::InvalidScanIntegrity(format!(
+                "unrecorded_scan_runs ({unrec}) must be < total_scan_runs ({}) when scan_integrity is present",
+                metadata.total_scan_runs
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_scan_integrity_warnings(metadata: &ReportMetadata) -> Vec<String> {
+    if metadata.report_schema_version != REPORT_SCHEMA_VERSION_1_2_0 {
+        return Vec::new();
+    }
+    let Some(si) = &metadata.scan_integrity else {
+        return vec![
+            "warning: schema 1.2.0 report omits metadata.scan_integrity (scan integrity not recorded; absence does not mean no quarantine or Sapling override occurred)."
+                .to_string(),
+        ];
+    };
+    let mut warnings = Vec::new();
+    let q = &si.quarantine;
+    if q.quarantined_txs > 0 {
+        warnings.push(format!(
+            "warning: transparent stream incomplete; {} malformed non-paying transparent transaction(s) quarantined across {} scan run(s) covering {}.",
+            q.quarantined_txs,
+            q.affected_scan_runs,
+            q.affected_height_ranges.join(", ")
+        ));
+    }
+    let ov = &si.sapling_activation_override;
+    if ov.used {
+        let exp = ov.expected_height.unwrap_or(0);
+        let reported: Vec<String> = ov.reported_heights.iter().map(u64::to_string).collect();
+        warnings.push(format!(
+            "warning: --allow-sapling-activation-mismatch override was used across {} scan run(s) (expected height {}, reported height(s): {}).",
+            ov.affected_scan_runs,
+            exp,
+            reported.join(", ")
+        ));
+    }
+    if let Some(unrec) = si.unrecorded_scan_runs
+        && unrec > 0
+    {
+        warnings.push(format!(
+            "warning: {unrec} contributing scan run(s) lacked recorded scan integrity metadata (unrecorded does not mean clean)."
+        ));
+    }
+    warnings
+}
+
 fn validate_bundle_manifest(
     report: &SignedAuditReport,
     verifying_key: &VerifyingKey,
@@ -5399,6 +5696,19 @@ fn verify_report_json_inner(
                 schema_version: report.metadata.report_schema_version,
             });
         }
+        if report.metadata.scan_integrity.is_some() {
+            return Err(ReportError::UnsupportedFieldForSchemaVersion {
+                field: "metadata.scan_integrity",
+                schema_version: report.metadata.report_schema_version,
+            });
+        }
+    } else if report.metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_1_0
+        && report.metadata.scan_integrity.is_some()
+    {
+        return Err(ReportError::UnsupportedFieldForSchemaVersion {
+            field: "metadata.scan_integrity",
+            schema_version: report.metadata.report_schema_version,
+        });
     }
 
     let policy = resolve_tool_policy(&report.metadata)?;
@@ -5455,9 +5765,15 @@ fn verify_report_json_inner(
     }
 
     let coverage = validate_report_coverage(&report.metadata, policy, &mut legacy_exemptions)?;
-    if report.metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_1_0 {
+    if matches!(
+        report.metadata.report_schema_version.as_str(),
+        REPORT_SCHEMA_VERSION_1_1_0 | REPORT_SCHEMA_VERSION_1_2_0
+    ) {
         validate_pool_coverage(&report.metadata, &coverage.effective_ranges)?;
         validate_missing_prev_hash_override(&report.metadata)?;
+        if report.metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_2_0 {
+            validate_scan_integrity(&report.metadata, &coverage.effective_ranges)?;
+        }
         validate_bundle_manifest(&report, &verifying_key, &actual_fp)?;
     }
 
@@ -5905,7 +6221,7 @@ pub fn verify_report_file(
     let (report, actual_fingerprint, policy, mut legacy_exemptions) =
         verify_report_json_inner(&json_text, true)?;
 
-    let verdict = match options.expected_pubkey {
+    let pinned_key = match options.expected_pubkey {
         Some(spec) => {
             let expected_hex = resolve_expected_pubkey(spec)?;
             let actual_hex = report.signature.public_key_hex.to_ascii_lowercase();
@@ -5915,9 +6231,17 @@ pub fn verify_report_file(
                     actual: report.signature.public_key_hex,
                 });
             }
-            VerifyVerdict::ValidPinned
+            true
         }
-        None => VerifyVerdict::ValidUnpinned,
+        None => false,
+    };
+    let scan_integrity_warnings = collect_scan_integrity_warnings(&report.metadata);
+    let has_scan_warnings = !scan_integrity_warnings.is_empty();
+    let verdict = match (pinned_key, has_scan_warnings) {
+        (true, false) => VerifyVerdict::ValidPinned,
+        (true, true) => VerifyVerdict::ValidPinnedWithScanWarnings,
+        (false, false) => VerifyVerdict::ValidUnpinned,
+        (false, true) => VerifyVerdict::ValidUnpinnedWithScanWarnings,
     };
 
     let csv_to_verify: Option<PathBuf> = if let Some(path) = options.csv_override {
@@ -5978,10 +6302,10 @@ pub fn verify_report_file(
                     "warning: --json-only skipped verification of sibling '{}' which IS present on disk; it was NOT checked against bundle_manifest and may be stale or tampered",
                     sibling_pdf.display()
                 )),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => pdf_warnings.push(
-                    "warning: schema 1.1.0 report verified WITHOUT audit_report.pdf (--json-only); PDF integrity against bundle_manifest was NOT verified"
-                        .to_string(),
-                ),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => pdf_warnings.push(format!(
+                    "warning: schema {} report verified WITHOUT audit_report.pdf (--json-only); PDF integrity against bundle_manifest was NOT verified",
+                    report.metadata.report_schema_version
+                )),
                 Err(err) => return Err(ReportError::ReadPdfFailed(err.to_string())),
             }
         } else {
@@ -5991,7 +6315,8 @@ pub fn verify_report_file(
                     pdf_verified = true;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => pdf_warnings.push(format!(
-                    "warning: schema 1.1.0 report verified WITHOUT sibling '{}' (file not found); PDF integrity against bundle_manifest was NOT verified",
+                    "warning: schema {} report verified WITHOUT sibling '{}' (file not found); PDF integrity against bundle_manifest was NOT verified",
+                    report.metadata.report_schema_version,
                     sibling_pdf.display()
                 )),
                 Err(err) => return Err(ReportError::ReadPdfFailed(err.to_string())),
@@ -6012,6 +6337,7 @@ pub fn verify_report_file(
         verdict,
         signing_key_fingerprint: actual_fingerprint,
         legacy_exemptions,
+        scan_integrity_warnings,
         pdf_verified,
         pdf_warnings,
         report,
@@ -6491,12 +6817,96 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
                 false,
             );
         }
-    } else if report.metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_1_0 {
+    } else if report.metadata.report_schema_version != REPORT_SCHEMA_VERSION_1_0_0 {
         layout.add_labeled_value(
             "Chain Continuity:",
             "Override usage not recorded (absence does not mean unused)",
             false,
         );
+    }
+    if let Some(si) = &report.metadata.scan_integrity {
+        let q = &si.quarantine;
+        let ov = &si.sapling_activation_override;
+        let unrec = si.unrecorded_scan_runs.unwrap_or(0);
+        let mut parts = Vec::new();
+        if q.quarantined_txs > 0 {
+            parts.push(format!(
+                "WARNING - {} quarantined transparent tx(s) across {} run(s) ({})",
+                q.quarantined_txs,
+                q.affected_scan_runs,
+                q.affected_height_ranges.join(", ")
+            ));
+        }
+        if ov.used {
+            let exp = ov.expected_height.unwrap_or(0);
+            let rep: Vec<String> = ov.reported_heights.iter().map(u64::to_string).collect();
+            parts.push(format!(
+                "WARNING - Sapling activation override used across {} run(s) (expected {}, reported {})",
+                ov.affected_scan_runs,
+                exp,
+                rep.join(", ")
+            ));
+        }
+        if unrec > 0 {
+            parts.push(format!(
+                "WARNING - {unrec} contributing run(s) lacked recorded scan integrity metadata"
+            ));
+        }
+        if parts.is_empty() {
+            layout.add_labeled_value(
+                "Scan Integrity:",
+                "No quarantined transparent txs or Sapling activation overrides recorded",
+                false,
+            );
+        } else {
+            let warning = parts.join("; ");
+            for (idx, line) in wrap_words(&warning, 66).iter().enumerate() {
+                layout.ensure_space(15.0);
+                if idx == 0 {
+                    layout.draw_text_at(
+                        MARGIN_X,
+                        layout.y,
+                        PdfFont::Bold,
+                        9.5,
+                        "Scan Integrity:",
+                        (0.68, 0.12, 0.12),
+                    );
+                }
+                layout.draw_text_at(
+                    MARGIN_X + 145.0,
+                    layout.y,
+                    PdfFont::Bold,
+                    9.0,
+                    line,
+                    (0.68, 0.12, 0.12),
+                );
+                layout.y -= 14.0;
+            }
+        }
+    } else if report.metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_2_0 {
+        let warning = "WARNING - Scan integrity metadata not recorded (absence does not mean no quarantine or Sapling override)";
+        for (idx, line) in wrap_words(warning, 66).iter().enumerate() {
+            layout.ensure_space(15.0);
+            if idx == 0 {
+                layout.draw_text_at(
+                    MARGIN_X,
+                    layout.y,
+                    PdfFont::Bold,
+                    9.5,
+                    "Scan Integrity:",
+                    (0.68, 0.12, 0.12),
+                );
+            }
+            layout.draw_text_at(
+                MARGIN_X + 145.0,
+                layout.y,
+                PdfFont::Bold,
+                9.0,
+                line,
+                (0.68, 0.12, 0.12),
+            );
+            layout.y -= 14.0;
+        }
     }
     if let Some(pc) = &report.metadata.pool_coverage {
         let label = |status: PoolCoverageStatus| match status {
@@ -7061,6 +7471,7 @@ mod tests {
             generated_at_utc: "2026-01-01T00:05:00Z".to_string(),
             pool_coverage: None,
             missing_prev_hash_override: None,
+            scan_integrity: None,
         };
 
         // 1. Verify ReportMetadata keeps schema 1.0.0 and strict deny_unknown_fields.
@@ -7436,6 +7847,7 @@ mod tests {
                 generated_at_utc: "2026-01-01T00:00:00Z".to_string(),
                 pool_coverage: None,
                 missing_prev_hash_override: None,
+                scan_integrity: None,
             };
             let methodology_and_limitations =
                 default_methodology_for_schema(REPORT_SCHEMA_VERSION_1_0_0, &[]);
@@ -7588,6 +8000,7 @@ mod tests {
                 generated_at_utc: "2026-01-01T00:00:00Z".to_string(),
                 pool_coverage: None,
                 missing_prev_hash_override: None,
+                scan_integrity: None,
             };
             let methodology_and_limitations =
                 default_methodology_for_schema(REPORT_SCHEMA_VERSION_1_0_0, &[]);
@@ -8480,7 +8893,10 @@ mod tests {
         let payload_sha256 = sha256_hex(&canonical);
         let signature = sk.sign(&canonical);
         let signature_hex = hex::encode(signature.to_bytes());
-        let bundle_manifest = if metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_1_0 {
+        let bundle_manifest = if matches!(
+            metadata.report_schema_version.as_str(),
+            REPORT_SCHEMA_VERSION_1_1_0 | REPORT_SCHEMA_VERSION_1_2_0
+        ) {
             let synthetic_pdf = b"%PDF-1.7\n%%EOF\n";
             let pdf_sha256 = sha256_hex(synthetic_pdf);
             let report_id = metadata
@@ -8495,7 +8911,7 @@ mod tests {
                 sign_bundle_manifest(
                     sk,
                     BundleManifestPayload {
-                        bundle_schema_version: REPORT_SCHEMA_VERSION_1_1_0.to_string(),
+                        bundle_schema_version: metadata.report_schema_version.clone(),
                         report_id,
                         signing_key_fingerprint: fp,
                         report_payload_sha256: payload_sha256.clone(),
@@ -8576,6 +8992,25 @@ mod tests {
             generated_at_utc: "2026-01-01T00:01:00Z".to_string(),
             pool_coverage: None,
             missing_prev_hash_override: None,
+            scan_integrity: None,
+        }
+    }
+
+    fn clean_scan_integrity() -> ScanIntegrity {
+        ScanIntegrity {
+            quarantine: TransparentQuarantineSummary {
+                transparent_stream_incomplete: false,
+                quarantined_txs: 0,
+                affected_scan_runs: 0,
+                affected_height_ranges: Vec::new(),
+            },
+            sapling_activation_override: SaplingActivationOverrideSummary {
+                used: false,
+                affected_scan_runs: 0,
+                expected_height: None,
+                reported_heights: Vec::new(),
+            },
+            unrecorded_scan_runs: None,
         }
     }
 
@@ -9062,7 +9497,7 @@ mod tests {
     fn issue9_semantic_verify_rejects_unknown_schema_version() {
         let sk = SigningKey::from_bytes(&[14u8; 32]);
         let csv_hash = sha256_hex(b"header\n");
-        for version in ["2.0.0", "1.2.0", "0.9.0", ""] {
+        for version in ["2.0.0", "1.3.0", "0.9.0", ""] {
             let mut meta = sample_modern_metadata(&sk);
             meta.report_schema_version = version.to_string();
             let report = sign_report_fixture(
@@ -9339,6 +9774,7 @@ mod tests {
             fs::create_dir_all(&sub).unwrap();
             let mut meta = sample_modern_metadata(&sk);
             meta.memos_included = memos_included;
+            meta.scan_integrity = Some(clean_scan_integrity());
             let report = sign_report_fixture_with_csv_len(
                 &sk,
                 meta,
@@ -12898,11 +13334,14 @@ mod tests {
             meta.tool_version = tool_version.to_string();
             let meth = default_methodology_for_schema(schema, &[]);
             let summary = summarize_report_payments(&payments).unwrap();
-            if schema == REPORT_SCHEMA_VERSION_1_1_0 {
+            if matches!(
+                schema,
+                REPORT_SCHEMA_VERSION_1_1_0 | REPORT_SCHEMA_VERSION_1_2_0
+            ) {
                 let mut r =
                     sign_report_fixture(&sk, meta, meth, summary, payments, csv_hash.clone());
                 let payload = BundleManifestPayload {
-                    bundle_schema_version: REPORT_SCHEMA_VERSION_1_1_0.to_string(),
+                    bundle_schema_version: schema.to_string(),
                     report_id: r.metadata.report_id.clone().unwrap(),
                     signing_key_fingerprint: r.metadata.signing_key_fingerprint.clone().unwrap(),
                     report_payload_sha256: r.signature.payload_sha256.clone(),
@@ -13184,6 +13623,7 @@ mod tests {
                     orchard: false,
                     ironwood: false,
                 }),
+                Some(crate::store::ScanRunIntegrity::default()),
             )
             .expect("record run 1");
         store
@@ -13205,6 +13645,7 @@ mod tests {
                     orchard: false,
                     ironwood: false,
                 }),
+                Some(crate::store::ScanRunIntegrity::default()),
             )
             .expect("record run 2");
 
@@ -13247,6 +13688,384 @@ mod tests {
             verified.report.metadata.pool_coverage,
             report.metadata.pool_coverage
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue8_issue22_schema120_export_verify_quarantine_sapling_absent_and_inconsistencies() {
+        let sk = SigningKey::from_bytes(&[91u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let dir = make_isolated_temp_dir("issue8_22_schema120");
+
+        let write_bundle = |label: &str, report: &SignedAuditReport, csv_bytes: &[u8]| -> PathBuf {
+            let sub = dir.join(label);
+            fs::create_dir_all(&sub).unwrap();
+            let json_path = sub.join("audit_report.json");
+            let pdf_bytes = render_audit_report_pdf(report);
+            let mut r = report.clone();
+            if r.metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_2_0
+                || r.metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_1_0
+            {
+                r.bundle_manifest = Some(
+                    sign_bundle_manifest(
+                        &sk,
+                        BundleManifestPayload {
+                            bundle_schema_version: r.metadata.report_schema_version.clone(),
+                            report_id: r.metadata.report_id.clone().unwrap(),
+                            signing_key_fingerprint: r
+                                .metadata
+                                .signing_key_fingerprint
+                                .clone()
+                                .unwrap(),
+                            report_payload_sha256: r.signature.payload_sha256.clone(),
+                            report_signature_hex: r.signature.signature_hex.clone(),
+                            csv_sha256: r.csv_sha256.clone(),
+                            csv_bytes: csv_bytes.len() as u64,
+                            pdf_sha256: sha256_hex(&pdf_bytes),
+                            pdf_bytes: pdf_bytes.len() as u64,
+                        },
+                    )
+                    .unwrap(),
+                );
+            }
+            fs::write(&json_path, serde_json::to_string_pretty(&r).unwrap()).unwrap();
+            fs::write(sub.join("audit_report.csv"), csv_bytes).unwrap();
+            fs::write(sub.join("audit_report.pdf"), &pdf_bytes).unwrap();
+            json_path
+        };
+
+        let make_120_report =
+            |meta_si: Option<ScanIntegrity>, total_runs: usize| -> (SignedAuditReport, Vec<u8>) {
+                let mut meta = sample_modern_metadata(&sk);
+                meta.report_schema_version = REPORT_SCHEMA_VERSION_1_2_0.to_string();
+                meta.total_scan_runs = total_runs;
+                meta.scan_integrity = meta_si;
+                let csv_bytes = render_audit_report_csv(&[], false).unwrap();
+                let r = sign_report_fixture_with_csv_len(
+                    &sk,
+                    meta,
+                    default_methodology_for_schema(REPORT_SCHEMA_VERSION_1_2_0, &[]),
+                    summarize_report_payments(&[]).unwrap(),
+                    Vec::new(),
+                    sha256_hex(&csv_bytes),
+                    csv_bytes.len() as u64,
+                );
+                (r, csv_bytes)
+            };
+
+        // 1. Clean recorded 1.2.0 bundle -> ValidPinned (pinned) / ValidUnpinned (unpinned).
+        let (clean_r, clean_csv) = make_120_report(Some(clean_scan_integrity()), 1);
+        let clean_path = write_bundle("clean", &clean_r, &clean_csv);
+        let res_clean = verify_report_file(
+            &clean_path,
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("clean 1.2.0 verifies");
+        assert_eq!(res_clean.verdict, VerifyVerdict::ValidPinned);
+        assert!(res_clean.scan_integrity_warnings.is_empty());
+        assert!(res_clean.pdf_verified);
+
+        let res_clean_unpinned =
+            verify_report_file(&clean_path, VerifyOptions::default()).expect("unpinned clean ok");
+        assert_eq!(res_clean_unpinned.verdict, VerifyVerdict::ValidUnpinned);
+
+        // 2. Quarantined 1.2.0 bundle -> ValidPinnedWithScanWarnings / ValidUnpinnedWithScanWarnings.
+        let quarantined_si = ScanIntegrity {
+            quarantine: TransparentQuarantineSummary {
+                transparent_stream_incomplete: true,
+                quarantined_txs: 2,
+                affected_scan_runs: 1,
+                affected_height_ranges: vec!["100..=150".to_string()],
+            },
+            sapling_activation_override: SaplingActivationOverrideSummary {
+                used: false,
+                affected_scan_runs: 0,
+                expected_height: None,
+                reported_heights: Vec::new(),
+            },
+            unrecorded_scan_runs: None,
+        };
+        let (q_r, q_csv) = make_120_report(Some(quarantined_si), 1);
+        let q_path = write_bundle("quarantined", &q_r, &q_csv);
+        let res_q = verify_report_file(
+            &q_path,
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("quarantined 1.2.0 verifies with scan warning");
+        assert_eq!(res_q.verdict, VerifyVerdict::ValidPinnedWithScanWarnings);
+        assert!(
+            res_q
+                .scan_integrity_warnings
+                .iter()
+                .any(|w| w.contains("quarantined"))
+        );
+        let res_q_unpinned = verify_report_file(&q_path, VerifyOptions::default()).unwrap();
+        assert_eq!(
+            res_q_unpinned.verdict,
+            VerifyVerdict::ValidUnpinnedWithScanWarnings
+        );
+        assert!(res_q_unpinned.unpinned_warning().is_some());
+
+        // Tampering scan_integrity without re-signing fails with HashMismatch.
+        let q_raw = fs::read_to_string(&q_path).unwrap();
+        let q_tampered = q_raw.replace("\"quarantined_txs\": 2", "\"quarantined_txs\": 0");
+        assert_ne!(q_raw, q_tampered);
+        assert!(matches!(
+            verify_report_json(&q_tampered),
+            Err(ReportError::HashMismatch)
+        ));
+
+        // 3. Sapling override 1.2.0 bundle -> ValidPinnedWithScanWarnings with heights.
+        let ov_si = ScanIntegrity {
+            quarantine: TransparentQuarantineSummary {
+                transparent_stream_incomplete: false,
+                quarantined_txs: 0,
+                affected_scan_runs: 0,
+                affected_height_ranges: Vec::new(),
+            },
+            sapling_activation_override: SaplingActivationOverrideSummary {
+                used: true,
+                affected_scan_runs: 1,
+                expected_height: Some(280_000),
+                reported_heights: vec![123],
+            },
+            unrecorded_scan_runs: None,
+        };
+        let (ov_r, ov_csv) = make_120_report(Some(ov_si), 1);
+        let ov_path = write_bundle("sapling_ov", &ov_r, &ov_csv);
+        let res_ov = verify_report_file(
+            &ov_path,
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("sapling override 1.2.0 verifies with scan warning");
+        assert_eq!(res_ov.verdict, VerifyVerdict::ValidPinnedWithScanWarnings);
+        assert!(
+            res_ov
+                .scan_integrity_warnings
+                .iter()
+                .any(|w| w.contains("280000") && w.contains("123"))
+        );
+
+        // 4. Absent scan_integrity on 1.2.0 -> warns distinctly (silence is not cleanliness).
+        let (abs_r, abs_csv) = make_120_report(None, 1);
+        let abs_path = write_bundle("absent", &abs_r, &abs_csv);
+        let res_abs = verify_report_file(
+            &abs_path,
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("absent scan_integrity 1.2.0 warns");
+        assert_eq!(res_abs.verdict, VerifyVerdict::ValidPinnedWithScanWarnings);
+        assert!(
+            res_abs
+                .scan_integrity_warnings
+                .iter()
+                .any(|w| w.contains("omits metadata.scan_integrity"))
+        );
+
+        // 5. Partial unrecorded_scan_runs > 0 -> warns distinctly.
+        let mut unrec_si = clean_scan_integrity();
+        unrec_si.unrecorded_scan_runs = Some(1);
+        let (unrec_r, unrec_csv) = make_120_report(Some(unrec_si), 2);
+        let unrec_path = write_bundle("unrecorded", &unrec_r, &unrec_csv);
+        let res_unrec = verify_report_file(
+            &unrec_path,
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            res_unrec.verdict,
+            VerifyVerdict::ValidPinnedWithScanWarnings
+        );
+
+        // 6. Contradictory scan_integrity rejected EVEN WHEN re-signed.
+        let bad_cases: Vec<(&str, ScanIntegrity, usize)> = vec![
+            (
+                "flag_mismatch_true_zero",
+                ScanIntegrity {
+                    quarantine: TransparentQuarantineSummary {
+                        transparent_stream_incomplete: true,
+                        quarantined_txs: 0,
+                        affected_scan_runs: 0,
+                        affected_height_ranges: Vec::new(),
+                    },
+                    ..clean_scan_integrity()
+                },
+                1,
+            ),
+            (
+                "flag_mismatch_false_nonzero",
+                ScanIntegrity {
+                    quarantine: TransparentQuarantineSummary {
+                        transparent_stream_incomplete: false,
+                        quarantined_txs: 1,
+                        affected_scan_runs: 1,
+                        affected_height_ranges: vec!["100..=110".to_string()],
+                    },
+                    ..clean_scan_integrity()
+                },
+                1,
+            ),
+            (
+                "missing_ranges_with_quarantine",
+                ScanIntegrity {
+                    quarantine: TransparentQuarantineSummary {
+                        transparent_stream_incomplete: true,
+                        quarantined_txs: 1,
+                        affected_scan_runs: 1,
+                        affected_height_ranges: Vec::new(),
+                    },
+                    ..clean_scan_integrity()
+                },
+                1,
+            ),
+            (
+                "range_outside_coverage",
+                ScanIntegrity {
+                    quarantine: TransparentQuarantineSummary {
+                        transparent_stream_incomplete: true,
+                        quarantined_txs: 1,
+                        affected_scan_runs: 1,
+                        affected_height_ranges: vec!["50..=120".to_string()],
+                    },
+                    ..clean_scan_integrity()
+                },
+                1,
+            ),
+            (
+                "adjacent_unmerged_ranges",
+                ScanIntegrity {
+                    quarantine: TransparentQuarantineSummary {
+                        transparent_stream_incomplete: true,
+                        quarantined_txs: 2,
+                        affected_scan_runs: 2,
+                        affected_height_ranges: vec![
+                            "100..=110".to_string(),
+                            "111..=120".to_string(),
+                        ],
+                    },
+                    ..clean_scan_integrity()
+                },
+                2,
+            ),
+            (
+                "sapling_used_missing_heights",
+                ScanIntegrity {
+                    sapling_activation_override: SaplingActivationOverrideSummary {
+                        used: true,
+                        affected_scan_runs: 1,
+                        expected_height: None,
+                        reported_heights: Vec::new(),
+                    },
+                    ..clean_scan_integrity()
+                },
+                1,
+            ),
+            (
+                "sapling_used_equal_heights",
+                ScanIntegrity {
+                    sapling_activation_override: SaplingActivationOverrideSummary {
+                        used: true,
+                        affected_scan_runs: 1,
+                        expected_height: Some(280_000),
+                        reported_heights: vec![280_000],
+                    },
+                    ..clean_scan_integrity()
+                },
+                1,
+            ),
+            (
+                "sapling_used_unsorted_reported",
+                ScanIntegrity {
+                    sapling_activation_override: SaplingActivationOverrideSummary {
+                        used: true,
+                        affected_scan_runs: 2,
+                        expected_height: Some(280_000),
+                        reported_heights: vec![200, 100],
+                    },
+                    ..clean_scan_integrity()
+                },
+                2,
+            ),
+            (
+                "sapling_unused_with_height",
+                ScanIntegrity {
+                    sapling_activation_override: SaplingActivationOverrideSummary {
+                        used: false,
+                        affected_scan_runs: 0,
+                        expected_height: Some(280_000),
+                        reported_heights: Vec::new(),
+                    },
+                    ..clean_scan_integrity()
+                },
+                1,
+            ),
+            (
+                "unrecorded_exceeds_total",
+                ScanIntegrity {
+                    quarantine: TransparentQuarantineSummary {
+                        transparent_stream_incomplete: true,
+                        quarantined_txs: 1,
+                        affected_scan_runs: 1,
+                        affected_height_ranges: vec!["100..=110".to_string()],
+                    },
+                    unrecorded_scan_runs: Some(1),
+                    ..clean_scan_integrity()
+                },
+                1,
+            ),
+        ];
+        for (label, bad_si, runs) in bad_cases {
+            let (bad_r, _) = make_120_report(Some(bad_si), runs);
+            let err = verify_report_json(&serde_json::to_string(&bad_r).unwrap())
+                .expect_err(&format!("{label} must fail even when re-signed"));
+            assert!(
+                matches!(err, ReportError::InvalidScanIntegrity(_)),
+                "expected InvalidScanIntegrity for {label}, got {err}"
+            );
+        }
+
+        // 7. scan_integrity injected into 1.0.0 and 1.1.0 is rejected.
+        for schema in [REPORT_SCHEMA_VERSION_1_0_0, REPORT_SCHEMA_VERSION_1_1_0] {
+            let mut meta = sample_modern_metadata(&sk);
+            meta.report_schema_version = schema.to_string();
+            meta.scan_integrity = Some(clean_scan_integrity());
+            let r = sign_report_fixture(
+                &sk,
+                meta,
+                default_methodology_for_schema(schema, &[]),
+                summarize_report_payments(&[]).unwrap(),
+                Vec::new(),
+                sha256_hex(b"h\n"),
+            );
+            let err = verify_report_json(&serde_json::to_string(&r).unwrap())
+                .expect_err(&format!("scan_integrity must be forbidden on {schema}"));
+            assert!(
+                matches!(
+                    err,
+                    ReportError::UnsupportedFieldForSchemaVersion {
+                        field: "metadata.scan_integrity",
+                        ..
+                    }
+                ),
+                "unexpected error for {schema}: {err}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
