@@ -448,7 +448,7 @@ impl fmt::Display for ScanError {
             } => {
                 write!(
                     f,
-                    "common-ancestor walk aborted on {network} from height {search_start_height}: {detail}"
+                    "common-ancestor walk aborted on {network} from height {search_start_height}: {detail}; raise --reorg-window to enlarge the walk step, or rescan into a fresh database after a full reset"
                 )
             }
             ScanError::BlockHashMismatch {
@@ -785,6 +785,11 @@ where
     let step = reorg_window.max(1);
     let mut proven_ancestor: Option<u64> = None;
     let walk_deadline = tokio::time::Instant::now() + walk_timeout;
+    let timeout_label = if walk_timeout.as_secs() > 0 {
+        format!("{}s", walk_timeout.as_secs())
+    } else {
+        format!("{}ms", walk_timeout.as_millis())
+    };
     let mut walk_rpcs = 0usize;
 
     while rollback_height > 1 {
@@ -795,7 +800,7 @@ where
                     network: network.to_string(),
                     search_start_height: initial_rollback,
                     detail: format!(
-                        "exceeded maximum of {max_walk_rpcs} ancestor verification RPCs"
+                        "exceeded maximum of {max_walk_rpcs} ancestor-walk RPCs (excluding the initial watermark check)"
                     ),
                 });
             }
@@ -804,10 +809,7 @@ where
                 return Err(ScanError::AncestorWalkBudgetExceeded {
                     network: network.to_string(),
                     search_start_height: initial_rollback,
-                    detail: format!(
-                        "exceeded total ancestor walk deadline of {}s",
-                        walk_timeout.as_secs()
-                    ),
+                    detail: format!("exceeded total ancestor walk deadline of {timeout_label}"),
                 });
             }
             walk_rpcs += 1;
@@ -816,10 +818,7 @@ where
                 .map_err(|_| ScanError::AncestorWalkBudgetExceeded {
                     network: network.to_string(),
                     search_start_height: initial_rollback,
-                    detail: format!(
-                        "exceeded total ancestor walk deadline of {}s",
-                        walk_timeout.as_secs()
-                    ),
+                    detail: format!("exceeded total ancestor walk deadline of {timeout_label}"),
                 })??;
             if chain_anchor_hash.as_deref() == Some(stored_anchor_hash.as_str()) {
                 proven_ancestor = Some(anchor);
@@ -846,7 +845,7 @@ where
                     network: network.to_string(),
                     search_start_height: initial_rollback,
                     detail: format!(
-                        "exceeded maximum of {max_walk_rpcs} ancestor verification RPCs"
+                        "exceeded maximum of {max_walk_rpcs} ancestor-walk RPCs (excluding the initial watermark check)"
                     ),
                 });
             }
@@ -855,10 +854,7 @@ where
                 return Err(ScanError::AncestorWalkBudgetExceeded {
                     network: network.to_string(),
                     search_start_height: initial_rollback,
-                    detail: format!(
-                        "exceeded total ancestor walk deadline of {}s",
-                        walk_timeout.as_secs()
-                    ),
+                    detail: format!("exceeded total ancestor walk deadline of {timeout_label}"),
                 });
             }
             walk_rpcs += 1;
@@ -867,10 +863,7 @@ where
                 .map_err(|_| ScanError::AncestorWalkBudgetExceeded {
                     network: network.to_string(),
                     search_start_height: initial_rollback,
-                    detail: format!(
-                        "exceeded total ancestor walk deadline of {}s",
-                        walk_timeout.as_secs()
-                    ),
+                    detail: format!("exceeded total ancestor walk deadline of {timeout_label}"),
                 })??;
             if chain_cp_hash.as_deref() == Some(cp_hash.as_str()) {
                 proven_ancestor = Some(cp_height);
@@ -1693,33 +1686,44 @@ impl CompactChunkStreamValidator {
         let block_hash_hex = extract_compact_block_hash_hex(block)?;
         let prev_hash_hex =
             extract_compact_block_prev_hash_hex(block, self.chunk_start, self.chunk_end)?;
-        if let Some(expected_prev) = &self.expected_prev_hash {
-            match prev_hash_hex {
-                Some(actual_prev) if actual_prev == *expected_prev => {}
-                Some(actual_prev) => {
+        match (self.expected_prev_hash.as_deref(), prev_hash_hex) {
+            (Some(expected_prev), Some(actual_prev)) if actual_prev != expected_prev => {
+                return Err(ScanError::StreamProtocolViolation {
+                    chunk_start: self.chunk_start,
+                    chunk_end: self.chunk_end,
+                    detail: format!(
+                        "broken prev_hash chain at height {}: expected '{expected_prev}', got '{actual_prev}'",
+                        block.height
+                    ),
+                });
+            }
+            (_, Some(_)) => {}
+            (expected_opt, None) => {
+                if self.allow_missing_prev_hash {
+                    self.missing_prev_hash_blocks = self
+                        .missing_prev_hash_blocks
+                        .checked_add(1)
+                        .ok_or_else(|| ScanError::StreamProtocolViolation {
+                            chunk_start: self.chunk_start,
+                            chunk_end: self.chunk_end,
+                            detail: "missing_prev_hash_blocks counter overflow".to_string(),
+                        })?;
+                } else {
+                    let detail = match expected_opt {
+                        Some(expected_prev) => format!(
+                            "missing prev_hash at height {} (expected '{expected_prev}')",
+                            block.height
+                        ),
+                        None => format!(
+                            "missing prev_hash at height {} (pass --allow-missing-prev-hash to override)",
+                            block.height
+                        ),
+                    };
                     return Err(ScanError::StreamProtocolViolation {
                         chunk_start: self.chunk_start,
                         chunk_end: self.chunk_end,
-                        detail: format!(
-                            "broken prev_hash chain at height {}: expected '{expected_prev}', got '{actual_prev}'",
-                            block.height
-                        ),
+                        detail,
                     });
-                }
-                None => {
-                    if self.allow_missing_prev_hash {
-                        self.missing_prev_hash_blocks =
-                            self.missing_prev_hash_blocks.saturating_add(1);
-                    } else {
-                        return Err(ScanError::StreamProtocolViolation {
-                            chunk_start: self.chunk_start,
-                            chunk_end: self.chunk_end,
-                            detail: format!(
-                                "missing prev_hash at height {} (expected '{expected_prev}')",
-                                block.height
-                            ),
-                        });
-                    }
                 }
             }
         }
@@ -5759,8 +5763,13 @@ mod tests {
                 search_start_height: 49,
                 ref detail,
                 ..
-            } if detail.contains("maximum of 3")
+            } if detail.contains("maximum of 3 ancestor-walk RPCs")
         ));
+        let err_rpc_msg = err_rpc.to_string();
+        assert!(
+            err_rpc_msg.contains("--reorg-window") && err_rpc_msg.contains("fresh database"),
+            "AncestorWalkBudgetExceeded must explain recovery options: {err_rpc_msg}"
+        );
         assert_eq!(rpc_calls.load(Ordering::Relaxed), 4);
         assert_eq!(
             store
@@ -6305,6 +6314,77 @@ mod tests {
             Err(ScanError::StreamProtocolViolation { ref detail, .. })
                 if detail.contains("broken prev_hash chain at height 101")
         ));
+
+        // 4. First-block missing prev_hash fails closed by default and is counted with override.
+        let mut first_missing = synthetic_compact_block(100, 0);
+        first_missing.prev_hash.clear();
+        let mut v_first_default = CompactChunkStreamValidator::new(100, 100, 1024 * 1024, None)
+            .expect("init first-block default validator");
+        assert!(matches!(
+            v_first_default.validate_block(&first_missing),
+            Err(ScanError::StreamProtocolViolation { ref detail, .. })
+                if detail.contains("missing prev_hash at height 100")
+        ));
+        let mut v_first_override = CompactChunkStreamValidator::with_allow_missing_prev_hash(
+            100,
+            100,
+            1024 * 1024,
+            None,
+            true,
+        )
+        .expect("init first-block override validator");
+        v_first_override
+            .validate_block(&first_missing)
+            .expect("first block without prev_hash allowed under override");
+        assert_eq!(v_first_override.missing_prev_hash_blocks(), 1);
+
+        // End-to-end fresh scan with omitted prev_hash on block 1 fails closed by default
+        // and succeeds with allow_missing_prev_hash = true.
+        state.omit_prev_hash_at_height.store(1, Ordering::Relaxed);
+        let mut fresh_store = AuditStore::open_in_memory().expect("open fresh store");
+        let err_first_e2e = scan_zaino(
+            &mut fresh_store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            10,
+            false,
+            false,
+            0,
+        )
+        .await
+        .expect_err("first block missing prev_hash must fail closed by default");
+        assert!(matches!(
+            err_first_e2e,
+            ScanError::StreamProtocolViolation { ref detail, .. }
+                if detail.contains("missing prev_hash at height 1")
+        ));
+        let ok_first_override = super::scan_zaino_with_prev_hash_override(
+            &mut fresh_store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            10,
+            false,
+            false,
+            0,
+            true,
+        )
+        .await
+        .expect("first block missing prev_hash must succeed under explicit override");
+        assert_eq!(ok_first_override.end_height, tip);
 
         server_handle.abort();
     }

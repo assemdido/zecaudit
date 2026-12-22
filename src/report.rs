@@ -305,7 +305,7 @@ impl fmt::Display for ReportError {
             } => {
                 write!(
                     f,
-                    "inconsistent database state: donation '{txid}' has block_height {block_height} outside scanned coverage ranges ({scanned_ranges})"
+                    "inconsistent database state: donation '{txid}' has block_height {block_height} outside scanned coverage ranges ({scanned_ranges}); scan the missing block range to cover height {block_height} or inspect the database for stale or corrupted rows"
                 )
             }
             ReportError::AmountOverflow => {
@@ -3322,16 +3322,32 @@ mod tests {
         let state_a_reads = Arc::new(AtomicUsize::new(0));
         let state_c_reads = Arc::new(AtomicUsize::new(0));
         let pending_err_reads = Arc::new(AtomicUsize::new(0));
+        let sqlite_err_reads = Arc::new(AtomicUsize::new(0));
+
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
 
         let writer_db = db_path.clone();
         let writer_stop = Arc::clone(&stop);
         let writer_barrier = Arc::clone(&barrier);
+        let writer_a = Arc::clone(&state_a_reads);
+        let writer_c = Arc::clone(&state_c_reads);
         let writer_hash_a_110 = hash_a_110.clone();
         let writer_hash_b_115 = hash_b_115.clone();
         let writer = std::thread::spawn(move || {
+            let _stop_guard = StopOnDrop(writer_stop);
             let mut store = AuditStore::open(&writer_db).expect("writer open db");
             writer_barrier.wait();
-            for _ in 0..50 {
+            let mut cycle = 0usize;
+            while cycle < 50
+                || (cycle < 400
+                    && (writer_a.load(Ordering::Acquire) == 0
+                        || writer_c.load(Ordering::Acquire) == 0))
+            {
                 // State B: rollback from 100 (pending_rollback_height = Some(100)).
                 store
                     .rollback_from_height("regtest", 100)
@@ -3352,7 +3368,7 @@ mod tests {
                         None,
                     )
                     .expect("commit state C");
-                std::thread::yield_now();
+                std::thread::sleep(std::time::Duration::from_micros(300));
 
                 // State B: rollback from 100.
                 store
@@ -3374,8 +3390,9 @@ mod tests {
                         None,
                     )
                     .expect("commit state A");
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                cycle += 1;
             }
-            writer_stop.store(true, Ordering::Release);
         });
 
         let mut readers = Vec::new();
@@ -3387,6 +3404,7 @@ mod tests {
             let r_a = Arc::clone(&state_a_reads);
             let r_c = Arc::clone(&state_c_reads);
             let r_p = Arc::clone(&pending_err_reads);
+            let r_sq = Arc::clone(&sqlite_err_reads);
             let r_sk_bytes = sk.to_bytes();
             let r_hash_a_110 = hash_a_110.clone();
             let r_hash_b_115 = hash_b_115.clone();
@@ -3450,7 +3468,9 @@ mod tests {
                         }) => {
                             r_p.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(ReportError::Store(StoreError::Sqlite(_))) => {}
+                        Err(ReportError::Store(StoreError::Sqlite(_))) => {
+                            r_sq.fetch_add(1, Ordering::Relaxed);
+                        }
                         Err(other) => {
                             panic!("unexpected error during export-vs-rollback race: {other}");
                         }
@@ -3463,9 +3483,27 @@ mod tests {
         for reader in readers {
             reader.join().expect("reader thread completed cleanly");
         }
+        let total = total_reads.load(Ordering::Relaxed);
+        let a = state_a_reads.load(Ordering::Relaxed);
+        let c = state_c_reads.load(Ordering::Relaxed);
+        let pending = pending_err_reads.load(Ordering::Relaxed);
+        let sqlite_errs = sqlite_err_reads.load(Ordering::Relaxed);
+        let ok_reads = a + c;
         assert!(
-            total_reads.load(Ordering::Relaxed) > 0,
+            total > 0,
             "readers must execute at least one snapshot export during race"
+        );
+        assert!(
+            a > 0 && c > 0,
+            "readers must observe BOTH legal states (state_a={a}, state_c={c}, pending={pending}, sqlite_errs={sqlite_errs}, total={total})"
+        );
+        assert!(
+            ok_reads * 10 >= total,
+            "successful snapshot reads must not be a tiny minority (ok={ok_reads}, total={total}, pending={pending}, sqlite_errs={sqlite_errs})"
+        );
+        assert!(
+            sqlite_errs * 2 <= total,
+            "transient SQLite errors must not dominate (sqlite_errs={sqlite_errs}, total={total})"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3603,6 +3641,12 @@ mod tests {
                     ..
                 }
             ));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scan the missing block range")
+                    && msg.contains("inspect the database"),
+                "DonationOutsideCoverage must include operator remedy: {msg}"
+            );
         }
         drop(ro_gap);
         delete_donation(&tx_gap);
