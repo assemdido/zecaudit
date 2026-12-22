@@ -2,7 +2,8 @@
 name = "zecaudit"
 version = "0.2.7"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+rust-version = "1.91"
+license = "AGPL-3.0-only"
 description = "Local-first verifiable donation accounting and selective disclosure CLI for Zcash"
 
 [dependencies]

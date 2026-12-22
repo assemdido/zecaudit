@@ -71,10 +71,10 @@ A standalone, single-file, zero-dependency HTML verifier (`verifier.html`) for i
 | Canonical payload SHA-256 & strict Ed25519 signature | Yes | Yes | Pure-JS RFC 8032 strict (cofactorless) Ed25519 matches `ed25519-dalek::verify_strict`. |
 | Stage-2 `bundle_manifest` & PDF binding (`1.1.0`) | Yes | Yes | Optional PDF in browser; `WARN` + `PDF NOT COVERED` for PDFs against `1.0.0`. |
 | `signing_key_fingerprint` & `--expected-pubkey` pinning | Yes | Yes | Unpinned verdicts never report pinned pass. |
-| Coverage, `pool_coverage`, `missing_prev_hash_override`, methodology | Yes | Yes | Canonical merged/sorted ranges enforced on modern reports. |
+| Coverage, `pool_coverage`, `missing_prev_hash_override`, methodology | Yes | Yes | Canonical merged/sorted ranges enforced on modern reports. `export-report` now populates `metadata.pool_coverage` on schema `1.1.0` reports by default. |
 | Payment txid, amount bounds, `amount_zec`, dedup, `confirmations`, checked summaries | Yes | Yes | Browser uses exact BigInt arithmetic. |
 | JSON/CSV memo policy & byte-exact modern CSV regeneration | Yes | Yes | Strict ASCII-only legacy CSV header/row checks. |
-| Closed classification/verification/risk enums (fail closed on unknown) | Yes | Yes | Byte-identical strings; zero substring matching. |
+| Closed classification/verification/risk enums (fail closed on unknown) | Yes | Yes | Byte-identical strings; zero substring matching. Changing any `risk_assessment` string value is a breaking content/schema change. |
 | Cross-field `pool`/`sender_identified`/`classification`/`verification_status`/`risk_assessment` consistency | Yes | Yes | Enforced on `1.1.0` and modern `1.0.0`; true legacy `v0.1.x` reports verify with `legacy_classification_consistency_exemption` warning. |
 | OS filesystem checks (symlinks, Unix modes, sibling discovery) | Yes | No (browser sandbox) | CLI-only by platform design. |
 | Input size/structure caps | `64 MiB` JSON / `512 MiB` CSV / `128 MiB` PDF | `64 MiB` JSON / `128 MiB` CSV / `128 MiB` PDF + depth/count caps | Browser bounds are narrower; use CLI if rejected by browser size/depth limits. |

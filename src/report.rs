@@ -19,7 +19,10 @@ use crate::scanner::{
     PaymentClassification, PoolSummary, RiskAssessment, VerificationStatus, derive_risk_assessment,
     derive_verification_and_risk, format_zat_as_zec, is_invisible_format_or_bidi,
 };
-use crate::store::{AuditStore, StoreError, StoredDonation};
+use crate::store::{
+    AuditStore, StoreError, StoredDonation, StoredPoolCoverage, StoredPoolCoverageEntry,
+    StoredPoolCoverageStatus,
+};
 
 pub const REPORT_SCHEMA_VERSION_1_0_0: &str = "1.0.0";
 pub const REPORT_SCHEMA_VERSION_1_1_0: &str = "1.1.0";
@@ -31,8 +34,11 @@ pub const MAX_ZCASH_SUPPLY_ZAT: u64 = 2_100_000_000_000_000;
 pub const EXIT_CODE_VALID: u8 = 0;
 pub const EXIT_CODE_INVALID: u8 = 1;
 pub const EXIT_CODE_VALID_UNPINNED: u8 = 3;
+pub const EXIT_CODE_VERIFY_IO_ERROR: u8 = 4;
 pub const SIGNATURE_ALGORITHM: &str = "Ed25519";
 pub const DEFAULT_MIN_CONFIRMATIONS: u64 = 1;
+pub const MIN_MIN_CONFIRMATIONS: u64 = 1;
+pub const MAX_MIN_CONFIRMATIONS: u64 = 1_000_000;
 pub const MAX_REPORT_JSON_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_REPORT_CSV_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_REPORT_PDF_BYTES: u64 = 128 * 1024 * 1024;
@@ -446,6 +452,11 @@ pub enum ReportError {
     },
     MissingMinConfirmationsApplied,
     InvalidMinConfirmationsApplied(u64),
+    InvalidMinConfirmations {
+        value: u64,
+        min: u64,
+        max: u64,
+    },
     PaymentBelowMinConfirmations {
         txid: String,
         confirmations: u64,
@@ -466,6 +477,28 @@ pub enum ReportError {
     CsvEncodeFailed(String),
     SerializeFailed,
     TimeError,
+}
+
+impl ReportError {
+    /// Returns the distinct CLI exit code for `verify-report` failures:
+    /// - `EXIT_CODE_VERIFY_IO_ERROR` (4) for missing/unreadable/symlinked/non-regular/oversized inputs
+    /// - `EXIT_CODE_INVALID` (1) for cryptographic, schema, semantic, or key-pinning failures
+    pub fn verify_exit_code(&self) -> u8 {
+        match self {
+            ReportError::ReadReportFailed(_)
+            | ReportError::ReadCsvFailed(_)
+            | ReportError::ReadPdfFailed(_)
+            | ReportError::CsvFileMissing(_)
+            | ReportError::SymlinkNotAllowed(_)
+            | ReportError::NotRegularFile(_)
+            | ReportError::ReportFileTooLarge { .. }
+            | ReportError::CsvFileTooLarge { .. }
+            | ReportError::PdfFileTooLarge { .. }
+            | ReportError::KeyFileTooLarge { .. }
+            | ReportError::KeyIoFailed => EXIT_CODE_VERIFY_IO_ERROR,
+            _ => EXIT_CODE_INVALID,
+        }
+    }
 }
 
 impl From<StoreError> for ReportError {
@@ -850,6 +883,12 @@ impl fmt::Display for ReportError {
                 write!(
                     f,
                     "invalid min_confirmations_applied value {value} (must be >= 1)"
+                )
+            }
+            ReportError::InvalidMinConfirmations { value, min, max } => {
+                write!(
+                    f,
+                    "--min-confirmations must be between {min} and {max}, got {value}"
                 )
             }
             ReportError::PaymentBelowMinConfirmations {
@@ -3929,10 +3968,50 @@ struct PreparedUnsignedReport {
     issuer: Option<String>,
     now_unix: u64,
     missing_prev_hash_override: Option<MissingPrevHashOverride>,
+    pool_coverage: PoolCoverage,
     payments: Vec<ReportPayment>,
     summary: ReportSummary,
     csv_bytes: Vec<u8>,
     csv_sha256: String,
+}
+
+/// Validates that `--min-confirmations` is within `[MIN_MIN_CONFIRMATIONS, MAX_MIN_CONFIRMATIONS]`.
+pub fn validate_min_confirmations(min_confirmations: u64) -> Result<u64, ReportError> {
+    if !(MIN_MIN_CONFIRMATIONS..=MAX_MIN_CONFIRMATIONS).contains(&min_confirmations) {
+        return Err(ReportError::InvalidMinConfirmations {
+            value: min_confirmations,
+            min: MIN_MIN_CONFIRMATIONS,
+            max: MAX_MIN_CONFIRMATIONS,
+        });
+    }
+    Ok(min_confirmations)
+}
+
+fn map_pool_coverage_entry(entry: StoredPoolCoverageEntry) -> PoolCoverageEntry {
+    let status = match entry.status {
+        StoredPoolCoverageStatus::Scanned => PoolCoverageStatus::Scanned,
+        StoredPoolCoverageStatus::Partial => PoolCoverageStatus::Partial,
+        StoredPoolCoverageStatus::NotScanned => PoolCoverageStatus::NotScanned,
+        StoredPoolCoverageStatus::NotRecorded => PoolCoverageStatus::NotRecorded,
+    };
+    let scanned_ranges = entry
+        .scanned_ranges
+        .into_iter()
+        .map(|(s, e)| format!("{s}..={e}"))
+        .collect();
+    PoolCoverageEntry {
+        status,
+        scanned_ranges,
+    }
+}
+
+fn map_pool_coverage(stored: StoredPoolCoverage) -> PoolCoverage {
+    PoolCoverage {
+        transparent: map_pool_coverage_entry(stored.transparent),
+        sapling: map_pool_coverage_entry(stored.sapling),
+        orchard: map_pool_coverage_entry(stored.orchard),
+        ironwood: map_pool_coverage_entry(stored.ironwood),
+    }
 }
 
 struct SignedReportBundle {
@@ -4017,7 +4096,7 @@ fn prepare_unsigned_report(
             unscanned_gaps.join(", ")
         )
     };
-    let effective_min_conf = min_confirmations.max(1);
+    let effective_min_conf = validate_min_confirmations(min_confirmations)?;
     let mut payments: Vec<ReportPayment> = Vec::with_capacity(stored_donations.len());
     let mut excluded_unconfirmed_count = 0usize;
     for donation in stored_donations {
@@ -4058,6 +4137,8 @@ fn prepare_unsigned_report(
                     .then_some(ov.unrecorded_scan_runs),
             });
 
+    let pool_coverage = map_pool_coverage(snapshot.pool_coverage);
+
     Ok(PreparedUnsignedReport {
         network: coverage_tip_run.network,
         cum_start,
@@ -4077,6 +4158,7 @@ fn prepare_unsigned_report(
         issuer: normalize_issuer(issuer),
         now_unix,
         missing_prev_hash_override,
+        pool_coverage,
         payments,
         summary,
         csv_bytes,
@@ -4140,7 +4222,7 @@ fn sign_prepared_report(
         total_scan_runs: prepared.total_scan_runs,
         memos_included: prepared.include_memos,
         generated_at_utc: format_unix_utc(prepared.now_unix),
-        pool_coverage: None,
+        pool_coverage: Some(prepared.pool_coverage),
         missing_prev_hash_override: prepared.missing_prev_hash_override,
     };
 
@@ -4234,8 +4316,9 @@ fn export_reports_inner(
     allow_immutable_db: bool,
     #[cfg(test)] crash_point: Option<BundleCrashPoint>,
 ) -> Result<ExportResult, ReportError> {
-    // Validate key path, key directory permissions, and bundle output directory before touching
-    // SQLite or creating any files.
+    // Validate key path, key directory permissions, --min-confirmations, and bundle output directory
+    // before touching SQLite or creating any files.
+    let min_confirmations = validate_min_confirmations(min_confirmations)?;
     reject_symlinked_path_and_parents(key_file)?;
     let _ = check_key_parent_dir_before_access(key_file)?;
     let _ = normalize_and_validate_bundle_out_dir(out_dir)?;
@@ -4278,7 +4361,7 @@ fn export_reports_inner(
             .report
             .metadata
             .min_confirmations_applied
-            .unwrap_or(min_confirmations.max(1)),
+            .unwrap_or(min_confirmations),
         excluded_unconfirmed_count: bundle
             .report
             .metadata
@@ -5739,11 +5822,25 @@ fn verify_csv_file_integrity_and_semantics(
 }
 
 fn resolve_expected_pubkey(spec: &str) -> Result<String, ReportError> {
+    let looks_like_path = spec.contains('/')
+        || spec.contains('\\')
+        || spec.ends_with(".pub")
+        || spec.ends_with(".hex")
+        || spec.starts_with('.');
     let raw = match fs::metadata(spec) {
         Ok(m) if m.is_file() => {
             read_expected_pubkey_file_bounded(Path::new(spec), MAX_KEY_FILE_BYTES)?
         }
         Ok(_) => return Err(ReportError::NotRegularFile(spec.to_string())),
+        Err(err)
+            if looks_like_path
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            return Err(ReportError::KeyIoFailed);
+        }
         Err(_) => spec.to_string(),
     };
     let trimmed = raw.trim();
@@ -6400,6 +6497,22 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
             "Override usage not recorded (absence does not mean unused)",
             false,
         );
+    }
+    if let Some(pc) = &report.metadata.pool_coverage {
+        let label = |status: PoolCoverageStatus| match status {
+            PoolCoverageStatus::Scanned => "scanned",
+            PoolCoverageStatus::Partial => "partial",
+            PoolCoverageStatus::NotScanned => "not_scanned",
+            PoolCoverageStatus::NotRecorded => "not_recorded",
+        };
+        let summary_text = format!(
+            "T:{} S:{} O:{} I:{}",
+            label(pc.transparent.status),
+            label(pc.sapling.status),
+            label(pc.orchard.status),
+            label(pc.ironwood.status),
+        );
+        layout.add_labeled_value("Pool Coverage:", &summary_text, false);
     }
     if !report.metadata.end_block_hash.is_empty() {
         layout.add_labeled_value("End Block Hash:", &report.metadata.end_block_hash, true);
@@ -12986,6 +13099,133 @@ mod tests {
                 .legacy_warning()
                 .unwrap()
                 .contains("legacy_classification_consistency_exemption")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue15_pool_coverage_populated_at_export_and_min_confirmations_bounds() {
+        use crate::store::ScannedPools;
+
+        // 1. --min-confirmations bounds enforced (default 1 unchanged).
+        assert_eq!(
+            validate_min_confirmations(DEFAULT_MIN_CONFIRMATIONS).unwrap(),
+            1
+        );
+        assert_eq!(
+            validate_min_confirmations(MAX_MIN_CONFIRMATIONS).unwrap(),
+            MAX_MIN_CONFIRMATIONS
+        );
+        let err_zero = validate_min_confirmations(0).unwrap_err();
+        assert!(matches!(
+            err_zero,
+            ReportError::InvalidMinConfirmations { value: 0, .. }
+        ));
+        assert!(err_zero.to_string().contains("--min-confirmations"));
+        let err_hi = validate_min_confirmations(MAX_MIN_CONFIRMATIONS + 1).unwrap_err();
+        assert!(matches!(
+            err_hi,
+            ReportError::InvalidMinConfirmations { .. }
+        ));
+        assert!(err_hi.to_string().contains("--min-confirmations"));
+
+        // 2. Export populates metadata.pool_coverage and verify-report accepts it.
+        let mut store = AuditStore::open_in_memory().expect("open mem db");
+        let run1_payment = crate::scanner::DetectedPayment {
+            network: "regtest",
+            txid: "11".repeat(32),
+            pool: crate::scanner::DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 75_000_000,
+            block_height: 25,
+            detected: true,
+            sender_identified: false,
+            classification: crate::scanner::PaymentClassification::Unverifiable,
+            limitations: "Sapling shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key.",
+            memo_status: crate::scanner::MemoStatus::Empty,
+            memo_text: None,
+        };
+        store
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                50,
+                &"aa".repeat(32),
+                20,
+                &[run1_payment],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                Some(ScannedPools {
+                    transparent: true,
+                    sapling: true,
+                    orchard: false,
+                    ironwood: false,
+                }),
+            )
+            .expect("record run 1");
+        store
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                51,
+                100,
+                &"bb".repeat(32),
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                Some(ScannedPools {
+                    transparent: true,
+                    sapling: false,
+                    orchard: false,
+                    ironwood: false,
+                }),
+            )
+            .expect("record run 2");
+
+        let sk = SigningKey::from_bytes(&[77u8; 32]);
+        let (report, csv_bytes) = build_signed_report(&store, &sk, false, None, 1, Some("regtest"))
+            .expect("build signed report with pool_coverage");
+        let pc = report
+            .metadata
+            .pool_coverage
+            .as_ref()
+            .expect("export must populate metadata.pool_coverage");
+        assert_eq!(pc.transparent.status, PoolCoverageStatus::Scanned);
+        assert_eq!(pc.transparent.scanned_ranges, vec!["1..=100".to_string()]);
+        assert_eq!(pc.sapling.status, PoolCoverageStatus::Partial);
+        assert_eq!(pc.sapling.scanned_ranges, vec!["1..=50".to_string()]);
+        assert_eq!(pc.orchard.status, PoolCoverageStatus::NotScanned);
+        assert!(pc.orchard.scanned_ranges.is_empty());
+        assert_eq!(pc.ironwood.status, PoolCoverageStatus::NotScanned);
+        assert!(pc.ironwood.scanned_ranges.is_empty());
+
+        let dir = make_isolated_temp_dir("issue15_pool_cov_export");
+        let json_path = dir.join("audit_report.json");
+        let csv_path = dir.join("audit_report.csv");
+        let pdf_path = dir.join("audit_report.pdf");
+        let json_out = serde_json::to_string_pretty(&report).unwrap();
+        let pdf_bytes = render_audit_report_pdf(&report);
+        fs::write(&json_path, &json_out).unwrap();
+        fs::write(&csv_path, &csv_bytes).unwrap();
+        fs::write(&pdf_path, &pdf_bytes).unwrap();
+        let verified = verify_report_file(
+            &json_path,
+            VerifyOptions {
+                expected_pubkey: Some(&hex::encode(sk.verifying_key().to_bytes())),
+                ..Default::default()
+            },
+        )
+        .expect("exported report with populated pool_coverage must verify");
+        assert_eq!(verified.verdict, VerifyVerdict::ValidPinned);
+        assert_eq!(
+            verified.report.metadata.pool_coverage,
+            report.metadata.pool_coverage
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -12,18 +12,18 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use crate::keys::{MAX_GAP_LIMIT, decode_uivk_file, inspect_uivk_file};
-use crate::network::CliNetwork;
+use crate::network::{CliNetwork, NetworkParams, RegtestActivationHeights};
 use crate::report::{
     DEFAULT_MIN_CONFIRMATIONS, EXIT_CODE_VALID, EXIT_CODE_VALID_UNPINNED, VerificationResult,
     VerifyOptions, VerifyVerdict, export_public_key, export_reports_with_options, init_signing_key,
-    verify_report_file,
+    validate_min_confirmations, verify_report_file,
 };
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
     GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS, GRPC_TADDR_SCAN_TOTAL_TIMEOUT_SECS,
     GRPC_TADDR_STREAM_TIMEOUT_SECS, ScanDeadlines, ScanRuntimeOptions,
-    connect_and_validate_zaino_with_options, scan_output_to_json, scan_zaino_with_options,
-    validate_gap_limit,
+    connect_and_validate_zaino_with_params, resolve_start_height, scan_output_to_json,
+    scan_zaino_with_options, validate_chunk_size, validate_gap_limit, validate_reorg_window,
 };
 use crate::store::AuditStore;
 
@@ -62,9 +62,29 @@ enum Commands {
         #[arg(long)]
         endpoint: String,
 
-        /// First block height to scan (inclusive). IMPORTANT on testnet/mainnet: pass your Wallet Birthday Height to avoid scanning from block 1.
-        #[arg(long, default_value_t = 1)]
-        start_height: u64,
+        /// First block height to scan (inclusive). Required on testnet/mainnet unless --full-history is passed; defaults to 1 on regtest. Must be >= 1.
+        #[arg(long, conflicts_with = "full_history")]
+        start_height: Option<u64>,
+
+        /// Explicitly opt in to scanning from block 1 on testnet/mainnet instead of supplying a wallet birthday height with --start-height.
+        #[arg(long, default_value_t = false, conflicts_with = "start_height")]
+        full_history: bool,
+
+        /// Custom Sapling activation height for --network regtest (default: 1).
+        #[arg(long)]
+        regtest_sapling_activation_height: Option<u32>,
+
+        /// Custom Canopy (ZIP-212) activation height for --network regtest (default: 1).
+        #[arg(long)]
+        regtest_canopy_activation_height: Option<u32>,
+
+        /// Custom NU5 activation height for --network regtest (default: 2).
+        #[arg(long)]
+        regtest_nu5_activation_height: Option<u32>,
+
+        /// Custom NU6.3 (Ironwood) activation height for --network regtest (default: 2).
+        #[arg(long)]
+        regtest_nu6_3_activation_height: Option<u32>,
 
         /// Number of transparent p2pkh receiving indices per dynamic gap-limit batch (20..=10000).
         #[arg(
@@ -231,7 +251,7 @@ fn execute_verify_report(
             (exit_code, Some(verdict_line), stderr_lines)
         }
         Err(err) => (
-            crate::report::EXIT_CODE_INVALID,
+            err.verify_exit_code(),
             None,
             vec![format!("INVALID: {err}")],
         ),
@@ -259,6 +279,11 @@ async fn main() -> ExitCode {
             network,
             endpoint,
             start_height,
+            full_history,
+            regtest_sapling_activation_height,
+            regtest_canopy_activation_height,
+            regtest_nu5_activation_height,
+            regtest_nu6_3_activation_height,
             gap_limit,
             reorg_window,
             chunk_size,
@@ -272,6 +297,37 @@ async fn main() -> ExitCode {
             taddr_total_timeout_secs,
             db,
         } => {
+            let resolved_start_height =
+                match resolve_start_height(network, start_height, full_history) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            let any_regtest_override = regtest_sapling_activation_height.is_some()
+                || regtest_canopy_activation_height.is_some()
+                || regtest_nu5_activation_height.is_some()
+                || regtest_nu6_3_activation_height.is_some();
+            if any_regtest_override && network != CliNetwork::Regtest {
+                eprintln!(
+                    "error: --regtest-*-activation-height flags are only valid with --network regtest"
+                );
+                return ExitCode::FAILURE;
+            }
+            let default_regtest = RegtestActivationHeights::default();
+            let regtest_activations = RegtestActivationHeights {
+                sapling: regtest_sapling_activation_height.unwrap_or(default_regtest.sapling),
+                canopy: regtest_canopy_activation_height.unwrap_or(default_regtest.canopy),
+                nu5: regtest_nu5_activation_height.unwrap_or(default_regtest.nu5),
+                nu6_3: regtest_nu6_3_activation_height.unwrap_or(default_regtest.nu6_3),
+                nu7: default_regtest.nu7,
+                nu8: default_regtest.nu8,
+            };
+            if let Err(err) = regtest_activations.validate() {
+                eprintln!("error: invalid regtest activation height configuration: {err}");
+                return ExitCode::FAILURE;
+            }
             let deadlines = ScanDeadlines {
                 compact_stream_timeout_secs,
                 taddr_stream_timeout_secs,
@@ -285,6 +341,14 @@ async fn main() -> ExitCode {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
+            if let Err(err) = validate_chunk_size(chunk_size) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+            if let Err(err) = validate_reorg_window(reorg_window) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
 
             let uivk = match decode_uivk_file(&uivk_file, network) {
                 Ok(key) => key,
@@ -294,11 +358,12 @@ async fn main() -> ExitCode {
                 }
             };
 
+            let params = NetworkParams::new(network, regtest_activations);
             let (mut client, tip_height, initial_grpc_requests, sapling_override_used) =
-                match connect_and_validate_zaino_with_options(
+                match connect_and_validate_zaino_with_params(
                     &endpoint,
-                    network,
-                    start_height,
+                    params,
+                    resolved_start_height,
                     allow_insecure_remote,
                     allow_sapling_activation_mismatch,
                 )
@@ -325,7 +390,7 @@ async fn main() -> ExitCode {
                 &uivk,
                 network,
                 &endpoint,
-                start_height,
+                resolved_start_height,
                 tip_height,
                 tip_height,
                 gap_limit,
@@ -339,6 +404,7 @@ async fn main() -> ExitCode {
                     deadlines,
                     allow_missing_prev_hash,
                     sapling_activation_override_used: sapling_override_used,
+                    regtest_activations,
                     ..Default::default()
                 },
             )
@@ -356,6 +422,9 @@ async fn main() -> ExitCode {
             match scan_output_to_json(&output) {
                 Ok(json) => {
                     println!("{json}");
+                    for warning in &output.warnings {
+                        eprintln!("{warning}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -393,35 +462,41 @@ async fn main() -> ExitCode {
             min_confirmations,
             network,
             allow_immutable_db,
-        } => match export_reports_with_options(
-            &db,
-            &key_file,
-            &out_dir,
-            include_memos,
-            issuer.as_deref(),
-            min_confirmations,
-            network.map(CliNetwork::as_str),
-            generate_signing_key,
-            allow_immutable_db,
-        ) {
-            Ok(result) => match serde_json::to_string_pretty(&result) {
-                Ok(json) => {
-                    println!("{json}");
-                    for warning in &result.warnings {
-                        eprintln!("{warning}");
+        } => {
+            if let Err(err) = validate_min_confirmations(min_confirmations) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+            match export_reports_with_options(
+                &db,
+                &key_file,
+                &out_dir,
+                include_memos,
+                issuer.as_deref(),
+                min_confirmations,
+                network.map(CliNetwork::as_str),
+                generate_signing_key,
+                allow_immutable_db,
+            ) {
+                Ok(result) => match serde_json::to_string_pretty(&result) {
+                    Ok(json) => {
+                        println!("{json}");
+                        for warning in &result.warnings {
+                            eprintln!("{warning}");
+                        }
+                        ExitCode::SUCCESS
                     }
-                    ExitCode::SUCCESS
-                }
-                Err(_) => {
-                    eprintln!("error: failed to serialize export result");
+                    Err(_) => {
+                        eprintln!("error: failed to serialize export result");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(err) => {
+                    eprintln!("error: {err}");
                     ExitCode::FAILURE
                 }
-            },
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
             }
-        },
+        }
         Commands::ExportPubkey { key_file, out } => match export_public_key(&key_file, &out) {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
@@ -475,8 +550,8 @@ mod tests {
 
     use super::Cli;
     use crate::keys::{
-        KeyError, MAX_GAP_LIMIT, decode_uivk_str, derive_transparent_address_batch,
-        derive_transparent_addresses, has_permissive_unix_permissions, inspect_uivk_to_json,
+        KeyError, MAX_GAP_LIMIT, check_permissive_unix_permissions, decode_uivk_str,
+        derive_transparent_address_batch, derive_transparent_addresses, inspect_uivk_to_json,
         warn_if_permissive_key_file,
     };
     use crate::network::CliNetwork;
@@ -599,7 +674,10 @@ mod tests {
         assert_eq!(parsed["network"], "regtest");
         assert!(parsed["pools"]["transparent"].is_boolean());
         assert!(parsed["pools"]["sapling"].is_boolean());
-        assert!(parsed["pools"]["orchard_or_ironwood"].is_boolean());
+        assert!(parsed["pools"]["orchard"].is_boolean());
+        assert!(parsed["pools"]["ironwood"].is_boolean());
+        assert!(parsed["pools"].get("orchard_or_ironwood").is_none());
+        assert!(parsed["orchard_ironwood_note"].is_string());
 
         // Also ensure sanitized error messages do not leak raw key material on mismatch.
         let err = inspect_uivk_to_json(&regtest_uivk, CliNetwork::Mainnet)
@@ -646,6 +724,13 @@ mod tests {
             fetch_memos: false,
             reorg_detected: false,
             reorg_rollback_height: None,
+            pools: crate::scanner::ScanPoolPresence {
+                transparent: true,
+                sapling: true,
+                orchard: true,
+                ironwood: true,
+            },
+            warnings: Vec::new(),
             summary,
             block_checkpoints: Vec::new(),
             max_used_transparent_index: None,
@@ -2765,11 +2850,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&perm_key, fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(has_permissive_unix_permissions(&perm_key));
-            assert!(warn_if_permissive_key_file(&perm_key, "UIVK"));
+            assert!(check_permissive_unix_permissions(&perm_key).unwrap());
+            assert!(warn_if_permissive_key_file(&perm_key, "UIVK").unwrap());
             fs::set_permissions(&perm_key, fs::Permissions::from_mode(0o600)).unwrap();
-            assert!(!has_permissive_unix_permissions(&perm_key));
-            assert!(!warn_if_permissive_key_file(&perm_key, "UIVK"));
+            assert!(!check_permissive_unix_permissions(&perm_key).unwrap());
+            assert!(!warn_if_permissive_key_file(&perm_key, "UIVK").unwrap());
         }
 
         // 3. Read-only 0444 SQLite database export succeeds via SQLITE_OPEN_READ_ONLY.
@@ -2896,26 +2981,28 @@ mod tests {
         assert_eq!(reopened.donation_count().unwrap(), 3);
         drop(reopened);
 
-        // 4. Make DB file 0444 and parent dir 0555 so WAL read-only probing cannot create
-        // sidecar files and must succeed through the percent-encoded `immutable=1` URI fallback.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
-            fs::set_permissions(&tricky_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        }
+        // 4. Simulate a read-only probe failure so the percent-encoded `immutable=1` URI
+        // fallback is exercised deterministically as both root and non-root.
+        let ro_err = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some("simulated read-only probe failure".to_string()),
+            )
+        };
 
-        let default_err = AuditStore::open_read_only(&db_path)
-            .err()
-            .expect("open_read_only without opt-in must refuse automatic immutable=1 fallback");
+        let default_err =
+            AuditStore::open_read_only_with_injected_probe_error(&db_path, false, Some(ro_err()))
+                .err()
+                .expect("open_read_only without opt-in must refuse automatic immutable=1 fallback");
         assert!(matches!(
             default_err,
             StoreError::ImmutableFallbackDisabled { .. }
         ));
 
-        let ro_result = AuditStore::open_read_only_with_options(&db_path, true);
+        let ro_result =
+            AuditStore::open_read_only_with_injected_probe_error(&db_path, true, Some(ro_err()));
         let ro_store = ro_result.expect(
-            "open_read_only_with_options(..., true) must succeed on 0444 DB inside 0555 dir?with#chars via encoded URI",
+            "open_read_only_with_options(..., true) must succeed on dir?with#chars via encoded URI",
         );
         let latest = ro_store
             .latest_scan_run_for_network("regtest")
@@ -3154,6 +3241,21 @@ mod tests {
         use zcash_primitives::transaction::{Transaction, TransactionData, TxVersion};
         use zcash_protocol::consensus::{BlockHeight, BranchId};
         use zcash_protocol::value::{ZatBalance, Zatoshis};
+
+        // Note: TxVersion::suggested_for_branch returns V6 for NU6.3, NU7, and NU8.
+        // Transaction::read accepts v5/v6/v7 wire formats carrying those branch IDs.
+        assert_eq!(
+            TxVersion::suggested_for_branch(BranchId::Nu6_3),
+            TxVersion::V6
+        );
+        assert_eq!(
+            TxVersion::suggested_for_branch(BranchId::Nu7),
+            TxVersion::V6
+        );
+        assert_eq!(
+            TxVersion::suggested_for_branch(BranchId::Nu8),
+            TxVersion::V6
+        );
 
         // 1. NU7 (0x77190ad9) v5 transaction round-trip decode.
         let nu7_v5 = TransactionData::from_parts(
