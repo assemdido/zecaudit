@@ -644,6 +644,10 @@
     var MAX_REPORT_PDF_BYTES = 128 * 1024 * 1024;
     var MAX_JSON_DEPTH = 32;
     var MAX_PAYMENT_COUNT = 50000;
+    var MAX_JSON_ARRAY_ELEMENTS = 100000;
+    var MAX_JSON_OBJECT_KEYS = 1024;
+    var MAX_JSON_NUMBER_CHARS = 64;
+    var PARSE_CHAR_YIELD_INTERVAL = 65536;
     var MAX_ZCASH_SUPPLY_ZAT = 2100000000000000n;
     var VERIFICATION_CHUNK_SIZE = 250;
     var RENDER_CHUNK_SIZE = 100;
@@ -698,6 +702,24 @@
 
     var DISPLAY_STRIP_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
     var CSV_WS_OR_INVISIBLE_RE = /[\s\u0085\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+
+    function asciiTrim(str) {
+      return String(str).replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "");
+    }
+
+    function asciiToLowerCase(str) {
+      var s = String(str);
+      var out = "";
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c >= 0x41 && c <= 0x5a) {
+          out += String.fromCharCode(c + 32);
+        } else {
+          out += s.charAt(i);
+        }
+      }
+      return out;
+    }
 
     function sanitizeDisplayText(val, preserveNewlines) {
       if (val === null || val === undefined) {
@@ -755,7 +777,7 @@
     }
 
     function utf8DecodeStrict(bytes) {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     }
 
     // =========================================================================
@@ -1192,7 +1214,13 @@
         : MAX_JSON_DEPTH;
       var maxArrayLen = (options && typeof options.maxArrayLen === "number" && options.maxArrayLen >= 0)
         ? options.maxArrayLen
-        : MAX_PAYMENT_COUNT;
+        : MAX_JSON_ARRAY_ELEMENTS;
+      var maxObjectKeys = (options && typeof options.maxObjectKeys === "number" && options.maxObjectKeys >= 0)
+        ? options.maxObjectKeys
+        : MAX_JSON_OBJECT_KEYS;
+      var maxNumberChars = (options && typeof options.maxNumberChars === "number" && options.maxNumberChars > 0)
+        ? options.maxNumberChars
+        : MAX_JSON_NUMBER_CHARS;
       var i = 0;
       var len = text.length;
       var depth = 0;
@@ -1288,6 +1316,9 @@
           i++;
         } else if (text.charCodeAt(i) >= 0x31 && text.charCodeAt(i) <= 0x39) {
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
         } else {
@@ -1299,6 +1330,9 @@
           i++;
           var fracStart = i;
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
           if (i === fracStart) {
@@ -1313,11 +1347,17 @@
           }
           var expStart = i;
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
           if (i === expStart) {
             throw new Error("Invalid exponent at position " + start);
           }
+        }
+        if (i - start > maxNumberChars) {
+          throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
         }
         var raw = text.slice(start, i);
         if (isFloat) {
@@ -1367,12 +1407,17 @@
         i++; // '{'
         skipWs();
         var obj = Object.create(null);
+        var keyCount = 0;
         if (i < len && text.charCodeAt(i) === 0x7d) {
           i++;
           depth--;
           return obj;
         }
         while (i < len) {
+          if (keyCount >= maxObjectKeys) {
+            throw new Error("JSON object key count exceeds maximum allowed limit of " + maxObjectKeys);
+          }
+          keyCount++;
           if (text.charCodeAt(i) !== 0x22) {
             throw new Error("Expected object key string at position " + i);
           }
@@ -1446,7 +1491,13 @@
         : MAX_JSON_DEPTH;
       var maxArrayLen = (options && typeof options.maxArrayLen === "number" && options.maxArrayLen >= 0)
         ? options.maxArrayLen
-        : MAX_PAYMENT_COUNT;
+        : MAX_JSON_ARRAY_ELEMENTS;
+      var maxObjectKeys = (options && typeof options.maxObjectKeys === "number" && options.maxObjectKeys >= 0)
+        ? options.maxObjectKeys
+        : MAX_JSON_OBJECT_KEYS;
+      var maxNumberChars = (options && typeof options.maxNumberChars === "number" && options.maxNumberChars > 0)
+        ? options.maxNumberChars
+        : MAX_JSON_NUMBER_CHARS;
       var isCancelled = options && typeof options.isCancelled === "function" ? options.isCancelled : null;
       var onProgress = options && typeof options.onProgress === "function" ? options.onProgress : null;
       var i = 0;
@@ -1484,42 +1535,71 @@
         }
       }
 
-      function parseString() {
+      async function parseString() {
         if (text.charCodeAt(i) !== 0x22) {
           throw new Error("Expected '\"' at position " + i);
         }
         i++;
-        var out = "";
+        var chunks = [];
+        var segStart = i;
+        var scannedSinceYield = 0;
         while (i < len) {
+          if (scannedSinceYield >= PARSE_CHAR_YIELD_INTERVAL) {
+            if (i > segStart) {
+              chunks.push(text.slice(segStart, i));
+              segStart = i;
+            }
+            scannedSinceYield = 0;
+            if (onProgress) {
+              onProgress({
+                phase: "Parsing JSON...",
+                detail: "Parsed " + i + " / " + len + " chars",
+                done: i,
+                total: len
+              });
+            }
+            await yieldToEventLoop();
+            if (isCancelled && isCancelled()) {
+              throw CANCELLED_SENTINEL;
+            }
+          }
           var ch = text.charCodeAt(i);
           if (ch === 0x22) {
+            if (i > segStart) {
+              chunks.push(text.slice(segStart, i));
+            }
             i++;
-            return out;
+            return chunks.length === 1 ? chunks[0] : chunks.join("");
           }
           if (ch < 0x20) {
             throw new Error("Unescaped control character in JSON string at position " + i);
           }
           if (ch === 0x5c) {
+            if (i > segStart) {
+              chunks.push(text.slice(segStart, i));
+            }
             i++;
             if (i >= len) {
               throw new Error("Unterminated escape sequence in JSON string");
             }
             var esc = text.charAt(i++);
+            scannedSinceYield += 2;
             switch (esc) {
-              case "\"": out += "\""; break;
-              case "\\": out += "\\"; break;
-              case "/": out += "/"; break;
-              case "b": out += "\b"; break;
-              case "f": out += "\f"; break;
-              case "n": out += "\n"; break;
-              case "r": out += "\r"; break;
-              case "t": out += "\t"; break;
+              case "\"": chunks.push("\""); break;
+              case "\\": chunks.push("\\"); break;
+              case "/": chunks.push("/"); break;
+              case "b": chunks.push("\b"); break;
+              case "f": chunks.push("\f"); break;
+              case "n": chunks.push("\n"); break;
+              case "r": chunks.push("\r"); break;
+              case "t": chunks.push("\t"); break;
               case "u": {
                 var hex = text.slice(i, i + 4);
                 if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
                   throw new Error("Invalid \\u escape at position " + i);
                 }
                 i += 4;
+                scannedSinceYield += 4;
                 var codeUnit = parseInt(hex, 16);
                 if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
                   if (text.charCodeAt(i) !== 0x5c || text.charAt(i + 1) !== "u") {
@@ -1534,19 +1614,22 @@
                     throw new Error("Invalid low surrogate in JSON string at position " + (i + 2));
                   }
                   i += 6;
-                  out += String.fromCharCode(codeUnit, lowUnit);
+                  scannedSinceYield += 6;
+                  chunks.push(String.fromCharCode(codeUnit, lowUnit));
                 } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
                   throw new Error("Unpaired low surrogate in JSON string at position " + (i - 4));
                 } else {
-                  out += String.fromCharCode(codeUnit);
+                  chunks.push(String.fromCharCode(codeUnit));
                 }
                 break;
               }
               default:
                 throw new Error("Invalid escape '\\" + esc + "' at position " + (i - 1));
             }
+            segStart = i;
           } else {
-            out += text.charAt(i++);
+            i++;
+            scannedSinceYield++;
           }
         }
         throw new Error("Unterminated JSON string");
@@ -1564,6 +1647,9 @@
           i++;
         } else if (text.charCodeAt(i) >= 0x31 && text.charCodeAt(i) <= 0x39) {
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
         } else {
@@ -1575,6 +1661,9 @@
           i++;
           var fracStart = i;
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
           if (i === fracStart) {
@@ -1589,11 +1678,17 @@
           }
           var expStart = i;
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
           if (i === expStart) {
             throw new Error("Invalid exponent at position " + start);
           }
+        }
+        if (i - start > maxNumberChars) {
+          throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
         }
         var raw = text.slice(start, i);
         if (isFloat) {
@@ -1643,16 +1738,21 @@
         i++; // '{'
         skipWs();
         var obj = Object.create(null);
+        var keyCount = 0;
         if (i < len && text.charCodeAt(i) === 0x7d) {
           i++;
           depth--;
           return obj;
         }
         while (i < len) {
+          if (keyCount >= maxObjectKeys) {
+            throw new Error("JSON object key count exceeds maximum allowed limit of " + maxObjectKeys);
+          }
+          keyCount++;
           if (text.charCodeAt(i) !== 0x22) {
             throw new Error("Expected object key string at position " + i);
           }
-          var key = parseString();
+          var key = await parseString();
           if (hasOwn(obj, key)) {
             throw new Error("Duplicate JSON key '" + key + "'");
           }
@@ -2883,7 +2983,7 @@
         if (payment.amount_zat === 0n || payment.amount_zat > MAX_ZCASH_SUPPLY_ZAT) {
           throw new Error("payment '" + safeTx + "' has invalid amount_zat " + payment.amount_zat.toString() + " (expected 1..=" + MAX_ZCASH_SUPPLY_ZAT.toString() + ")");
         }
-        var dedupKey = payment.txid.toLowerCase() + "|" + payment.pool + "|" + payment.output_index.toString();
+        var dedupKey = asciiToLowerCase(payment.txid) + "|" + payment.pool + "|" + payment.output_index.toString();
         if (seen.has(dedupKey)) {
           throw new Error("duplicate payment entry for txid '" + safeTx + "', pool '" + payment.pool + "', output_index " + payment.output_index.toString());
         }
@@ -3110,11 +3210,13 @@
       var rows = [];
       var len = text.length;
       var i = 0;
+      var charsSinceYield = 0;
       if (len === 0) {
         return rows;
       }
       while (i < len) {
         if (rows.length > 0 && (rows.length % chunkSize) === 0) {
+          charsSinceYield = 0;
           await yieldToEventLoop();
           if (isCancelled && isCancelled()) {
             return null;
@@ -3125,28 +3227,60 @@
         }
         var row = [];
         while (true) {
-          var field = "";
+          if (charsSinceYield >= PARSE_CHAR_YIELD_INTERVAL) {
+            charsSinceYield = 0;
+            await yieldToEventLoop();
+            if (isCancelled && isCancelled()) {
+              return null;
+            }
+          }
+          var field;
           if (i < len && text.charCodeAt(i) === 0x22) {
             i++;
+            charsSinceYield++;
             var closed = false;
+            var qChunks = [];
+            var qSegStart = i;
             while (i < len) {
+              if (charsSinceYield >= PARSE_CHAR_YIELD_INTERVAL) {
+                if (i > qSegStart) {
+                  qChunks.push(text.slice(qSegStart, i));
+                  qSegStart = i;
+                }
+                charsSinceYield = 0;
+                await yieldToEventLoop();
+                if (isCancelled && isCancelled()) {
+                  return null;
+                }
+              }
               var ch = text.charCodeAt(i);
               if (ch === 0x22) {
                 if (i + 1 < len && text.charCodeAt(i + 1) === 0x22) {
-                  field += "\"";
+                  if (i > qSegStart) {
+                    qChunks.push(text.slice(qSegStart, i));
+                  }
+                  qChunks.push("\"");
                   i += 2;
+                  charsSinceYield += 2;
+                  qSegStart = i;
                 } else {
+                  if (i > qSegStart) {
+                    qChunks.push(text.slice(qSegStart, i));
+                  }
                   i++;
+                  charsSinceYield++;
                   closed = true;
                   break;
                 }
               } else {
-                field += text.charAt(i++);
+                i++;
+                charsSinceYield++;
               }
             }
             if (!closed) {
               throw new Error("malformed CSV: unclosed quoted field");
             }
+            field = qChunks.length === 0 ? "" : (qChunks.length === 1 ? qChunks[0] : qChunks.join(""));
             if (i < len) {
               var after = text.charCodeAt(i);
               if (after !== 0x2c && after !== 0x0a && after !== 0x0d) {
@@ -3154,7 +3288,20 @@
               }
             }
           } else {
+            var uChunks = [];
+            var uSegStart = i;
             while (i < len) {
+              if (charsSinceYield >= PARSE_CHAR_YIELD_INTERVAL) {
+                if (i > uSegStart) {
+                  uChunks.push(text.slice(uSegStart, i));
+                  uSegStart = i;
+                }
+                charsSinceYield = 0;
+                await yieldToEventLoop();
+                if (isCancelled && isCancelled()) {
+                  return null;
+                }
+              }
               var c = text.charCodeAt(i);
               if (c === 0x2c || c === 0x0a || c === 0x0d) {
                 break;
@@ -3162,8 +3309,13 @@
               if (c === 0x22) {
                 throw new Error("malformed CSV: unexpected quote in unquoted field");
               }
-              field += text.charAt(i++);
+              i++;
+              charsSinceYield++;
             }
+            if (i > uSegStart) {
+              uChunks.push(text.slice(uSegStart, i));
+            }
+            field = uChunks.length === 0 ? "" : (uChunks.length === 1 ? uChunks[0] : uChunks.join(""));
           }
           row.push(field);
           if (i >= len) {
@@ -3173,18 +3325,22 @@
           var sep = text.charCodeAt(i);
           if (sep === 0x2c) {
             i++;
+            charsSinceYield++;
             continue;
           }
           if (sep === 0x0d) {
             i++;
+            charsSinceYield++;
             if (i < len && text.charCodeAt(i) === 0x0a) {
               i++;
+              charsSinceYield++;
             }
             rows.push(row);
             break;
           }
           if (sep === 0x0a) {
             i++;
+            charsSinceYield++;
             rows.push(row);
             break;
           }
@@ -3198,6 +3354,8 @@
       if (rows === null) {
         return { cancelled: true };
       }
+      var chunkSize = (opts && opts.chunkSize) || VERIFICATION_CHUNK_SIZE;
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
       if (rows.length === 0) {
         throw new Error("malformed CSV header");
       }
@@ -3208,7 +3366,7 @@
       var memoStatusColIdx = -1;
 
       for (var idx = 0; idx < headers.length; idx++) {
-        var normalized = headers[idx].trim().toLowerCase();
+        var normalized = asciiToLowerCase(asciiTrim(headers[idx]));
         if ((normalized === "memo" || normalized === "memo_text") && !memosIncluded) {
           throw new Error("report has memos_included=false (redacted), but CSV contains a memo column");
         }
@@ -3246,12 +3404,18 @@
 
       var rowCount = 0;
       for (var r = 1; r < rows.length; r++) {
+        if (r > 1 && ((r - 1) % chunkSize) === 0) {
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            return { cancelled: true };
+          }
+        }
         var record = rows[r];
         if (record.length !== expectedCols) {
           throw new Error("malformed CSV row " + r + ": expected " + expectedCols + " columns, got " + record.length);
         }
         rowCount++;
-        var status = record[memoStatusColIdx].trim();
+        var status = asciiTrim(record[memoStatusColIdx]);
         if (!VALID_MEMO_STATUSES.has(status)) {
           throw new Error("CSV row " + rowCount + " has unknown memo_status");
         }
@@ -3392,7 +3556,9 @@
         var jsonText = utf8DecodeStrict(jsonBytes);
         var parsedRaw = await parseStrictJsonAsync(jsonText, {
           maxDepth: MAX_JSON_DEPTH,
-          maxArrayLen: MAX_PAYMENT_COUNT,
+          maxArrayLen: MAX_JSON_ARRAY_ELEMENTS,
+          maxObjectKeys: MAX_JSON_OBJECT_KEYS,
+          maxNumberChars: MAX_JSON_NUMBER_CHARS,
           isCancelled: isCancelled,
           onProgress: onProgress
         });
@@ -3466,7 +3632,7 @@
         addCheck(
           "Embedded Ed25519 Public Key",
           "PASS",
-          report.signature.public_key_hex.toLowerCase() + " (valid canonical 32-byte key)"
+          asciiToLowerCase(report.signature.public_key_hex) + " (valid canonical 32-byte key)"
         );
       } else {
         addCheck(
@@ -3577,7 +3743,7 @@
           addCheck("End Block Hash", "FAIL", "Missing end_block_hash for end_height " + report.metadata.end_height.toString() + " (expected 64 hex characters).");
         }
       } else if (isValidHex64(report.metadata.end_block_hash)) {
-        addCheck("End Block Hash", "PASS", report.metadata.end_block_hash.toLowerCase());
+        addCheck("End Block Hash", "PASS", asciiToLowerCase(report.metadata.end_block_hash));
       } else {
         addCheck("End Block Hash", "FAIL", "Invalid end_block_hash format for end_height " + report.metadata.end_height.toString() + " (expected 64 hex characters).");
       }
@@ -3724,7 +3890,7 @@
           );
         } else {
           var expectedHex = bytesToHex(expectedBytes);
-          var actualHex = report.signature.public_key_hex.toLowerCase();
+          var actualHex = asciiToLowerCase(report.signature.public_key_hex);
           if (expectedHex === actualHex) {
             pinnedKeyMatch = true;
             addCheck(
@@ -3774,17 +3940,29 @@
         return makeCancelledResult();
       }
 
+      var csvSelectedInJsonOnly = csvBytes instanceof Uint8Array;
       if (report.csv_sha256.length === 0) {
         if (jsonOnly) {
           csvSkipped = true;
-          addCheck(
-            "Companion CSV SHA-256 & Semantics",
-            "SKIPPED",
-            "Report has empty csv_sha256; skipped because JSON-only mode was enabled. CSV integrity was NOT verified."
-          );
-          warnings.push(
-            "CSV verification was skipped (JSON-only mode) and report csv_sha256 is empty. Do not treat this as a pinned or complete bundle verdict."
-          );
+          if (csvSelectedInJsonOnly) {
+            addCheck(
+              "Companion CSV SHA-256 & Semantics",
+              "WARN",
+              "Report has empty csv_sha256 and JSON-only mode was enabled; the selected audit_report.csv (" + csvBytes.length + " raw bytes) was ignored and NOT verified."
+            );
+            warnings.push(
+              "JSON-only mode ignored the selected audit_report.csv (report csv_sha256 is empty). The selected CSV file was NOT verified. Do not treat this as a pinned or complete bundle verdict."
+            );
+          } else {
+            addCheck(
+              "Companion CSV SHA-256 & Semantics",
+              "SKIPPED",
+              "Report has empty csv_sha256; skipped because JSON-only mode was enabled. CSV integrity was NOT verified."
+            );
+            warnings.push(
+              "CSV verification was skipped (JSON-only mode) and report csv_sha256 is empty. Do not treat this as a pinned or complete bundle verdict."
+            );
+          }
         } else {
           addCheck(
             "Companion CSV SHA-256 & Semantics",
@@ -3800,6 +3978,7 @@
         );
       } else if (jsonOnly) {
         csvSkipped = true;
+        var csvJsonOnlyFailed = false;
         if (report.bundle_manifest !== null && !policy.allowPre020Omissions) {
           try {
             var regenBytesJsonOnly = await renderAuditReportCsvAsync(report.payments, report.metadata.memos_included, asyncOpts);
@@ -3807,10 +3986,17 @@
               return makeCancelledResult();
             }
             if (BigInt(regenBytesJsonOnly.length) !== report.bundle_manifest.payload.csv_bytes) {
+              csvJsonOnlyFailed = true;
               addCheck(
                 "Companion CSV SHA-256 & Semantics",
                 "FAIL",
                 "Regenerated CSV byte length (" + regenBytesJsonOnly.length + ") does not match bundle_manifest.payload.csv_bytes (" + report.bundle_manifest.payload.csv_bytes.toString() + ")."
+              );
+            } else if (csvSelectedInJsonOnly) {
+              addCheck(
+                "Companion CSV SHA-256 & Semantics",
+                "WARN",
+                "Skipped because JSON-only mode was enabled; the selected audit_report.csv (" + csvBytes.length + " raw bytes) was ignored and NOT verified and may be stale or tampered (regenerated CSV length matches bundle_manifest.payload.csv_bytes=" + regenBytesJsonOnly.length + ")."
               );
             } else {
               addCheck(
@@ -3823,8 +4009,15 @@
             if (checkCancelled()) {
               return makeCancelledResult();
             }
+            csvJsonOnlyFailed = true;
             addCheck("Companion CSV SHA-256 & Semantics", "FAIL", "CSV regeneration check failed: " + sanitizeDisplayText(err.message));
           }
+        } else if (csvSelectedInJsonOnly) {
+          addCheck(
+            "Companion CSV SHA-256 & Semantics",
+            "WARN",
+            "Skipped because JSON-only mode was enabled; the selected audit_report.csv (" + csvBytes.length + " raw bytes) was ignored and NOT verified and may be stale or tampered."
+          );
         } else {
           addCheck(
             "Companion CSV SHA-256 & Semantics",
@@ -3832,9 +4025,17 @@
             "Skipped because 'Skip CSV & PDF verification (JSON-only)' was enabled. audit_report.csv integrity was NOT verified."
           );
         }
-        warnings.push(
-          "CSV verification was skipped (JSON-only mode). Do not trust any companion audit_report.csv file unless verified."
-        );
+        if (!csvJsonOnlyFailed) {
+          if (csvSelectedInJsonOnly) {
+            warnings.push(
+              "JSON-only mode ignored the selected audit_report.csv; it was NOT checked against csv_sha256 or verified and may be stale or tampered."
+            );
+          } else {
+            warnings.push(
+              "CSV verification was skipped (JSON-only mode). Do not trust any companion audit_report.csv file unless verified."
+            );
+          }
+        }
       } else if (!(csvBytes instanceof Uint8Array)) {
         addCheck(
           "Companion CSV SHA-256 & Semantics",
@@ -3943,7 +4144,7 @@
         if (bm.signature.algorithm !== "Ed25519") {
           bmErrors.push("unsupported algorithm '" + sanitizeDisplayText(bm.signature.algorithm) + "'");
         }
-        if (bm.signature.public_key_hex.toLowerCase() !== report.signature.public_key_hex.toLowerCase()) {
+        if (asciiToLowerCase(bm.signature.public_key_hex) !== asciiToLowerCase(report.signature.public_key_hex)) {
           bmErrors.push("manifest public_key_hex does not match report public_key_hex");
         }
         if (bp.bundle_schema_version !== report.metadata.report_schema_version) {
@@ -4012,10 +4213,14 @@
       // 11. Companion PDF SHA-256 verification (against bundle_manifest on schema 1.1.0)
       if (!jsonOnly && pdfBytes instanceof Uint8Array) {
         if (report.bundle_manifest === null) {
+          pdfNotCoveredBySchema = true;
           addCheck(
             "Companion PDF SHA-256",
-            "FAIL",
-            "Schema 1.0.0 reports do not contain a bundle_manifest binding audit_report.pdf."
+            "WARN",
+            "A companion audit_report.pdf was supplied (" + pdfBytes.length + " raw bytes), but schema 1.0.0 has no bundle_manifest, so the supplied PDF was NOT cryptographically verified."
+          );
+          warnings.push(
+            "PDF NOT COVERED: a companion audit_report.pdf was selected, but schema 1.0.0 reports do not contain a bundle_manifest; the supplied PDF was NOT cryptographically verified and is NOT bound to this signature."
           );
         } else if (pdfBytes.length > MAX_REPORT_PDF_BYTES) {
           addCheck(
@@ -4146,7 +4351,7 @@
         statusLevel = isLegacy ? "warn" : "pass";
         summaryMessage = "JSON payload digest, semantic invariants, companion CSV raw bytes and semantics, companion PDF raw bytes, Ed25519 strict signatures, bundle_manifest, key fingerprint, and pinned issuer public key all verified cleanly.";
       } else if (pinnedKeyMatch) {
-        statusCode = "VALID_PINNED_PDF_UNVERIFIED";
+        statusCode = pdfNotCoveredBySchema ? "VALID_PINNED_PDF_NOT_COVERED" : "VALID_PINNED_PDF_UNVERIFIED";
         statusTitle = (pdfNotCoveredBySchema
           ? "VALID (PINNED - PDF NOT COVERED BY SCHEMA 1.0.0)"
           : "VALID (PINNED - PDF NOT VERIFIED)") + legacySuffix;
@@ -4160,7 +4365,7 @@
         statusLevel = "warn";
         summaryMessage = "JSON, semantics, CSV, and PDF digests and Ed25519 signatures are internally consistent with the embedded public key, but NO expected issuer public key was pinned.";
       } else {
-        statusCode = "VALID_UNPINNED_PDF_UNVERIFIED";
+        statusCode = pdfNotCoveredBySchema ? "VALID_UNPINNED_PDF_NOT_COVERED" : "VALID_UNPINNED_PDF_UNVERIFIED";
         statusTitle = (pdfNotCoveredBySchema
           ? "VALID_UNPINNED (PDF NOT COVERED BY SCHEMA 1.0.0)"
           : "VALID_UNPINNED (PDF NOT VERIFIED)") + legacySuffix;
@@ -4272,6 +4477,7 @@
         "(2) On-chain completeness, true wallet birthday height, indexer honesty, and AML/KYC compliance cannot be proved from a signature alone; " +
         "(3) OS filesystem checks performed by the CLI (symlink rejection, file permissions, automatic sibling CSV/PDF discovery) are unavailable in a browser; " +
         "(4) Cross-field pool/classification consistency is tracked for a future hardening pass and is not implied covered here. " +
+        "Browser input bounds (64 MiB JSON, 128 MiB CSV vs. 512 MiB CLI, 128 MiB PDF, 50,000 payments, 100,000 generic JSON array elements, max JSON depth 32, max 1,024 keys per JSON object, and max 64-character JSON numbers) are narrower than the CLI, so a size or bound rejection here does not mean the report is corrupt and zecaudit verify-report may still accept it. " +
         "Always verify the issuer's Ed25519 public key through an independent channel."
       ));
 
@@ -4850,6 +5056,10 @@
         MAX_REPORT_PDF_BYTES: MAX_REPORT_PDF_BYTES,
         MAX_JSON_DEPTH: MAX_JSON_DEPTH,
         MAX_PAYMENT_COUNT: MAX_PAYMENT_COUNT,
+        MAX_JSON_ARRAY_ELEMENTS: MAX_JSON_ARRAY_ELEMENTS,
+        MAX_JSON_OBJECT_KEYS: MAX_JSON_OBJECT_KEYS,
+        MAX_JSON_NUMBER_CHARS: MAX_JSON_NUMBER_CHARS,
+        PARSE_CHAR_YIELD_INTERVAL: PARSE_CHAR_YIELD_INTERVAL,
         MAX_ZCASH_SUPPLY_ZAT: MAX_ZCASH_SUPPLY_ZAT,
         VERIFICATION_CHUNK_SIZE: VERIFICATION_CHUNK_SIZE,
         RENDER_CHUNK_SIZE: RENDER_CHUNK_SIZE,

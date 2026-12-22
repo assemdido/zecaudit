@@ -721,7 +721,7 @@ test("issue10_valid_schema_1_0_0_pinned_and_unpinned", async () => {
     expectedPubkeyText: kp.pkHex
   });
   assert.equal(pinned.valid, true);
-  assert.equal(pinned.statusCode, "VALID_PINNED_PDF_UNVERIFIED");
+  assert.equal(pinned.statusCode, "VALID_PINNED_PDF_NOT_COVERED");
   assert.equal(pinned.csvVerified, true);
   assert.equal(pinned.isLegacy, false);
   assert.match(pinned.statusTitle, /PDF NOT COVERED BY SCHEMA 1\.0\.0/);
@@ -731,7 +731,7 @@ test("issue10_valid_schema_1_0_0_pinned_and_unpinned", async () => {
     csvBytes: b.csvBytes
   });
   assert.equal(unpinned.valid, true);
-  assert.equal(unpinned.statusCode, "VALID_UNPINNED_PDF_UNVERIFIED");
+  assert.equal(unpinned.statusCode, "VALID_UNPINNED_PDF_NOT_COVERED");
   assert.equal(unpinned.statusLevel, "warn");
 });
 
@@ -832,6 +832,213 @@ test("issue10_rejects_prototype_key_payloads_and_allowlist_bypass", async () => 
   assert.equal(Object.getPrototypeOf(parsed), null);
   assert.equal(Object.prototype.hasOwnProperty.call(parsed, "__proto__"), true);
   assert.throws(() => api.validateSignedReport(parsed), /Unknown field '__proto__'/);
+});
+
+test("issue10_prototype_pollution_all_allowlisted_fields", async () => {
+  const { api } = loadVerifierSandbox();
+  const kp = generateEd25519Keypair();
+  const evilValues = ["__proto__", "constructor", "toString", "valueOf"];
+
+  function assertUnpolluted(label) {
+    assert.equal(Object.prototype.polluted, undefined, `Object.prototype.polluted must remain undefined (${label})`);
+    assert.equal(({}).polluted, undefined, `plain object .polluted must remain undefined (${label})`);
+  }
+
+  for (const evil of evilValues) {
+    // 1. Top-level & nested JSON object keys.
+    const nestedTargets = [
+      ["top-level", (obj) => { obj[evil] = { polluted: true }; }],
+      ["metadata", (obj) => { obj.metadata[evil] = { polluted: true }; }],
+      ["methodology_and_limitations", (obj) => { obj.methodology_and_limitations[evil] = { polluted: true }; }],
+      ["summary", (obj) => { obj.summary[evil] = { polluted: true }; }],
+      ["summary.transparent", (obj) => { obj.summary.transparent[evil] = { polluted: true }; }],
+      ["payments[0]", (obj) => { obj.payments[0][evil] = { polluted: true }; }],
+      ["signature", (obj) => { obj.signature[evil] = { polluted: true }; }],
+      ["bundle_manifest", (obj) => { obj.bundle_manifest[evil] = { polluted: true }; }],
+      ["bundle_manifest.payload", (obj) => { obj.bundle_manifest.payload[evil] = { polluted: true }; }],
+      ["pool_coverage", (obj) => { obj.metadata.pool_coverage[evil] = { polluted: true }; }],
+      ["pool_coverage.transparent", (obj) => { obj.metadata.pool_coverage.transparent[evil] = { polluted: true }; }],
+      ["missing_prev_hash_override", (obj) => {
+        obj.metadata.missing_prev_hash_override = {
+          used: false,
+          affected_scan_runs: 0,
+          missing_prev_hash_blocks: 0
+        };
+        obj.metadata.missing_prev_hash_override[evil] = { polluted: true };
+      }]
+    ];
+    for (const [targetName, mutate] of nestedTargets) {
+      const base = buildSignedBundle(api, kp, { schemaVersion: "1.1.0" });
+      const rawObj = JSON.parse(Buffer.from(base.jsonBytes).toString("utf8"));
+      mutate(rawObj);
+      // Use string injection for "__proto__" so it is an actual JSON key on the wire.
+      let jsonStr;
+      if (evil === "__proto__") {
+        const baseStr = Buffer.from(base.jsonBytes).toString("utf8");
+        if (targetName === "top-level") {
+          jsonStr = baseStr.replace("{", '{"__proto__":{"polluted":true},');
+        } else if (targetName === "metadata") {
+          jsonStr = baseStr.replace('"metadata":{', '"metadata":{"__proto__":{"polluted":true},');
+        } else if (targetName === "methodology_and_limitations") {
+          jsonStr = baseStr.replace('"methodology_and_limitations":{', '"methodology_and_limitations":{"__proto__":{"polluted":true},');
+        } else if (targetName === "summary") {
+          jsonStr = baseStr.replace('"summary":{', '"summary":{"__proto__":{"polluted":true},');
+        } else if (targetName === "summary.transparent") {
+          jsonStr = baseStr.replace('"transparent":{"count":', '"transparent":{"__proto__":{"polluted":true},"count":');
+        } else if (targetName === "payments[0]") {
+          jsonStr = baseStr.replace('"payments":[{', '"payments":[{"__proto__":{"polluted":true},');
+        } else if (targetName === "signature") {
+          jsonStr = baseStr.replace('"signature":{', '"signature":{"__proto__":{"polluted":true},');
+        } else if (targetName === "bundle_manifest") {
+          jsonStr = baseStr.replace('"bundle_manifest":{', '"bundle_manifest":{"__proto__":{"polluted":true},');
+        } else if (targetName === "bundle_manifest.payload") {
+          jsonStr = baseStr.replace('"bundle_manifest":{"payload":{', '"bundle_manifest":{"payload":{"__proto__":{"polluted":true},');
+        } else if (targetName === "pool_coverage") {
+          jsonStr = baseStr.replace('"pool_coverage":{', '"pool_coverage":{"__proto__":{"polluted":true},');
+        } else if (targetName === "pool_coverage.transparent") {
+          jsonStr = baseStr.replace('"pool_coverage":{"transparent":{', '"pool_coverage":{"transparent":{"__proto__":{"polluted":true},');
+        } else {
+          jsonStr = baseStr.replace(
+            '"pool_coverage":{',
+            '"missing_prev_hash_override":{"__proto__":{"polluted":true},"used":false,"affected_scan_runs":0,"missing_prev_hash_blocks":0},"pool_coverage":{'
+          );
+        }
+      } else {
+        jsonStr = stringifyWithBigInt(rawObj);
+      }
+      const res = await api.verifyAuditBundle({
+        jsonBytes: new Uint8Array(Buffer.from(jsonStr, "utf8")),
+        csvBytes: base.csvBytes,
+        pdfBytes: base.pdfBytes,
+        expectedPubkeyText: kp.pkHex
+      });
+      assert.equal(res.valid, false, `${evil} as key in ${targetName} must fail`);
+      assertUnpolluted(`key:${targetName}:${evil}`);
+    }
+
+    // 2. metadata.report_schema_version
+    const bSchema = buildSignedBundle(api, kp, {
+      schemaVersion: "1.0.0",
+      metadataOverrides: { report_schema_version: evil }
+    });
+    const resSchema = await api.verifyAuditBundle({
+      jsonBytes: bSchema.jsonBytes,
+      csvBytes: bSchema.csvBytes,
+      expectedPubkeyText: kp.pkHex
+    });
+    assert.equal(resSchema.valid, false, `report_schema_version=${evil} must fail`);
+    assertUnpolluted(`schema:${evil}`);
+
+    // 3. metadata.network
+    const bNet = buildSignedBundle(api, kp, {
+      schemaVersion: "1.1.0",
+      metadataOverrides: { network: evil }
+    });
+    const resNet = await api.verifyAuditBundle({
+      jsonBytes: bNet.jsonBytes,
+      csvBytes: bNet.csvBytes,
+      pdfBytes: bNet.pdfBytes,
+      expectedPubkeyText: kp.pkHex
+    });
+    assert.equal(resNet.valid, false, `network=${evil} must fail`);
+    assertUnpolluted(`network:${evil}`);
+
+    // 4. payment pool
+    const badPoolPay = makePayment({ pool: evil });
+    const zeroSum = summarizePayments([]);
+    const bPool = buildSignedBundle(api, kp, {
+      schemaVersion: "1.1.0",
+      payments: [badPoolPay],
+      summary: zeroSum
+    });
+    const resPool = await api.verifyAuditBundle({
+      jsonBytes: bPool.jsonBytes,
+      csvBytes: bPool.csvBytes,
+      pdfBytes: bPool.pdfBytes,
+      expectedPubkeyText: kp.pkHex
+    });
+    assert.equal(resPool.valid, false, `payment.pool=${evil} must fail`);
+    assertUnpolluted(`pool:${evil}`);
+
+    // 5. payment memo_status
+    const badMemoPay = makePayment({ memo_status: evil });
+    const bMemo = buildSignedBundle(api, kp, {
+      schemaVersion: "1.1.0",
+      payments: [badMemoPay]
+    });
+    const resMemo = await api.verifyAuditBundle({
+      jsonBytes: bMemo.jsonBytes,
+      csvBytes: bMemo.csvBytes,
+      pdfBytes: bMemo.pdfBytes,
+      expectedPubkeyText: kp.pkHex
+    });
+    assert.equal(resMemo.valid, false, `payment.memo_status=${evil} must fail`);
+    assertUnpolluted(`memo_status:${evil}`);
+
+    // 6. metadata.pool_coverage entry statuses (transparent, sapling, orchard, ironwood)
+    for (const poolName of ["transparent", "sapling", "orchard", "ironwood"]) {
+      const pc = {
+        transparent: { status: "scanned", scanned_ranges: ["1..=110"] },
+        sapling: { status: "scanned", scanned_ranges: ["1..=110"] },
+        orchard: { status: "scanned", scanned_ranges: ["1..=110"] },
+        ironwood: { status: "scanned", scanned_ranges: ["1..=110"] }
+      };
+      pc[poolName] = { status: evil, scanned_ranges: [] };
+      const bPc = buildSignedBundle(api, kp, {
+        schemaVersion: "1.1.0",
+        metadataOverrides: { pool_coverage: pc },
+        payments: []
+      });
+      const resPc = await api.verifyAuditBundle({
+        jsonBytes: bPc.jsonBytes,
+        csvBytes: bPc.csvBytes,
+        pdfBytes: bPc.pdfBytes,
+        expectedPubkeyText: kp.pkHex
+      });
+      assert.equal(resPc.valid, false, `pool_coverage.${poolName}.status=${evil} must fail`);
+      assertUnpolluted(`pool_coverage.${poolName}:${evil}`);
+    }
+
+    // 7. Legacy CSV header column names (direct validator + full legacy verifyAuditBundle).
+    const badHeaderCsv = new Uint8Array(Buffer.from(
+      `${evil},network,block_height,txid,pool,output_index,amount_zat,amount_zec,detected,sender_identified,classification,limitations,memo_status\n`,
+      "utf8"
+    ));
+    await assert.rejects(
+      () => api.validateCsvHeaderAndRowsAsync(badHeaderCsv, false, 0, true),
+      /unrecognized column header/
+    );
+    const bLegacyCsv = buildSignedBundle(api, kp, {
+      schemaVersion: "1.0.0",
+      metadataOverrides: {
+        tool_version: "0.1.0",
+        report_id: null,
+        signing_key_fingerprint: null,
+        min_confirmations_applied: null,
+        scanned_ranges: [],
+        unscanned_gaps: null,
+        coverage_complete: null,
+        end_block_hash: ""
+      },
+      methodology: {
+        verification_scope: "legacy scope",
+        cryptographic_integrity: "legacy integrity",
+        data_completeness: "legacy completeness",
+        shielded_pool_limitations: "legacy limitations",
+        classification_definitions: []
+      },
+      payments: [],
+      csvBytes: badHeaderCsv
+    });
+    const resLegacyCsv = await api.verifyAuditBundle({
+      jsonBytes: bLegacyCsv.jsonBytes,
+      csvBytes: badHeaderCsv,
+      expectedPubkeyText: kp.pkHex
+    });
+    assert.equal(resLegacyCsv.valid, false, `legacy CSV header ${evil} must fail`);
+    assert.ok(hasCheck(resLegacyCsv, "Companion CSV", "FAIL"));
+    assertUnpolluted(`legacy_csv_header:${evil}`);
+  }
 });
 
 test("issue10_rejects_tampered_summary_and_u64_overflow", async () => {
@@ -1277,6 +1484,391 @@ test("issue10_rejects_empty_csv_sha256_and_never_pins_json_only_verdict", async 
   assert.equal(resJsonOnly.statusCode, "PARTIAL_JSON_ONLY_KEY_MATCH");
   assert.doesNotMatch(resJsonOnly.statusCode, /PINNED/i);
   assert.doesNotMatch(resJsonOnly.statusTitle, /pinned/i);
+  assert.ok(hasCheck(resJsonOnly, "Companion CSV", "SKIPPED"));
+
+  // Symmetric warning: selecting CSV (and PDF) while JSON-only is enabled must emit explicit WARN rows.
+  const tamperedCsv = new Uint8Array(Buffer.from("tampered,csv\n", "utf8"));
+  const tamperedPdf = new Uint8Array(Buffer.from("%PDF-tampered", "ascii"));
+  const resCsvIgnored = await api.verifyAuditBundle({
+    jsonBytes: bValid.jsonBytes,
+    csvBytes: tamperedCsv,
+    pdfBytes: tamperedPdf,
+    jsonOnly: true,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resCsvIgnored.valid, true);
+  assert.equal(resCsvIgnored.csvVerified, false);
+  assert.equal(resCsvIgnored.pdfVerified, false);
+  assert.equal(resCsvIgnored.statusCode, "PARTIAL_JSON_ONLY_KEY_MATCH");
+  const csvWarnCheck = resCsvIgnored.checks.find((c) => c.name.includes("Companion CSV"));
+  assert.ok(csvWarnCheck && csvWarnCheck.status === "WARN", "selected CSV under json-only must emit WARN check");
+  assert.match(csvWarnCheck.detail, /ignored and NOT verified/i);
+  const pdfWarnCheck = resCsvIgnored.checks.find((c) => c.name.includes("Companion PDF"));
+  assert.ok(pdfWarnCheck && pdfWarnCheck.status === "WARN", "selected PDF under json-only must emit WARN check");
+  assert.ok(resCsvIgnored.warnings.some((w) => w.includes("audit_report.csv") && w.includes("ignored")));
+
+  // Symmetric warning on empty csv_sha256 + json-only when a CSV file is selected.
+  const resEmptyIgnored = await api.verifyAuditBundle({
+    jsonBytes: bEmpty.jsonBytes,
+    csvBytes: tamperedCsv,
+    jsonOnly: true,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resEmptyIgnored.valid, true);
+  const emptyCsvWarn = resEmptyIgnored.checks.find((c) => c.name.includes("Companion CSV"));
+  assert.ok(emptyCsvWarn && emptyCsvWarn.status === "WARN", "selected CSV with empty csv_sha256 under json-only must emit WARN");
+  assert.match(emptyCsvWarn.detail, /ignored and NOT verified/i);
+});
+
+test("issue10_golden_transplanted_and_tampered_bundle_manifest", async () => {
+  const { api } = loadVerifierSandbox();
+  const kp = generateEd25519Keypair();
+
+  const b1 = buildSignedBundle(api, kp, {
+    schemaVersion: "1.1.0",
+    metadataOverrides: { report_id: "zecaudit-00000000-0000-4000-8000-0000000000a1" }
+  });
+  const b2 = buildSignedBundle(api, kp, {
+    schemaVersion: "1.1.0",
+    metadataOverrides: { report_id: "zecaudit-00000000-0000-4000-8000-0000000000b2" },
+    payments: [makePayment({ txid: "dd".repeat(32), block_height: 109, confirmations: 2 })]
+  });
+
+  // 1. Tampered pdf_bytes in bundle_manifest.payload -> INVALID.
+  const rawPdfBytesTamper = Buffer.from(b1.jsonBytes).toString("utf8").replace(
+    `"pdf_bytes":${b1.pdfBytes.length}`,
+    `"pdf_bytes":${b1.pdfBytes.length + 1}`
+  );
+  assert.notEqual(rawPdfBytesTamper, Buffer.from(b1.jsonBytes).toString("utf8"));
+  const resPdfBytes = await api.verifyAuditBundle({
+    jsonBytes: new Uint8Array(Buffer.from(rawPdfBytesTamper, "utf8")),
+    csvBytes: b1.csvBytes,
+    pdfBytes: b1.pdfBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resPdfBytes.valid, false);
+  assert.equal(resPdfBytes.statusCode, "INVALID");
+  assert.ok(hasCheck(resPdfBytes, "Bundle Manifest", "FAIL"));
+
+  // 2. Tampered csv_bytes in bundle_manifest.payload -> INVALID.
+  const rawCsvBytesTamper = Buffer.from(b1.jsonBytes).toString("utf8").replace(
+    `"csv_bytes":${b1.csvBytes.length}`,
+    `"csv_bytes":${b1.csvBytes.length + 1}`
+  );
+  assert.notEqual(rawCsvBytesTamper, Buffer.from(b1.jsonBytes).toString("utf8"));
+  const resCsvBytes = await api.verifyAuditBundle({
+    jsonBytes: new Uint8Array(Buffer.from(rawCsvBytesTamper, "utf8")),
+    csvBytes: b1.csvBytes,
+    pdfBytes: b1.pdfBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resCsvBytes.valid, false);
+  assert.equal(resCsvBytes.statusCode, "INVALID");
+  assert.ok(hasCheck(resCsvBytes, "Bundle Manifest", "FAIL"));
+
+  // 3. Tampered bundle_manifest.signature.signature_hex -> INVALID.
+  const obj1 = JSON.parse(Buffer.from(b1.jsonBytes).toString("utf8"));
+  const origManifestSig = obj1.bundle_manifest.signature.signature_hex;
+  const flippedChar = origManifestSig[0] === "0" ? "1" : "0";
+  obj1.bundle_manifest.signature.signature_hex = flippedChar + origManifestSig.slice(1);
+  const resSigTamper = await api.verifyAuditBundle({
+    jsonBytes: new Uint8Array(Buffer.from(JSON.stringify(obj1), "utf8")),
+    csvBytes: b1.csvBytes,
+    pdfBytes: b1.pdfBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resSigTamper.valid, false);
+  assert.equal(resSigTamper.statusCode, "INVALID");
+  assert.ok(hasCheck(resSigTamper, "Bundle Manifest", "FAIL"));
+
+  // 4. Valid bundle_manifest transplanted from b2 (same signing key!) onto b1 -> INVALID.
+  const obj1Transplant = JSON.parse(Buffer.from(b1.jsonBytes).toString("utf8"));
+  const obj2 = JSON.parse(Buffer.from(b2.jsonBytes).toString("utf8"));
+  obj1Transplant.bundle_manifest = obj2.bundle_manifest;
+  const transplantBytes = new Uint8Array(Buffer.from(JSON.stringify(obj1Transplant), "utf8"));
+
+  const resTransplant1 = await api.verifyAuditBundle({
+    jsonBytes: transplantBytes,
+    csvBytes: b1.csvBytes,
+    pdfBytes: b1.pdfBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resTransplant1.valid, false);
+  assert.equal(resTransplant1.statusCode, "INVALID");
+  assert.ok(hasCheck(resTransplant1, "Bundle Manifest", "FAIL"));
+
+  const resTransplant2 = await api.verifyAuditBundle({
+    jsonBytes: transplantBytes,
+    csvBytes: b2.csvBytes,
+    pdfBytes: b2.pdfBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resTransplant2.valid, false);
+  assert.equal(resTransplant2.statusCode, "INVALID");
+  assert.ok(hasCheck(resTransplant2, "Bundle Manifest", "FAIL"));
+});
+
+test("issue10_golden_single_byte_pdf_tamper", async () => {
+  const { api } = loadVerifierSandbox();
+  const kp = generateEd25519Keypair();
+  const b = buildSignedBundle(api, kp, { schemaVersion: "1.1.0" });
+
+  // Baseline passes cleanly.
+  const ok = await api.verifyAuditBundle({
+    jsonBytes: b.jsonBytes,
+    csvBytes: b.csvBytes,
+    pdfBytes: b.pdfBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.statusCode, "VALID_PINNED");
+  assert.equal(ok.pdfVerified, true);
+
+  // Flip a single byte in audit_report.pdf while JSON and CSV remain intact.
+  const tamperedPdf = b.pdfBytes.slice();
+  tamperedPdf[Math.floor(tamperedPdf.length / 2)] ^= 0x01;
+  const res = await api.verifyAuditBundle({
+    jsonBytes: b.jsonBytes,
+    csvBytes: b.csvBytes,
+    pdfBytes: tamperedPdf,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(res.valid, false);
+  assert.equal(res.statusCode, "INVALID");
+  assert.equal(res.pdfVerified, false);
+  assert.ok(hasCheck(res, "Companion PDF SHA-256", "FAIL"));
+  assert.ok(hasCheck(res, "Companion CSV", "PASS"));
+});
+
+test("issue10_golden_1_1_0_missing_pdf_warning_badge", async () => {
+  const { api, byId } = loadVerifierSandbox();
+  const kp = generateEd25519Keypair();
+  const b = buildSignedBundle(api, kp, { schemaVersion: "1.1.0" });
+
+  const pinned = await api.verifyAuditBundle({
+    jsonBytes: b.jsonBytes,
+    csvBytes: b.csvBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(pinned.valid, true);
+  assert.equal(pinned.csvVerified, true);
+  assert.equal(pinned.pdfVerified, false);
+  assert.equal(pinned.statusCode, "VALID_PINNED_PDF_UNVERIFIED");
+  assert.equal(pinned.statusLevel, "warn");
+  assert.match(pinned.statusTitle, /PDF NOT VERIFIED/);
+  assert.ok(hasCheck(pinned, "Companion PDF SHA-256", "WARN"));
+
+  await api.renderResults(pinned);
+  const banner = byId.get("verdict-banner");
+  assert.equal(banner.classList.contains("warn"), true);
+  assert.match(banner.textContent, /PDF NOT VERIFIED/);
+
+  const unpinned = await api.verifyAuditBundle({
+    jsonBytes: b.jsonBytes,
+    csvBytes: b.csvBytes
+  });
+  assert.equal(unpinned.valid, true);
+  assert.equal(unpinned.csvVerified, true);
+  assert.equal(unpinned.pdfVerified, false);
+  assert.equal(unpinned.statusCode, "VALID_UNPINNED_PDF_UNVERIFIED");
+  assert.equal(unpinned.statusLevel, "warn");
+  assert.match(unpinned.statusTitle, /PDF NOT VERIFIED/);
+  assert.ok(hasCheck(unpinned, "Companion PDF SHA-256", "WARN"));
+});
+
+test("issue10_golden_legacy_1_0_0_with_present_uncovered_pdf_warning", async () => {
+  const { api, byId } = loadVerifierSandbox();
+  const kp = generateEd25519Keypair();
+  const b100 = buildSignedBundle(api, kp, { schemaVersion: "1.0.0" });
+  const suppliedPdf = new Uint8Array(Buffer.from("%PDF-1.4\n% uncovered pdf\n%%EOF\n", "ascii"));
+
+  // Modern schema 1.0.0 WITH supplied PDF must WARN with PDF_NOT_COVERED, never INVALID.
+  const pinned100 = await api.verifyAuditBundle({
+    jsonBytes: b100.jsonBytes,
+    csvBytes: b100.csvBytes,
+    pdfBytes: suppliedPdf,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(pinned100.valid, true);
+  assert.equal(pinned100.csvVerified, true);
+  assert.equal(pinned100.pdfVerified, false);
+  assert.equal(pinned100.statusCode, "VALID_PINNED_PDF_NOT_COVERED");
+  assert.equal(pinned100.statusLevel, "warn");
+  assert.match(pinned100.statusTitle, /PDF NOT COVERED BY SCHEMA 1\.0\.0/);
+  const pdfCheck100 = pinned100.checks.find((c) => c.name.includes("Companion PDF SHA-256"));
+  assert.ok(pdfCheck100 && pdfCheck100.status === "WARN");
+  assert.match(pdfCheck100.detail, /schema 1\.0\.0 has no bundle_manifest/i);
+  assert.match(pdfCheck100.detail, /NOT cryptographically verified/i);
+
+  await api.renderResults(pinned100);
+  assert.equal(byId.get("verdict-banner").classList.contains("warn"), true);
+  assert.match(byId.get("verdict-banner").textContent, /PDF NOT COVERED BY SCHEMA 1\.0\.0/);
+
+  const unpinned100 = await api.verifyAuditBundle({
+    jsonBytes: b100.jsonBytes,
+    csvBytes: b100.csvBytes,
+    pdfBytes: suppliedPdf
+  });
+  assert.equal(unpinned100.valid, true);
+  assert.equal(unpinned100.statusCode, "VALID_UNPINNED_PDF_NOT_COVERED");
+  assert.equal(unpinned100.statusLevel, "warn");
+  assert.match(unpinned100.statusTitle, /PDF NOT COVERED BY SCHEMA 1\.0\.0/);
+
+  // Legacy v0.1.0 (schema 1.0.0) WITH supplied PDF must also WARN, never INVALID.
+  const legacyPay = makePayment({ confirmations: null, verification_status: null, risk_assessment: null });
+  const legacyCsv = makeLegacyCsvBytes([legacyPay], false);
+  const bLegacy = buildSignedBundle(api, kp, {
+    schemaVersion: "1.0.0",
+    metadataOverrides: {
+      tool_version: "0.1.0",
+      report_id: null,
+      signing_key_fingerprint: null,
+      min_confirmations_applied: null,
+      scanned_ranges: [],
+      unscanned_gaps: null,
+      coverage_complete: null,
+      end_block_hash: ""
+    },
+    methodology: {
+      verification_scope: "legacy scope",
+      cryptographic_integrity: "legacy integrity",
+      data_completeness: "legacy completeness",
+      shielded_pool_limitations: "legacy limitations",
+      classification_definitions: []
+    },
+    payments: [legacyPay],
+    csvBytes: legacyCsv
+  });
+  const resLegacy = await api.verifyAuditBundle({
+    jsonBytes: bLegacy.jsonBytes,
+    csvBytes: bLegacy.csvBytes,
+    pdfBytes: suppliedPdf,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resLegacy.valid, true);
+  assert.equal(resLegacy.isLegacy, true);
+  assert.equal(resLegacy.pdfVerified, false);
+  assert.equal(resLegacy.statusCode, "VALID_PINNED_PDF_NOT_COVERED");
+  assert.equal(resLegacy.statusLevel, "warn");
+  assert.match(resLegacy.statusTitle, /PDF NOT COVERED BY SCHEMA 1\.0\.0/);
+  assert.match(resLegacy.statusTitle, /Legacy v0\.1\.0 Compatibility/);
+  assert.ok(hasCheck(resLegacy, "Companion PDF SHA-256", "WARN"));
+});
+
+test("issue10_legacy_csv_rejects_kelvin_sign_bom_and_unicode_whitespace", async () => {
+  const { api } = loadVerifierSandbox();
+  const kp = generateEd25519Keypair();
+
+  function buildLegacyWithCsv(csvBytes) {
+    const legacyPay = makePayment({ confirmations: null, verification_status: null, risk_assessment: null });
+    return buildSignedBundle(api, kp, {
+      schemaVersion: "1.0.0",
+      metadataOverrides: {
+        tool_version: "0.1.0",
+        report_id: null,
+        signing_key_fingerprint: null,
+        min_confirmations_applied: null,
+        scanned_ranges: [],
+        unscanned_gaps: null,
+        coverage_complete: null,
+        end_block_hash: ""
+      },
+      methodology: {
+        verification_scope: "legacy scope",
+        cryptographic_integrity: "legacy integrity",
+        data_completeness: "legacy completeness",
+        shielded_pool_limitations: "legacy limitations",
+        classification_definitions: []
+      },
+      payments: [legacyPay],
+      csvBytes
+    });
+  }
+
+  const basePay = makePayment({ confirmations: null, verification_status: null, risk_assessment: null });
+  const baseRow = [
+    basePay.network, String(basePay.block_height), basePay.txid, basePay.pool, String(basePay.output_index),
+    String(basePay.amount_zat), basePay.amount_zec, String(basePay.detected), String(basePay.sender_identified),
+    basePay.classification, basePay.limitations, basePay.memo_status
+  ].map(encodeCsvField).join(",");
+
+  const baseHeaderCols = [
+    "network", "block_height", "txid", "pool", "output_index",
+    "amount_zat", "amount_zec", "detected", "sender_identified",
+    "classification", "limitations", "memo_status"
+  ];
+
+  // 1. Kelvin sign U+212A in header ('networ\u212A') must NOT fold to 'k'.
+  const kelvinCols = baseHeaderCols.slice();
+  kelvinCols[0] = "networ\u212A";
+  const kelvinCsv = new Uint8Array(Buffer.from(kelvinCols.join(",") + "\n" + baseRow + "\n", "utf8"));
+  const bKelvin = buildLegacyWithCsv(kelvinCsv);
+  const resKelvin = await api.verifyAuditBundle({
+    jsonBytes: bKelvin.jsonBytes,
+    csvBytes: kelvinCsv,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resKelvin.valid, false, "Kelvin-sign legacy CSV header must be rejected");
+  assert.ok(hasCheck(resKelvin, "Companion CSV", "FAIL"));
+
+  // 2. UTF-8 BOM prefix (0xEF 0xBB 0xBF) on legacy CSV header must NOT be stripped.
+  const bomCsv = new Uint8Array(Buffer.from("\uFEFF" + baseHeaderCols.join(",") + "\n" + baseRow + "\n", "utf8"));
+  assert.equal(bomCsv[0], 0xef);
+  assert.equal(bomCsv[1], 0xbb);
+  assert.equal(bomCsv[2], 0xbf);
+  const bBom = buildLegacyWithCsv(bomCsv);
+  const resBom = await api.verifyAuditBundle({
+    jsonBytes: bBom.jsonBytes,
+    csvBytes: bomCsv,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resBom.valid, false, "BOM-prefixed legacy CSV header must be rejected");
+  assert.ok(hasCheck(resBom, "Companion CSV", "FAIL"));
+
+  // 3. Non-ASCII whitespace (NBSP U+00A0, EN QUAD U+2000) in header or memo_status must be rejected.
+  const nbspCols = baseHeaderCols.slice();
+  nbspCols[3] = "\u00A0pool";
+  const nbspCsv = new Uint8Array(Buffer.from(nbspCols.join(",") + "\n" + baseRow + "\n", "utf8"));
+  await assert.rejects(() => api.validateCsvHeaderAndRowsAsync(nbspCsv, false, 1, true), /unrecognized column header/);
+
+  const enQuadCols = baseHeaderCols.slice();
+  enQuadCols[3] = "\u2000pool";
+  const enQuadCsv = new Uint8Array(Buffer.from(enQuadCols.join(",") + "\n" + baseRow + "\n", "utf8"));
+  await assert.rejects(() => api.validateCsvHeaderAndRowsAsync(enQuadCsv, false, 1, true), /unrecognized column header/);
+
+  const bomStatusRow = baseRow.replace(/,empty$/, ",\uFEFFempty");
+  const bomStatusCsv = new Uint8Array(Buffer.from(baseHeaderCols.join(",") + "\n" + bomStatusRow + "\n", "utf8"));
+  await assert.rejects(() => api.validateCsvHeaderAndRowsAsync(bomStatusCsv, false, 1, true), /unknown memo_status/);
+
+  const nbspStatusRow = baseRow.replace(/,empty$/, ",\u00A0empty");
+  const nbspStatusCsv = new Uint8Array(Buffer.from(baseHeaderCols.join(",") + "\n" + nbspStatusRow + "\n", "utf8"));
+  await assert.rejects(() => api.validateCsvHeaderAndRowsAsync(nbspStatusCsv, false, 1, true), /unknown memo_status/);
+
+  // 4. ASCII uppercase + ASCII spaces in legacy header remain accepted.
+  const asciiCols = baseHeaderCols.map((c) => ` ${c.toUpperCase()} `);
+  const asciiCsv = new Uint8Array(Buffer.from(asciiCols.join(",") + "\n" + baseRow + "\n", "utf8"));
+  const bAscii = buildLegacyWithCsv(asciiCsv);
+  const resAscii = await api.verifyAuditBundle({
+    jsonBytes: bAscii.jsonBytes,
+    csvBytes: asciiCsv,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resAscii.valid, true, "ASCII-cased and ASCII-padded legacy CSV header must be accepted");
+
+  // 5. UTF-8 BOM-prefixed JSON must also be rejected (ignoreBOM: true).
+  const okBundle = buildSignedBundle(api, kp, { schemaVersion: "1.1.0" });
+  const bomPrefix = new Uint8Array([0xef, 0xbb, 0xbf]);
+  const bomJson = new Uint8Array(bomPrefix.length + okBundle.jsonBytes.length);
+  bomJson.set(bomPrefix, 0);
+  bomJson.set(okBundle.jsonBytes, bomPrefix.length);
+  const resBomJson = await api.verifyAuditBundle({
+    jsonBytes: bomJson,
+    csvBytes: okBundle.csvBytes,
+    pdfBytes: okBundle.pdfBytes,
+    expectedPubkeyText: kp.pkHex
+  });
+  assert.equal(resBomJson.valid, false, "UTF-8 BOM-prefixed JSON must be rejected");
+  assert.ok(hasCheck(resBomJson, "JSON Structure & Schema", "FAIL"));
 });
 
 test("issue10_verified_payment_entries_heading_hidden_until_valid", async () => {
@@ -1318,7 +1910,7 @@ test("issue10_verified_payment_entries_heading_hidden_until_valid", async () => 
 });
 
 test("issue18_enforces_input_bounds_size_depth_and_payment_count", async () => {
-  const { api } = loadVerifierSandbox();
+  const { api, byId } = loadVerifierSandbox();
 
   // 1. Max JSON depth exceeded.
   const deep = "[".repeat(api.MAX_JSON_DEPTH + 1) + "]".repeat(api.MAX_JSON_DEPTH + 1);
@@ -1328,19 +1920,138 @@ test("issue18_enforces_input_bounds_size_depth_and_payment_count", async () => {
   assert.equal(resDeep.valid, false);
   assert.ok(resDeep.checks[0].detail.includes("nesting depth"));
 
-  // 2. Max payment count exceeded during parsing/validation.
-  const tooMany = "[" + "0,".repeat(api.MAX_PAYMENT_COUNT) + "0]";
+  // 2. Generic array bound (MAX_JSON_ARRAY_ELEMENTS) is wider than MAX_PAYMENT_COUNT.
+  const abovePayCount = "[" + "0,".repeat(api.MAX_PAYMENT_COUNT) + "0]";
+  const parsedGeneric = await api.parseStrictJsonAsync(abovePayCount);
+  assert.equal(parsedGeneric.length, api.MAX_PAYMENT_COUNT + 1);
+
+  const tooManyGeneric = "[" + "0,".repeat(api.MAX_JSON_ARRAY_ELEMENTS) + "0]";
   const resMany = await api.verifyAuditBundle({
-    jsonBytes: new Uint8Array(Buffer.from(tooMany, "utf8"))
+    jsonBytes: new Uint8Array(Buffer.from(tooManyGeneric, "utf8"))
   });
   assert.equal(resMany.valid, false);
-  assert.ok(resMany.checks[0].detail.includes("exceeds maximum allowed limit"));
+  assert.ok(resMany.checks[0].detail.includes("JSON array length exceeds maximum allowed limit"));
 
-  // 3. Oversized JSON byte length rejected without parsing.
+  // 3. MAX_PAYMENT_COUNT is enforced specifically on payments.
+  const kp = generateEd25519Keypair();
+  const base = buildSignedBundle(api, kp, { schemaVersion: "1.1.0", payments: [] });
+  const paymentsStr = "[" + "null,".repeat(api.MAX_PAYMENT_COUNT) + "null]";
+  const tooManyPaymentsJson = Buffer.from(base.jsonBytes).toString("utf8").replace(
+    '"payments":[]',
+    `"payments":${paymentsStr}`
+  );
+  const resManyPay = await api.verifyAuditBundle({
+    jsonBytes: new Uint8Array(Buffer.from(tooManyPaymentsJson, "utf8"))
+  });
+  assert.equal(resManyPay.valid, false);
+  assert.ok(resManyPay.checks[0].detail.includes(`Payment count (${api.MAX_PAYMENT_COUNT + 1}) exceeds maximum allowed limit of ${api.MAX_PAYMENT_COUNT}`));
+
+  // 4. Max object key count exceeded (object bomb).
+  const keyParts = [];
+  for (let i = 0; i <= api.MAX_JSON_OBJECT_KEYS; i++) {
+    keyParts.push(`"k${i}":1`);
+  }
+  const objBomb = "{" + keyParts.join(",") + "}";
+  const resObjBomb = await api.verifyAuditBundle({
+    jsonBytes: new Uint8Array(Buffer.from(objBomb, "utf8"))
+  });
+  assert.equal(resObjBomb.valid, false);
+  assert.ok(resObjBomb.checks[0].detail.includes("object key count exceeds maximum allowed limit"));
+
+  // 5. Oversized JSON byte length rejected without parsing.
   const fakeHuge = new Uint8Array(api.MAX_REPORT_JSON_BYTES + 1);
   const resHuge = await api.verifyAuditBundle({ jsonBytes: fakeHuge });
   assert.equal(resHuge.valid, false);
   assert.ok(resHuge.checks[0].detail.includes("exceeds maximum allowed size"));
+
+  // 6. #scope-notice discloses narrower browser bounds vs CLI.
+  await api.renderResults(resDeep);
+  const scopeText = byId.get("scope-notice").textContent;
+  assert.ok(scopeText.includes("50,000 payments"), "scope notice must disclose payment cap");
+  assert.ok(scopeText.includes("100,000 generic JSON array elements"), "scope notice must disclose generic array cap");
+  assert.ok(scopeText.includes("128 MiB CSV"), "scope notice must disclose CSV cap");
+  assert.ok(scopeText.includes("zecaudit verify-report"), "scope notice must mention CLI fallback");
+});
+
+test("issue18_adversarial_freeze_edges_giant_number_object_bomb_and_large_string_csv", async () => {
+  const { api } = loadVerifierSandbox();
+
+  // 1. Oversized million-digit integer, fractional, and exponent tokens rejected quickly before BigInt.
+  const hugeInt = "9".repeat(1_000_000);
+  const t0 = Date.now();
+  await assert.rejects(
+    () => api.parseStrictJsonAsync(hugeInt),
+    /number token exceeds maximum allowed length/
+  );
+  const dtInt = Date.now() - t0;
+  assert.ok(dtInt < 500, `giant integer must fail fast (took ${dtInt}ms)`);
+
+  assert.throws(
+    () => api.parseStrictJson(hugeInt),
+    /number token exceeds maximum allowed length/
+  );
+  assert.throws(
+    () => api.parseStrictJson("1." + "5".repeat(200)),
+    /number token exceeds maximum allowed length/
+  );
+  assert.throws(
+    () => api.parseStrictJson("1e+" + "9".repeat(200)),
+    /number token exceeds maximum allowed length/
+  );
+
+  // 2. Multi-MiB JSON string yields periodically without blocking the event loop.
+  const largeStrPayload = '"' + "a".repeat(3 * 1024 * 1024) + '"';
+  let jsonTicks = 0;
+  let jsonDone = false;
+  function jsonHeartbeat() {
+    if (!jsonDone) {
+      jsonTicks++;
+      setTimeout(jsonHeartbeat, 0);
+    }
+  }
+  setTimeout(jsonHeartbeat, 0);
+  const parsedLarge = await api.parseStrictJsonAsync(largeStrPayload);
+  jsonDone = true;
+  assert.equal(parsedLarge.length, 3 * 1024 * 1024);
+  assert.ok(jsonTicks >= 5, `expected measurable event-loop yields on 3 MiB JSON string (ticks=${jsonTicks})`);
+
+  // 3. Multi-MiB single quoted and unquoted CSV fields yield periodically.
+  const header = "network,block_height,txid,pool,output_index,amount_zat,amount_zec,detected,sender_identified,classification,limitations,memo_status\n";
+  const bigCell = "x".repeat(3 * 1024 * 1024);
+
+  const quotedCsv = new Uint8Array(Buffer.from(
+    header + `regtest,1,aa,sapling,0,1,0.00000001,true,false,u,"${bigCell}",empty\n`,
+    "utf8"
+  ));
+  let qTicks = 0;
+  let qDone = false;
+  function qHeartbeat() {
+    if (!qDone) {
+      qTicks++;
+      setTimeout(qHeartbeat, 0);
+    }
+  }
+  setTimeout(qHeartbeat, 0);
+  await api.validateCsvHeaderAndRowsAsync(quotedCsv, false, 1, true);
+  qDone = true;
+  assert.ok(qTicks >= 5, `expected measurable event-loop yields on 3 MiB quoted CSV field (ticks=${qTicks})`);
+
+  const unquotedCsv = new Uint8Array(Buffer.from(
+    header + `regtest,1,aa,sapling,0,1,0.00000001,true,false,u,${bigCell},empty\n`,
+    "utf8"
+  ));
+  let uTicks = 0;
+  let uDone = false;
+  function uHeartbeat() {
+    if (!uDone) {
+      uTicks++;
+      setTimeout(uHeartbeat, 0);
+    }
+  }
+  setTimeout(uHeartbeat, 0);
+  await api.validateCsvHeaderAndRowsAsync(unquotedCsv, false, 1, true);
+  uDone = true;
+  assert.ok(uTicks >= 5, `expected measurable event-loop yields on 3 MiB unquoted CSV field (ticks=${uTicks})`);
 });
 
 test("issue18_large_report_chunked_async_yields_without_freezing", async () => {
