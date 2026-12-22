@@ -8141,6 +8141,7 @@ mod tests {
     struct ScriptedTaddrMock {
         tip_height: u64,
         use_txids_fallback: bool,
+        get_block_range_calls: Arc<AtomicU64>,
         get_taddr_txs_calls: Arc<AtomicU64>,
         get_taddr_txids_calls: Arc<AtomicU64>,
         scripts: Arc<TaddrAttemptScripts>,
@@ -8158,6 +8159,7 @@ mod tests {
             Self {
                 tip_height,
                 use_txids_fallback: false,
+                get_block_range_calls: Arc::new(AtomicU64::new(0)),
                 get_taddr_txs_calls: Arc::new(AtomicU64::new(0)),
                 get_taddr_txids_calls: Arc::new(AtomicU64::new(0)),
                 scripts: Arc::new(HashMap::new()),
@@ -8265,6 +8267,7 @@ mod tests {
             let start = range.start.map_or(1, |b| b.height);
             let end = range.end.map_or(start, |b| b.height);
             Box::pin(async move {
+                state.get_block_range_calls.fetch_add(1, Ordering::Relaxed);
                 if state.block_range_delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(
                         state.block_range_delay_ms,
@@ -9682,18 +9685,22 @@ mod tests {
 
     #[tokio::test]
     async fn issue22_compact_and_taddr_stream_deadlines_fire_and_name_flags() {
+        // Prove no-retry by counting mock stream attempts instead of a wall-clock <180ms
+        // ceiling: under parallel test load the compact half once measured 182.7ms due to
+        // setup and scheduler overhead even though the 40ms deadline fired without retrying.
         let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
             .expect("decode example UIVK");
 
         // 1. Compact chunk stream deadline fires and names --compact-stream-timeout-secs.
         let mut mock_compact = ScriptedTaddrMock::new(5);
         mock_compact.block_range_delay_ms = 200;
+        let block_range_calls = Arc::clone(&mock_compact.get_block_range_calls);
         let (ep1, s1) = spawn_scripted_mock(mock_compact).await;
         let mut store1 = AuditStore::open_in_memory().expect("open store1");
         let (mut c1, tip1, init1) = connect_and_validate_zaino(&ep1, CliNetwork::Regtest, 1, false)
             .await
             .expect("connect1");
-        let t0 = Instant::now();
+        let block_range_before = block_range_calls.load(Ordering::Relaxed);
         let err1 = super::scan_zaino_with_options(
             &mut store1,
             &mut c1,
@@ -9721,22 +9728,28 @@ mod tests {
             err1.to_string().contains("--compact-stream-timeout-secs"),
             "unexpected compact deadline error: {err1}"
         );
-        assert!(
-            t0.elapsed() < std::time::Duration::from_millis(180),
-            "compact deadline must not retry 3x: elapsed={:?}",
-            t0.elapsed()
+        let block_range_after = block_range_calls.load(Ordering::Relaxed);
+        let block_range_attempts = block_range_after
+            .checked_sub(block_range_before)
+            .expect("block_range_calls counter must not decrease");
+        assert_eq!(
+            block_range_attempts, 1,
+            "compact deadline must not retry: expected 1 GetBlockRange attempt, observed {block_range_attempts} (before={block_range_before}, after={block_range_after})"
         );
         s1.abort();
 
         // 2. Per-address transparent stream deadline fires and names --taddr-stream-timeout-secs.
         let mut mock_taddr = ScriptedTaddrMock::new(5);
         mock_taddr.taddr_delay_ms = 200;
+        let taddr_txs_calls = Arc::clone(&mock_taddr.get_taddr_txs_calls);
+        let taddr_txids_calls = Arc::clone(&mock_taddr.get_taddr_txids_calls);
         let (ep2, s2) = spawn_scripted_mock(mock_taddr).await;
         let mut store2 = AuditStore::open_in_memory().expect("open store2");
         let (mut c2, tip2, init2) = connect_and_validate_zaino(&ep2, CliNetwork::Regtest, 1, false)
             .await
             .expect("connect2");
-        let t1 = Instant::now();
+        let taddr_txs_before = taddr_txs_calls.load(Ordering::Relaxed);
+        let taddr_txids_before = taddr_txids_calls.load(Ordering::Relaxed);
         let err2 = super::scan_zaino_with_options(
             &mut store2,
             &mut c2,
@@ -9764,10 +9777,21 @@ mod tests {
             err2.to_string().contains("--taddr-stream-timeout-secs"),
             "unexpected taddr deadline error: {err2}"
         );
-        assert!(
-            t1.elapsed() < std::time::Duration::from_millis(180),
-            "taddr deadline must not retry 3x: elapsed={:?}",
-            t1.elapsed()
+        let taddr_txs_after = taddr_txs_calls.load(Ordering::Relaxed);
+        let taddr_txs_attempts = taddr_txs_after
+            .checked_sub(taddr_txs_before)
+            .expect("get_taddr_txs_calls counter must not decrease");
+        let taddr_txids_after = taddr_txids_calls.load(Ordering::Relaxed);
+        let taddr_txids_attempts = taddr_txids_after
+            .checked_sub(taddr_txids_before)
+            .expect("get_taddr_txids_calls counter must not decrease");
+        assert_eq!(
+            taddr_txs_attempts, 1,
+            "taddr deadline must not retry: expected 1 GetTaddressTransactions attempt, observed {taddr_txs_attempts} (before={taddr_txs_before}, after={taddr_txs_after}, txids_attempts={taddr_txids_attempts})"
+        );
+        assert_eq!(
+            taddr_txids_attempts, 0,
+            "taddr deadline must not trigger GetTaddressTxids fallback: expected 0 attempts, observed {taddr_txids_attempts} (before={taddr_txids_before}, after={taddr_txids_after}, txs_attempts={taddr_txs_attempts})"
         );
         s2.abort();
     }
