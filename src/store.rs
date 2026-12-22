@@ -173,6 +173,13 @@ pub(crate) fn compute_effective_transparent_gap_limit(
     Ok(effective_min)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredPrevHashOverrideSummary {
+    pub used: bool,
+    pub affected_scan_runs: usize,
+    pub missing_prev_hash_blocks: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportSnapshot {
     pub coverage_tip_run: StoredScanRun,
@@ -182,6 +189,7 @@ pub struct ReportSnapshot {
     pub coverage: ScanCoverage,
     pub network_state: NetworkState,
     pub end_block_hash: String,
+    pub missing_prev_hash_override: Option<StoredPrevHashOverrideSummary>,
 }
 
 #[derive(Debug)]
@@ -238,6 +246,11 @@ pub enum StoreError {
         run_id: i64,
         start_height: u64,
         end_height: u64,
+    },
+    CorruptScanRunMetadata {
+        network: String,
+        run_id: i64,
+        detail: String,
     },
     IntegerOverflow(String),
     TimeError,
@@ -373,6 +386,16 @@ impl fmt::Display for StoreError {
                 write!(
                     f,
                     "corrupt scan run coverage on {network} in scan_runs row {run_id}: start_height ({start_height}), end_height ({end_height})"
+                )
+            }
+            StoreError::CorruptScanRunMetadata {
+                network,
+                run_id,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "corrupt scan run metadata on {network} in scan_runs row {run_id}: {detail}"
                 )
             }
             StoreError::IntegerOverflow(field) => {
@@ -617,7 +640,9 @@ impl AuditStore {
                 detected_count INTEGER NOT NULL,
                 newly_inserted INTEGER NOT NULL,
                 already_recorded INTEGER NOT NULL,
-                scanned_at_unix INTEGER NOT NULL
+                scanned_at_unix INTEGER NOT NULL,
+                allow_missing_prev_hash INTEGER,
+                missing_prev_hash_blocks INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS donations (
@@ -653,7 +678,45 @@ impl AuditStore {
             ",
         )?;
         self.migrate_scan_runs_end_block_hash()?;
+        self.migrate_scan_runs_prev_hash_override()?;
         self.migrate_donations_memo_columns()?;
+        Ok(())
+    }
+
+    /// Safely migrates existing databases created before `allow_missing_prev_hash` and
+    /// `missing_prev_hash_blocks` were introduced. Existing rows remain `NULL` ("not recorded").
+    fn migrate_scan_runs_prev_hash_override(&mut self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(scan_runs)")?;
+        let mut rows = stmt.query([])?;
+        let mut has_allow_col = false;
+        let mut has_blocks_col = false;
+        while let Some(row) = rows.next()? {
+            let col_name: String = row.get(1)?;
+            if col_name == "allow_missing_prev_hash" {
+                has_allow_col = true;
+            } else if col_name == "missing_prev_hash_blocks" {
+                has_blocks_col = true;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        if !has_allow_col || !has_blocks_col {
+            let tx = self.conn.transaction()?;
+            if !has_allow_col {
+                tx.execute(
+                    "ALTER TABLE scan_runs ADD COLUMN allow_missing_prev_hash INTEGER",
+                    [],
+                )?;
+            }
+            if !has_blocks_col {
+                tx.execute(
+                    "ALTER TABLE scan_runs ADD COLUMN missing_prev_hash_blocks INTEGER",
+                    [],
+                )?;
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -782,6 +845,7 @@ impl AuditStore {
     /// (`Some(chunk_end + 1)` for intermediate reorg recovery chunks, `None` once recovery completes
     /// or during normal scans).
     /// Rejects invalid height ranges (`start_height > end_height`).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_scan_run_with_recovery_state(
         &mut self,
@@ -796,6 +860,56 @@ impl AuditStore {
         max_used_transparent_index: Option<u32>,
         next_pending_rollback_height: Option<u64>,
     ) -> Result<PersistCounts, StoreError> {
+        self.record_scan_run_with_prev_hash_state(
+            network,
+            endpoint,
+            start_height,
+            end_height,
+            end_block_hash,
+            transparent_gap_limit,
+            payments,
+            block_checkpoints,
+            max_used_transparent_index,
+            next_pending_rollback_height,
+            Some((false, 0)),
+        )
+    }
+
+    /// Persists a scan chunk atomically along with its anchor checkpoints, optional transparent
+    /// high-water index, `next_pending_rollback_height`, and optional `--allow-missing-prev-hash`
+    /// override state (`None` stores SQL `NULL` meaning "not recorded", e.g., legacy simulation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scan_run_with_prev_hash_state(
+        &mut self,
+        network: &str,
+        endpoint: &str,
+        start_height: u64,
+        end_height: u64,
+        end_block_hash: &str,
+        transparent_gap_limit: u32,
+        payments: &[DetectedPayment],
+        block_checkpoints: &[(u64, String)],
+        max_used_transparent_index: Option<u32>,
+        next_pending_rollback_height: Option<u64>,
+        prev_hash_override: Option<(bool, u64)>,
+    ) -> Result<PersistCounts, StoreError> {
+        let (allow_missing_col, missing_blocks_col) = match prev_hash_override {
+            Some((used, missing_blocks)) => {
+                if !used && missing_blocks > 0 {
+                    return Err(StoreError::CorruptScanRunMetadata {
+                        network: network.to_string(),
+                        run_id: 0,
+                        detail: "missing_prev_hash_blocks must be 0 when allow_missing_prev_hash is false"
+                            .to_string(),
+                    });
+                }
+                (
+                    Some(i64::from(used)),
+                    Some(u64_to_i64(missing_blocks, "missing_prev_hash_blocks")?),
+                )
+            }
+            None => (None, None),
+        };
         if start_height == 0 {
             return Err(StoreError::InvalidBlockHeight(0));
         }
@@ -882,8 +996,10 @@ impl AuditStore {
                 detected_count,
                 newly_inserted,
                 already_recorded,
-                scanned_at_unix
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8)",
+                scanned_at_unix,
+                allow_missing_prev_hash,
+                missing_prev_hash_blocks
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9, ?10)",
             params![
                 network,
                 endpoint,
@@ -893,6 +1009,8 @@ impl AuditStore {
                 i64::from(transparent_gap_limit),
                 detected_count_i64,
                 now_unix,
+                allow_missing_col,
+                missing_blocks_col,
             ],
         )?;
         let run_id = tx.last_insert_rowid();
@@ -1805,6 +1923,102 @@ impl AuditStore {
             resolve_unique_block_hash_in_tx(&tx, &target_network, cum_end, has_checkpoints)?
                 .unwrap_or_default();
 
+        let (has_allow_col, has_blocks_col) = {
+            let mut stmt = tx.prepare("PRAGMA table_info(scan_runs)")?;
+            let mut rows = stmt.query([])?;
+            let mut allow_col = false;
+            let mut blocks_col = false;
+            while let Some(row) = rows.next()? {
+                let col_name: String = row.get(1)?;
+                if col_name == "allow_missing_prev_hash" {
+                    allow_col = true;
+                } else if col_name == "missing_prev_hash_blocks" {
+                    blocks_col = true;
+                }
+            }
+            (allow_col, blocks_col)
+        };
+
+        let missing_prev_hash_override = if has_allow_col && has_blocks_col {
+            let mut stmt = tx.prepare(
+                "SELECT id, allow_missing_prev_hash, missing_prev_hash_blocks
+                 FROM scan_runs
+                 WHERE network = ?1",
+            )?;
+            let mut rows = stmt.query(params![target_network])?;
+            let mut override_used_runs = 0usize;
+            let mut unrecorded_runs = 0usize;
+            let mut total_missing_blocks = 0u64;
+            while let Some(row) = rows.next()? {
+                let run_id: i64 = row.get(0)?;
+                let flag_opt: Option<i64> = row.get(1)?;
+                let blocks_opt: Option<i64> = row.get(2)?;
+                match (flag_opt, blocks_opt) {
+                    (None, None) => {
+                        unrecorded_runs = unrecorded_runs
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::IntegerOverflow("unrecorded_runs".into()))?;
+                    }
+                    (Some(flag), Some(blocks_i64)) => {
+                        if flag != 0 && flag != 1 {
+                            return Err(StoreError::CorruptScanRunMetadata {
+                                network: target_network,
+                                run_id,
+                                detail: format!(
+                                    "invalid allow_missing_prev_hash flag {flag} (expected 0, 1, or NULL)"
+                                ),
+                            });
+                        }
+                        let blocks = i64_to_u64(blocks_i64, "missing_prev_hash_blocks")?;
+                        if flag == 0 && blocks > 0 {
+                            return Err(StoreError::CorruptScanRunMetadata {
+                                network: target_network,
+                                run_id,
+                                detail: format!(
+                                    "missing_prev_hash_blocks is {blocks} while allow_missing_prev_hash is 0"
+                                ),
+                            });
+                        }
+                        if flag == 1 {
+                            override_used_runs =
+                                override_used_runs.checked_add(1).ok_or_else(|| {
+                                    StoreError::IntegerOverflow("override_used_runs".into())
+                                })?;
+                            total_missing_blocks =
+                                total_missing_blocks.checked_add(blocks).ok_or_else(|| {
+                                    StoreError::IntegerOverflow("missing_prev_hash_blocks".into())
+                                })?;
+                        }
+                    }
+                    _ => {
+                        return Err(StoreError::CorruptScanRunMetadata {
+                            network: target_network,
+                            run_id,
+                            detail: "allow_missing_prev_hash and missing_prev_hash_blocks must both be NULL or both be non-NULL".to_string(),
+                        });
+                    }
+                }
+            }
+            if override_used_runs > 0 {
+                Some(StoredPrevHashOverrideSummary {
+                    used: true,
+                    affected_scan_runs: override_used_runs,
+                    missing_prev_hash_blocks: total_missing_blocks,
+                })
+            } else if unrecorded_runs == 0 {
+                Some(StoredPrevHashOverrideSummary {
+                    used: false,
+                    affected_scan_runs: 0,
+                    missing_prev_hash_blocks: 0,
+                })
+            } else {
+                // Legacy unrecorded runs exist and none recorded override=true: cannot prove unused.
+                None
+            }
+        } else {
+            None
+        };
+
         Ok(Some(ReportSnapshot {
             coverage_tip_run,
             effective_transparent_gap_limit,
@@ -1813,6 +2027,7 @@ impl AuditStore {
             coverage,
             network_state,
             end_block_hash,
+            missing_prev_hash_override,
         }))
     }
 
