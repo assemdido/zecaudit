@@ -575,7 +575,7 @@ fn vector_deterministic_nu7_nu8_classification_and_scan_json_formatting() {
     }
 
     // Verify deterministic summary totals and scan JSON serialization (zero timestamps/randomness).
-    let summary = summarize_payments(&payments);
+    let summary = summarize_payments(&payments).expect("summarize payments");
     assert_eq!(summary.transparent.count, 2);
     assert_eq!(summary.transparent.total_zec, "0.75000000");
     assert_eq!(summary.sapling.count, 0);
@@ -600,7 +600,6 @@ fn vector_deterministic_nu7_nu8_classification_and_scan_json_formatting() {
         fetch_memos: false,
         reorg_detected: false,
         reorg_rollback_height: None,
-        payments,
         summary,
         block_checkpoints: Vec::new(),
         max_used_transparent_index: None,
@@ -610,7 +609,7 @@ fn vector_deterministic_nu7_nu8_classification_and_scan_json_formatting() {
     assert_eq!(parsed["start_height"], MAINNET_NU7_HEIGHT);
     assert_eq!(parsed["end_height"], MAINNET_NU8_HEIGHT);
     assert_eq!(parsed["summary"]["total"]["total_zec"], "3.75000000");
-    assert_eq!(parsed["payments"][0]["block_height"], MAINNET_NU7_HEIGHT);
-    assert_eq!(parsed["payments"][3]["block_height"], MAINNET_NU8_HEIGHT);
-    assert_eq!(parsed["payments"][3]["pool"], "ironwood");
+    assert_eq!(parsed["summary"]["ironwood"]["count"], 1);
+    assert_eq!(parsed["summary"]["ironwood"]["total_zec"], "2.00000000");
+    assert!(parsed.get("payments").is_none());
 }
