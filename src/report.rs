@@ -938,19 +938,45 @@ fn check_key_parent_dir_mode(dir_display: &Path, mode: u32) -> Result<Option<Str
     Ok(None)
 }
 
-/// Validates the deepest existing directory for a signing key path without creating directories.
-/// Refuses world-writable non-sticky directories on Unix. When the full parent already exists and
-/// is world-writable with the sticky bit, returns a warning message; when the key will live inside
-/// a newly created private (0700) subdirectory beneath a sticky ancestor (such as `/tmp`), no
-/// warning is emitted.
+/// Validates ALL existing ancestor directories for a signing key path without creating directories.
+/// Refuses any world-writable non-sticky directory (`0o0777`) anywhere above the key file on Unix.
+/// When the full parent already exists and is world-writable with the sticky bit (`0o1777`), returns
+/// a warning message; when the key lives inside a private (`0o0700`) subdirectory beneath a sticky
+/// ancestor (such as `/tmp`), no warning is emitted.
 fn check_key_parent_dir_before_access(key_file: &Path) -> Result<Option<String>, ReportError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let parent = normalized_parent_dir(key_file);
-        let mut cur = parent.to_path_buf();
+        let full_parent = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|_| ReportError::KeyIoFailed)?
+                .join(parent)
+        };
+
+        let mut cur = PathBuf::new();
         let mut missing_child = false;
-        loop {
+        let mut last_existing: Option<(PathBuf, u32)> = None;
+
+        for comp in full_parent.components() {
+            match comp {
+                Component::Prefix(p) => {
+                    cur.push(p.as_os_str());
+                    continue;
+                }
+                Component::RootDir => {
+                    cur.push(comp.as_os_str());
+                }
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    cur.push("..");
+                }
+                Component::Normal(name) => {
+                    cur.push(name);
+                }
+            }
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
@@ -963,26 +989,26 @@ fn check_key_parent_dir_before_access(key_file: &Path) -> Result<Option<String>,
                     if is_world_writable_non_sticky(mode) {
                         return Err(ReportError::InsecureKeyDirectory(cur.display().to_string()));
                     }
-                    if !missing_child && is_world_writable_sticky(mode) {
-                        return Ok(Some(format!(
-                            "warning: Ed25519 signing key directory '{}' is world-writable with the sticky bit set; store signing keys in a private directory (0700) instead",
-                            cur.display()
-                        )));
-                    }
-                    return Ok(None);
+                    last_existing = Some((cur.clone(), mode));
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     missing_child = true;
-                    match cur.parent() {
-                        Some(p) if !p.as_os_str().is_empty() && p != cur => {
-                            cur = p.to_path_buf();
-                        }
-                        _ => return Ok(None),
-                    }
+                    break;
                 }
                 Err(_) => return Err(ReportError::KeyIoFailed),
             }
         }
+
+        if !missing_child
+            && let Some((dir_path, mode)) = last_existing
+            && is_world_writable_sticky(mode)
+        {
+            return Ok(Some(format!(
+                "warning: Ed25519 signing key directory '{}' is world-writable with the sticky bit set; store signing keys in a private directory (0700) instead",
+                dir_path.display()
+            )));
+        }
+        Ok(None)
     }
     #[cfg(not(unix))]
     {
@@ -1267,13 +1293,29 @@ mod dirfd_ops {
         }
     }
 
-    pub(super) fn open_dir_nofollow_walk(path: &Path) -> Result<File, ReportError> {
+    pub(super) fn open_dir_nofollow_walk_with_policy(
+        path: &Path,
+        enforce_key_dir_policy: bool,
+    ) -> Result<File, ReportError> {
+        use std::os::unix::fs::PermissionsExt;
+
         let mut cur = open_base_dir(path.is_absolute()).map_err(|_| ReportError::KeyIoFailed)?;
         let mut display = if path.is_absolute() {
             std::path::PathBuf::from("/")
         } else {
             std::path::PathBuf::new()
         };
+        if enforce_key_dir_policy {
+            let meta = cur.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+            if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                let err_path = if display.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    display.display().to_string()
+                };
+                return Err(ReportError::InsecureKeyDirectory(err_path));
+            }
+        }
         for comp in path.components() {
             match comp {
                 Component::RootDir | Component::CurDir | Component::Prefix(_) => continue,
@@ -1298,8 +1340,20 @@ mod dirfd_ops {
                     })?;
                 }
             }
+            if enforce_key_dir_policy {
+                let meta = cur.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+                if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                    return Err(ReportError::InsecureKeyDirectory(
+                        display.display().to_string(),
+                    ));
+                }
+            }
         }
         Ok(cur)
+    }
+
+    pub(super) fn open_dir_nofollow_walk(path: &Path) -> Result<File, ReportError> {
+        open_dir_nofollow_walk_with_policy(path, false)
     }
 
     pub(super) fn ensure_private_parent_dir_anchored<F>(
@@ -1308,7 +1362,7 @@ mod dirfd_ops {
         enforce_key_dir_policy: bool,
     ) -> Result<File, ReportError>
     where
-        F: FnMut(&Path) -> io::Result<()>,
+        F: FnMut(&File) -> io::Result<()>,
     {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1318,6 +1372,17 @@ mod dirfd_ops {
         } else {
             std::path::PathBuf::new()
         };
+        if enforce_key_dir_policy {
+            let meta = cur.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+            if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                let err_path = if display.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    display.display().to_string()
+                };
+                return Err(ReportError::InsecureKeyDirectory(err_path));
+            }
+        }
         let mut created: Vec<(File, Vec<u8>)> = Vec::new();
         let mut creating = false;
 
@@ -1343,6 +1408,14 @@ mod dirfd_ops {
             if !creating {
                 match open_dir_nofollow_at_bytes(&cur, &comp_bytes) {
                     Ok(next) => {
+                        if enforce_key_dir_policy {
+                            let meta = next.metadata().map_err(|_| ReportError::KeyIoFailed)?;
+                            if super::is_world_writable_non_sticky(meta.permissions().mode()) {
+                                return Err(ReportError::InsecureKeyDirectory(
+                                    display.display().to_string(),
+                                ));
+                            }
+                        }
                         cur = next;
                         continue;
                     }
@@ -1389,7 +1462,7 @@ mod dirfd_ops {
                             });
                         }
                     };
-                    if set_dir_mode(&display).is_err()
+                    if set_dir_mode(&next).is_err()
                         || next
                             .set_permissions(std::fs::Permissions::from_mode(0o700))
                             .is_err()
@@ -1418,7 +1491,7 @@ mod dirfd_ops {
                             });
                         }
                     };
-                    if set_dir_mode(&display).is_err()
+                    if set_dir_mode(&next).is_err()
                         || next
                             .set_permissions(std::fs::Permissions::from_mode(0o700))
                             .is_err()
@@ -1467,9 +1540,14 @@ fn fsync_dir(_dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn apply_dir_mode_0700(dir: &Path) -> std::io::Result<()> {
+type DirModeTarget = File;
+#[cfg(not(unix))]
+type DirModeTarget = Path;
+
+#[cfg(unix)]
+fn apply_dir_mode_0700(dir: &File) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    dir.set_permissions(fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(not(unix))]
@@ -1506,7 +1584,7 @@ fn ensure_private_parent_dir_with_hook<F>(
     mut set_dir_mode: F,
 ) -> Result<(), ReportError>
 where
-    F: FnMut(&Path) -> std::io::Result<()>,
+    F: FnMut(&DirModeTarget) -> std::io::Result<()>,
 {
     if parent.as_os_str().is_empty() || parent == Path::new(".") {
         return Ok(());
@@ -1548,7 +1626,11 @@ where
         match builder.create(&dir) {
             Ok(()) => {
                 created_dirs.push(dir.clone());
-                if set_dir_mode(&dir).is_err() {
+                #[cfg(unix)]
+                let mode_res = File::open(&dir).and_then(|f| set_dir_mode(&f));
+                #[cfg(not(unix))]
+                let mode_res = set_dir_mode(&dir);
+                if mode_res.is_err() {
                     for created in created_dirs.into_iter().rev() {
                         let _ = fs::remove_dir(&created);
                     }
@@ -1569,9 +1651,11 @@ where
                 if !meta.is_dir() {
                     return Err(ReportError::KeyIoFailed);
                 }
-                // Re-impose 0700 on a newly created directory created concurrently during the race
-                // so a retry or racing creator cannot proceed with permissive permissions.
-                set_dir_mode(&dir).map_err(|_| ReportError::KeyPermissionFailed)?;
+                #[cfg(unix)]
+                let mode_res = File::open(&dir).and_then(|f| set_dir_mode(&f));
+                #[cfg(not(unix))]
+                let mode_res = set_dir_mode(&dir);
+                mode_res.map_err(|_| ReportError::KeyPermissionFailed)?;
             }
             Err(_) => {
                 for created in created_dirs.into_iter().rev() {
@@ -1658,7 +1742,7 @@ fn write_signing_key_atomic_with_hooks<FD, FF>(
     mut set_file_mode: FF,
 ) -> Result<(bool, Vec<String>), ReportError>
 where
-    FD: FnMut(&Path) -> std::io::Result<()>,
+    FD: FnMut(&DirModeTarget) -> std::io::Result<()>,
     FF: FnMut(&File) -> std::io::Result<()>,
 {
     reject_symlinked_path_and_parents(key_file)?;
@@ -1858,7 +1942,7 @@ fn read_secret_file_bounded_with_warnings(
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or(ReportError::KeyIoFailed)?;
-        let parent_dir = match dirfd_ops::open_dir_nofollow_walk(parent) {
+        let parent_dir = match dirfd_ops::open_dir_nofollow_walk_with_policy(parent, true) {
             Ok(d) => d,
             Err(ReportError::KeyIoFailed) => match fs::symlink_metadata(path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -10955,6 +11039,16 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        let ro_err = AuditStore::open_read_only(&old_db)
+            .err()
+            .expect("unmigrated pre-1.1.0 DB must be rejected in read-only mode");
+        assert!(
+            matches!(&ro_err, StoreError::InvalidSchema(msg) if msg.contains("open the database read-write first to migrate")),
+            "unexpected error: {ro_err}"
+        );
+        // After read-write migration, read-only open succeeds and preserves unrecorded=None.
+        let rw_old = AuditStore::open(&old_db).expect("migrate old_db read-write");
+        drop(rw_old);
         let ro_old = AuditStore::open_read_only(&old_db).unwrap();
         let (r_old, _) = build_signed_report(&ro_old, &sk, false, None, 1, None).unwrap();
         assert_eq!(r_old.metadata.missing_prev_hash_override, None);
@@ -12065,6 +12159,33 @@ mod tests {
             "private 0700 child under sticky dir must not warn: {:?}",
             init_child.warnings
         );
+
+        // 4. Private 0700 subdirectory inside a 0777 non-sticky ancestor MUST be refused on create and read.
+        let nested_priv_under_ww = ww_dir.join("priv_under_0777");
+        fs::create_dir_all(&nested_priv_under_ww).unwrap();
+        fs::set_permissions(&nested_priv_under_ww, fs::Permissions::from_mode(0o0700)).unwrap();
+        let nested_key = nested_priv_under_ww.join("signing.key");
+        assert!(matches!(
+            init_signing_key(&nested_key).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(matches!(
+            export_reports(&db_path, &nested_key, &out_dir, false, None, 1, None, true).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        // Seed a key while ancestor is temporarily 0700, then restore ancestor to 0777 and verify read refuses.
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o0700)).unwrap();
+        init_signing_key(&nested_key).expect("init while ancestor is 0700");
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o0777)).unwrap();
+        assert!(matches!(
+            load_existing_signing_key(&nested_key).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(matches!(
+            export_public_key(&nested_key, &dir.join("pub_nested.hex")).err(),
+            Some(ReportError::InsecureKeyDirectory(_))
+        ));
+        assert!(!dir.join("pub_nested.hex").exists());
 
         let _ = fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o755));
         let _ = fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o755));

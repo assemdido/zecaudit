@@ -645,7 +645,19 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
             memo_text TEXT,
             first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
             UNIQUE(network, txid, pool, output_index)
-        );",
+        );
+        CREATE TABLE network_state (
+            network TEXT PRIMARY KEY,
+            pending_rollback_height INTEGER,
+            max_used_transparent_index INTEGER
+        );
+        CREATE TABLE block_checkpoints (
+            network TEXT NOT NULL,
+            height INTEGER NOT NULL,
+            block_hash TEXT NOT NULL,
+            PRIMARY KEY (network, height)
+        );
+        PRAGMA user_version = 5;",
     )
     .expect("create schema");
     conn.execute(
@@ -797,7 +809,19 @@ fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
             memo_text TEXT,
             first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
             UNIQUE(network, txid, pool, output_index)
-        );",
+        );
+        CREATE TABLE network_state (
+            network TEXT PRIMARY KEY,
+            pending_rollback_height INTEGER,
+            max_used_transparent_index INTEGER
+        );
+        CREATE TABLE block_checkpoints (
+            network TEXT NOT NULL,
+            height INTEGER NOT NULL,
+            block_hash TEXT NOT NULL,
+            PRIMARY KEY (network, height)
+        );
+        PRAGMA user_version = 5;",
     )
     .expect("create schema");
     conn.execute(
