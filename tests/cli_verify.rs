@@ -597,3 +597,297 @@ fn issue15_cli_binary_rejects_conflicting_csv_and_json_only() {
     assert!(stderr.contains("--csv"));
     assert!(stderr.contains("--json-only"));
 }
+
+#[test]
+fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
+    let dir = TempDirGuard::new("issue11_14_cli");
+    let db_path = dir.path().join("audit.db");
+    let key_path = dir.path().join("keys").join("signing.key");
+    let out_dir = dir.path().join("bundle");
+
+    // Seed a minimal valid SQLite DB with one scan run.
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+    conn.execute_batch(
+        "CREATE TABLE scan_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            network TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            start_height INTEGER NOT NULL,
+            end_height INTEGER NOT NULL,
+            end_block_hash TEXT NOT NULL DEFAULT '',
+            transparent_gap_limit INTEGER NOT NULL,
+            detected_count INTEGER NOT NULL,
+            newly_inserted INTEGER NOT NULL,
+            already_recorded INTEGER NOT NULL,
+            scanned_at_unix INTEGER NOT NULL,
+            allow_missing_prev_hash INTEGER,
+            missing_prev_hash_blocks INTEGER
+        );
+        CREATE TABLE donations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            network TEXT NOT NULL,
+            txid TEXT NOT NULL,
+            pool TEXT NOT NULL,
+            output_index INTEGER NOT NULL,
+            amount_zat INTEGER NOT NULL,
+            block_height INTEGER NOT NULL,
+            detected INTEGER NOT NULL,
+            sender_identified INTEGER NOT NULL,
+            classification TEXT NOT NULL,
+            limitations TEXT NOT NULL,
+            memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+            memo_text TEXT,
+            first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+            UNIQUE(network, txid, pool, output_index)
+        );",
+    )
+    .expect("create schema");
+    conn.execute(
+        "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks)
+         VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, ?1, 20, 0, 0, 0, 1700000000, 1, 2)",
+        rusqlite::params!["aa".repeat(32)],
+    )
+    .expect("insert scan run");
+    drop(conn);
+
+    // 1. export-report without key and without --generate-signing-key fails closed.
+    let missing_key = Command::new(BIN)
+        .args([
+            "export-report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--key-file",
+            key_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run export-report missing key");
+    assert_eq!(missing_key.status.code(), Some(1));
+    let mk_err = String::from_utf8_lossy(&missing_key.stderr);
+    assert!(mk_err.contains("init-signing-key"), "{mk_err}");
+    assert!(mk_err.contains("--generate-signing-key"), "{mk_err}");
+    assert!(!key_path.exists());
+    assert!(!out_dir.exists());
+
+    // 2. init-signing-key creates key and outputs public metadata (never secret).
+    let init_out = Command::new(BIN)
+        .args(["init-signing-key", "--key-file", key_path.to_str().unwrap()])
+        .output()
+        .expect("run init-signing-key");
+    assert_eq!(init_out.status.code(), Some(0));
+    let init_json: serde_json::Value =
+        serde_json::from_slice(&init_out.stdout).expect("parse init-signing-key json");
+    let pub_hex = init_json["public_key_hex"].as_str().unwrap().to_string();
+    let priv_hex = fs::read_to_string(&key_path).unwrap().trim().to_string();
+    assert!(!String::from_utf8_lossy(&init_out.stdout).contains(&priv_hex));
+
+    // 3. export-report succeeds with schema 1.1.0 and signed missing_prev_hash_override.
+    let exp_out = Command::new(BIN)
+        .args([
+            "export-report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--key-file",
+            key_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run export-report with existing key");
+    assert_eq!(
+        exp_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let json_path = out_dir.join("audit_report.json");
+    let pdf_path = out_dir.join("audit_report.pdf");
+    let report_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(report_val["metadata"]["report_schema_version"], "1.1.0");
+    assert_eq!(
+        report_val["metadata"]["missing_prev_hash_override"]["used"],
+        true
+    );
+    assert_eq!(
+        report_val["metadata"]["missing_prev_hash_override"]["missing_prev_hash_blocks"],
+        2
+    );
+
+    // 4. verify-report passes on intact 1.1.0 bundle (exit 0).
+    let ok_verify = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run verify-report on valid 1.1.0 bundle");
+    assert_eq!(ok_verify.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&ok_verify.stdout).trim(), "VALID");
+
+    // 5. Tampering with sibling audit_report.pdf fails verify-report (exit 1).
+    let mut pdf_bytes = fs::read(&pdf_path).unwrap();
+    pdf_bytes.push(b'\n');
+    fs::write(&pdf_path, &pdf_bytes).unwrap();
+    let bad_pdf = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run verify-report with tampered pdf");
+    assert_eq!(bad_pdf.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_pdf.stderr).contains("PDF digest mismatch"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_pdf.stderr)
+    );
+}
+
+#[test]
+fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
+    let dir = TempDirGuard::new("issue14_cli_pdf_warnings");
+    let db_path = dir.path().join("audit.db");
+    let key_path = dir.path().join("keys").join("signing.key");
+    let out_dir = dir.path().join("bundle");
+
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite db");
+    conn.execute_batch(
+        "CREATE TABLE scan_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            network TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            start_height INTEGER NOT NULL,
+            end_height INTEGER NOT NULL,
+            end_block_hash TEXT NOT NULL DEFAULT '',
+            transparent_gap_limit INTEGER NOT NULL,
+            detected_count INTEGER NOT NULL,
+            newly_inserted INTEGER NOT NULL,
+            already_recorded INTEGER NOT NULL,
+            scanned_at_unix INTEGER NOT NULL,
+            allow_missing_prev_hash INTEGER,
+            missing_prev_hash_blocks INTEGER
+        );
+        CREATE TABLE donations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            network TEXT NOT NULL,
+            txid TEXT NOT NULL,
+            pool TEXT NOT NULL,
+            output_index INTEGER NOT NULL,
+            amount_zat INTEGER NOT NULL,
+            block_height INTEGER NOT NULL,
+            detected INTEGER NOT NULL,
+            sender_identified INTEGER NOT NULL,
+            classification TEXT NOT NULL,
+            limitations TEXT NOT NULL,
+            memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+            memo_text TEXT,
+            first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+            UNIQUE(network, txid, pool, output_index)
+        );",
+    )
+    .expect("create schema");
+    conn.execute(
+        "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks)
+         VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, ?1, 20, 0, 0, 0, 1700000000, 0, 0)",
+        rusqlite::params!["aa".repeat(32)],
+    )
+    .expect("insert scan run");
+    drop(conn);
+
+    let init_out = Command::new(BIN)
+        .args(["init-signing-key", "--key-file", key_path.to_str().unwrap()])
+        .output()
+        .expect("run init-signing-key");
+    assert_eq!(init_out.status.code(), Some(0));
+    let init_json: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    let pub_hex = init_json["public_key_hex"].as_str().unwrap().to_string();
+
+    let exp_out = Command::new(BIN)
+        .args([
+            "export-report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--key-file",
+            key_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run export-report");
+    assert_eq!(exp_out.status.code(), Some(0));
+    let json_path = out_dir.join("audit_report.json");
+    let pdf_path = out_dir.join("audit_report.pdf");
+    let saved_pdf = fs::read(&pdf_path).unwrap();
+
+    // Case (a): missing sibling PDF for 1.1.0 report emits loud stderr warning.
+    fs::remove_file(&pdf_path).unwrap();
+    let miss = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("verify-report missing pdf");
+    assert_eq!(miss.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&miss.stdout).trim(), "VALID");
+    let miss_err = String::from_utf8_lossy(&miss.stderr);
+    assert!(miss_err.contains("NOT verified"), "stderr: {miss_err}");
+    assert!(miss_err.contains("audit_report.pdf"), "stderr: {miss_err}");
+
+    // Case (b): --json-only while sibling PDF IS present emits explicit stale/tampered warning.
+    fs::write(&pdf_path, &saved_pdf).unwrap();
+    let json_only = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--json-only",
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("verify-report --json-only with present pdf");
+    assert_eq!(json_only.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&json_only.stdout).trim(), "VALID");
+    let jo_err = String::from_utf8_lossy(&json_only.stderr);
+    assert!(jo_err.contains("present on disk"), "stderr: {jo_err}");
+    assert!(jo_err.contains("stale or tampered"), "stderr: {jo_err}");
+
+    // Case (c): schema 1.0.0 report with sibling PDF present emits explicit warning.
+    let sk = SigningKey::from_bytes(&[42u8; 32]);
+    let pk100 = hex::encode(sk.verifying_key().to_bytes());
+    let (r100, csv100) = build_modern_fixture(&sk);
+    let d100 = dir.path().join("v100");
+    fs::create_dir_all(&d100).unwrap();
+    let (j100, _) = write_signed_fixture(&d100, &r100, &csv100);
+    fs::write(d100.join("audit_report.pdf"), b"%PDF-1.7\nlegacy\n%%EOF\n").unwrap();
+    let v100 = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            j100.to_str().unwrap(),
+            "--expected-pubkey",
+            &pk100,
+        ])
+        .output()
+        .expect("verify-report 1.0.0 with sibling pdf");
+    assert_eq!(v100.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&v100.stdout).trim(), "VALID");
+    let v100_err = String::from_utf8_lossy(&v100.stderr);
+    assert!(v100_err.contains("schema 1.0.0"), "stderr: {v100_err}");
+    assert!(
+        v100_err.contains("does NOT cryptographically cover"),
+        "stderr: {v100_err}"
+    );
+}

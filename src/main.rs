@@ -15,7 +15,8 @@ use crate::keys::{MAX_GAP_LIMIT, decode_uivk_file, inspect_uivk_file};
 use crate::network::CliNetwork;
 use crate::report::{
     DEFAULT_MIN_CONFIRMATIONS, EXIT_CODE_VALID, EXIT_CODE_VALID_UNPINNED, VerificationResult,
-    VerifyOptions, VerifyVerdict, export_public_key, export_reports, verify_report_file,
+    VerifyOptions, VerifyVerdict, export_public_key, export_reports, init_signing_key,
+    verify_report_file,
 };
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
@@ -100,17 +101,28 @@ enum Commands {
         db: PathBuf,
     },
 
+    /// Generate a new Ed25519 signing keypair explicitly with restrictive permissions on Unix (0600 key, 0700 new parent dirs; Windows inherits ACLs). Requires filesystem hard-link support and fails if key already exists.
+    InitSigningKey {
+        /// Path where the new Ed25519 signing key file will be created.
+        #[arg(long, default_value = ".secrets/signing.key")]
+        key_file: PathBuf,
+    },
+
     /// Export Ed25519-signed English JSON, CSV, and PDF audit reports from local SQLite storage.
     ExportReport {
         /// Path to the local SQLite database produced by 'zecaudit scan'.
         #[arg(long, default_value = "zecaudit.db")]
         db: PathBuf,
 
-        /// Path to the Ed25519 signing key file (auto-generated with chmod 600 if missing).
+        /// Path to the existing Ed25519 signing key file (use 'init-signing-key' or '--generate-signing-key' to create one).
         #[arg(long, default_value = ".secrets/signing.key")]
         key_file: PathBuf,
 
-        /// Output directory where audit_report.json, audit_report.csv, and audit_report.pdf will be written.
+        /// Explicitly generate a new Ed25519 signing key file if --key-file does not exist (refused by default).
+        #[arg(long, default_value_t = false)]
+        generate_signing_key: bool,
+
+        /// Dedicated output directory where audit_report.json, audit_report.csv, and audit_report.pdf will be published (no non-bundle files allowed).
         #[arg(long, default_value = "./reports_out")]
         out_dir: PathBuf,
 
@@ -142,7 +154,7 @@ enum Commands {
         out: PathBuf,
     },
 
-    /// Verify the SHA-256 digest, Ed25519 signature, and CSV integrity of an audit report.
+    /// Verify the SHA-256 digests, Ed25519 signature, CSV integrity, and optional PDF bundle integrity of an audit report.
     VerifyReport {
         /// Path to the signed audit_report.json file.
         #[arg(long)]
@@ -152,7 +164,11 @@ enum Commands {
         #[arg(long, conflicts_with = "json_only")]
         csv: Option<PathBuf>,
 
-        /// Skip companion audit_report.csv verification explicitly (otherwise missing CSV fails verification).
+        /// Optional explicit path to audit_report.pdf (for schema 1.1.0 bundles; sibling audit_report.pdf is also verified automatically whenever present unless --json-only is set).
+        #[arg(long, conflicts_with = "json_only")]
+        pdf: Option<PathBuf>,
+
+        /// Skip companion audit_report.csv and audit_report.pdf verification explicitly (otherwise missing CSV fails verification and present schema 1.1.0 PDF is verified).
         #[arg(long, default_value_t = false, conflicts_with = "csv")]
         json_only: bool,
 
@@ -189,6 +205,7 @@ fn execute_verify_report(
             if let Some(warning) = result.legacy_warning() {
                 stderr_lines.push(warning);
             }
+            stderr_lines.extend(result.pdf_warnings);
             (exit_code, Some(verdict_line), stderr_lines)
         }
         Err(err) => (
@@ -304,9 +321,29 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Commands::InitSigningKey { key_file } => match init_signing_key(&key_file) {
+            Ok(result) => match serde_json::to_string_pretty(&result) {
+                Ok(json) => {
+                    println!("{json}");
+                    for warning in &result.warnings {
+                        eprintln!("{warning}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(_) => {
+                    eprintln!("error: failed to serialize signing key initialization result");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::ExportReport {
             db,
             key_file,
+            generate_signing_key,
             out_dir,
             include_memos,
             issuer,
@@ -320,10 +357,14 @@ async fn main() -> ExitCode {
             issuer.as_deref(),
             min_confirmations,
             network.map(CliNetwork::as_str),
+            generate_signing_key,
         ) {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
                     println!("{json}");
+                    for warning in &result.warnings {
+                        eprintln!("{warning}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(_) => {
@@ -355,11 +396,13 @@ async fn main() -> ExitCode {
         Commands::VerifyReport {
             report,
             csv,
+            pdf,
             json_only,
             expected_pubkey,
         } => {
             let options = VerifyOptions {
                 csv_override: csv.as_deref(),
+                pdf_override: pdf.as_deref(),
                 json_only,
                 expected_pubkey: expected_pubkey.as_deref(),
             };
@@ -692,6 +735,7 @@ mod tests {
             None,
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export reports");
         assert!(export1.signing_key_generated);
@@ -720,6 +764,7 @@ mod tests {
             None,
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            false,
         )
         .expect("re-export reports");
         assert!(!export2.signing_key_generated);
@@ -1254,6 +1299,7 @@ mod tests {
             None,
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export redacted");
         assert!(!exp_redacted.memos_included);
@@ -1300,6 +1346,7 @@ mod tests {
             None,
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            false,
         )
         .expect("export disclosed");
         assert!(exp_disclosed.memos_included);
@@ -1409,6 +1456,7 @@ mod tests {
             Some(issuer_name),
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export with issuer");
         assert_eq!(export_with.issuer.as_deref(), Some(issuer_name));
@@ -1466,6 +1514,7 @@ mod tests {
             None,
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            false,
         )
         .expect("export without issuer");
         assert!(export_without.issuer.is_none());
@@ -1740,6 +1789,7 @@ mod tests {
             Some("Official Issuer"),
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export official report");
 
@@ -1804,6 +1854,7 @@ mod tests {
             Some("Forged Issuer"),
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export forged report");
         assert_ne!(forged.public_key_hex, exported.public_key_hex);
@@ -2162,6 +2213,7 @@ mod tests {
             Some("Gap Test Org"),
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export gap report");
 
@@ -2286,6 +2338,7 @@ mod tests {
             Some("Axes Verification Org"),
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export v0.2.0 report");
 
@@ -2351,6 +2404,8 @@ mod tests {
         let (sk, _) = load_or_generate_signing_key(&key_path).expect("load signing key");
         let mut legacy_report: SignedAuditReport =
             serde_json::from_str(&json_text).expect("parse struct");
+        legacy_report.metadata.report_schema_version =
+            crate::report::REPORT_SCHEMA_VERSION_1_0_0.to_string();
         legacy_report.metadata.tool_version = "0.1.0".to_string();
         legacy_report.metadata.report_id = None;
         legacy_report.metadata.signing_key_fingerprint = None;
@@ -2359,6 +2414,9 @@ mod tests {
         legacy_report.metadata.coverage_complete = None;
         legacy_report.metadata.min_confirmations_applied = None;
         legacy_report.metadata.excluded_unconfirmed_count = None;
+        legacy_report.metadata.pool_coverage = None;
+        legacy_report.metadata.missing_prev_hash_override = None;
+        legacy_report.bundle_manifest = None;
         for p in &mut legacy_report.payments {
             p.confirmations = None;
             p.verification_status = None;
@@ -2462,7 +2520,7 @@ mod tests {
             .expect("record scan");
         drop(store);
 
-        let exported = export_reports(&db_path, &key_path, &out_dir, false, None, 5, None)
+        let exported = export_reports(&db_path, &key_path, &out_dir, false, None, 5, None, true)
             .expect("export min_conf");
         assert_eq!(exported.min_confirmations_applied, 5);
         assert_eq!(exported.excluded_unconfirmed_count, 2);
@@ -2575,6 +2633,7 @@ mod tests {
             Some("MultiPage Audit Org"),
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export 35-donation report");
         assert_eq!(exported.payments_count, 35);
@@ -2678,6 +2737,7 @@ mod tests {
             None,
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export-report must succeed on a 0444 read-only SQLite database");
         assert_eq!(exported.payments_count, 3);
@@ -2824,6 +2884,7 @@ mod tests {
             Some("Threshold Audit Org"),
             5,
             None,
+            true,
         )
         .expect("export report with all payments excluded");
         assert_eq!(exported_filtered.payments_count, 0);
@@ -2871,8 +2932,10 @@ mod tests {
             )
             .expect("record empty scan");
         drop(empty_store);
-        let _ = export_reports(&db_empty, &key_path, &out_empty, false, None, 1, None)
-            .expect("export truly empty report");
+        let _ = export_reports(
+            &db_empty, &key_path, &out_empty, false, None, 1, None, false,
+        )
+        .expect("export truly empty report");
         let empty_pdf =
             String::from_utf8_lossy(&fs::read(out_empty.join("audit_report.pdf")).unwrap())
                 .into_owned();
@@ -2921,6 +2984,7 @@ mod tests {
             Some("Max Supply Treasury"),
             1,
             None,
+            false,
         )
         .expect("export max-supply report");
         let report_huge: SignedAuditReport =
@@ -3456,6 +3520,7 @@ mod tests {
             Some("CLI Verdict Org"),
             DEFAULT_MIN_CONFIRMATIONS,
             None,
+            true,
         )
         .expect("export report");
         export_public_key(&issuer_key, &pub_file).expect("export issuer pubkey");
@@ -3520,6 +3585,15 @@ mod tests {
         let (sk, _) = load_or_generate_signing_key(&issuer_key).expect("load issuer key");
         let mut empty_csv_report: SignedAuditReport =
             serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        empty_csv_report.metadata.report_schema_version =
+            crate::report::REPORT_SCHEMA_VERSION_1_0_0.to_string();
+        empty_csv_report.methodology_and_limitations.cryptographic_integrity =
+            "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.".to_string();
+        empty_csv_report.methodology_and_limitations.data_completeness =
+            "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height). Export fails closed if any stored donation falls outside metadata.scanned_ranges.".to_string();
+        empty_csv_report.metadata.pool_coverage = None;
+        empty_csv_report.metadata.missing_prev_hash_override = None;
+        empty_csv_report.bundle_manifest = None;
         empty_csv_report.csv_sha256 = String::new();
         #[derive(serde::Serialize)]
         struct Payload<'a, M, L, S, P> {

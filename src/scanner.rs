@@ -262,6 +262,8 @@ pub struct ScanSummary {
     pub newly_inserted: usize,
     pub already_recorded: usize,
     pub grpc_requests: u64,
+    pub allow_missing_prev_hash_used: bool,
+    pub missing_prev_hash_blocks: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -647,6 +649,8 @@ pub fn summarize_payments(payments: &[DetectedPayment]) -> ScanSummary {
         newly_inserted: 0,
         already_recorded: 0,
         grpc_requests: 0,
+        allow_missing_prev_hash_used: false,
+        missing_prev_hash_blocks: 0,
     }
 }
 
@@ -1982,6 +1986,7 @@ struct CompactChunkOutcome {
     checkpoints: Vec<(u64, String)>,
     chunk_end_hash: Option<String>,
     newly_seen_outputs: HashSet<(String, DetectedPool, u32)>,
+    missing_prev_hash_blocks: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2265,6 +2270,7 @@ async fn stream_and_process_compact_chunk_with_retry(
                         Ok(Ok(None)) => {
                             validator.finish()?;
                             let missing = validator.missing_prev_hash_blocks();
+                            outcome.missing_prev_hash_blocks = missing;
                             if missing > 0 {
                                 eprintln!(
                                     "warning: --allow-missing-prev-hash accepted {missing} block(s) without prev_hash in chunk {chunk_start}..={chunk_end}; chain-continuity proof across those blocks is weakened"
@@ -2929,6 +2935,7 @@ pub async fn scan_zaino_with_prev_hash_override(
     let mut all_checkpoints: Vec<(u64, String)> = Vec::new();
     let mut total_newly_inserted = 0usize;
     let mut total_already_recorded = 0usize;
+    let mut total_missing_prev_hash_blocks = 0u64;
 
     let mut expected_prev_hash: Option<String> = if effective_start_height > 1 {
         store.stored_block_hash_at(network.as_str(), effective_start_height - 1)?
@@ -2947,6 +2954,7 @@ pub async fn scan_zaino_with_prev_hash_override(
         let mut chunk_memo_targets: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
         let mut chunk_checkpoints: Vec<(u64, String)> = Vec::new();
         let mut stream_end_hash_opt: Option<String> = None;
+        let mut chunk_missing_prev_hash_blocks = 0u64;
 
         if prepared_sapling.is_some() || prepared_orchard.is_some() {
             let outcome = stream_and_process_compact_chunk_with_retry(
@@ -2970,6 +2978,7 @@ pub async fn scan_zaino_with_prev_hash_override(
             chunk_memo_targets = outcome.memo_targets;
             chunk_checkpoints = outcome.checkpoints;
             stream_end_hash_opt = outcome.chunk_end_hash;
+            chunk_missing_prev_hash_blocks = outcome.missing_prev_hash_blocks;
         }
 
         // 2b. Local encrypted memo decryption: fetch each detected tx once with bounded retry,
@@ -3034,7 +3043,7 @@ pub async fn scan_zaino_with_prev_hash_override(
         };
 
         // Atomically commit this chunk's progress and checkpoint to SQLite.
-        let chunk_counts = store.record_scan_run_with_recovery_state(
+        let chunk_counts = store.record_scan_run_with_prev_hash_state(
             network.as_str(),
             endpoint,
             chunk_start,
@@ -3045,9 +3054,17 @@ pub async fn scan_zaino_with_prev_hash_override(
             &chunk_checkpoints,
             persisted_max_tidx,
             next_pending_rollback_height,
+            Some((allow_missing_prev_hash, chunk_missing_prev_hash_blocks)),
         )?;
         total_newly_inserted += chunk_counts.newly_inserted;
         total_already_recorded += chunk_counts.already_recorded;
+        total_missing_prev_hash_blocks = total_missing_prev_hash_blocks
+            .checked_add(chunk_missing_prev_hash_blocks)
+            .ok_or_else(|| ScanError::StreamProtocolViolation {
+                chunk_start,
+                chunk_end,
+                detail: "missing_prev_hash_blocks counter overflow".to_string(),
+            })?;
 
         all_payments.extend(chunk_payments);
         all_checkpoints.extend(chunk_checkpoints);
@@ -3074,6 +3091,8 @@ pub async fn scan_zaino_with_prev_hash_override(
     summary.newly_inserted = total_newly_inserted;
     summary.already_recorded = total_already_recorded;
     summary.grpc_requests = grpc_counter.load(Ordering::Relaxed);
+    summary.allow_missing_prev_hash_used = allow_missing_prev_hash;
+    summary.missing_prev_hash_blocks = total_missing_prev_hash_blocks;
 
     Ok(ScanOutput {
         network: network.as_str(),
@@ -6385,6 +6404,25 @@ mod tests {
         .await
         .expect("first block missing prev_hash must succeed under explicit override");
         assert_eq!(ok_first_override.end_height, tip);
+        assert!(
+            ok_first_override.summary.allow_missing_prev_hash_used,
+            "ScanSummary must record allow_missing_prev_hash_used = true"
+        );
+        assert_eq!(ok_first_override.summary.missing_prev_hash_blocks, 1);
+
+        let snap = fresh_store
+            .load_report_snapshot(Some("regtest"))
+            .expect("load snapshot")
+            .expect("snapshot exists");
+        assert_eq!(
+            snap.missing_prev_hash_override,
+            Some(crate::store::StoredPrevHashOverrideSummary {
+                used: true,
+                affected_scan_runs: 1,
+                missing_prev_hash_blocks: 1,
+                unrecorded_scan_runs: 0,
+            })
+        );
 
         server_handle.abort();
     }

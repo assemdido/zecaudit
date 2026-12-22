@@ -536,6 +536,13 @@
           <div class="file-status" id="status-csv">No file selected</div>
         </div>
 
+        <div class="dropzone" id="drop-pdf">
+          <label class="dropzone-label" for="input-pdf">audit_report.pdf (Optional -- Recommended for schema 1.1.0)</label>
+          <p class="dropzone-hint">Drop audit_report.pdf here or pick from disk. Verified against the signed bundle_manifest in schema 1.1.0 reports.</p>
+          <input id="input-pdf" type="file" accept=".pdf,application/pdf">
+          <div class="file-status" id="status-pdf">No file selected</div>
+        </div>
+
         <div class="dropzone" id="drop-pubkey">
           <label class="dropzone-label" for="input-pubkey-text">Expected Issuer Ed25519 Public Key (Recommended)</label>
           <p class="dropzone-hint">Paste 64-char hex or drop/select an out-of-band pub.hex file to pin the issuer identity.</p>
@@ -550,7 +557,7 @@
       <div class="options-bar">
         <label class="checkbox-label">
           <input id="input-json-only" type="checkbox">
-          <span>Skip CSV verification (JSON-only, equivalent to --json-only)</span>
+          <span>Skip CSV &amp; PDF verification (JSON-only, equivalent to --json-only)</span>
         </label>
         <div class="btn-row">
           <button id="btn-verify" type="button" class="primary">Verify Report</button>
@@ -629,6 +636,16 @@
     var MAX_PUBKEY_FILE_BYTES = 64 * 1024;
     var MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024;
     var MAX_REPORT_CSV_BYTES = 128 * 1024 * 1024;
+    var MAX_REPORT_PDF_BYTES = 128 * 1024 * 1024;
+    var SUPPORTED_REPORT_SCHEMA_VERSIONS = Object.freeze(
+      Object.assign(Object.create(null), { "1.0.0": true, "1.1.0": true })
+    );
+    var VALID_POOL_COVERAGE_STATUSES = new Set([
+      "scanned",
+      "partial",
+      "not_scanned",
+      "not_recorded"
+    ]);
 
     var DISPLAY_STRIP_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
 
@@ -1303,14 +1320,14 @@
     var I64_MIN = -9223372036854775808n;
     var I64_MAX = 9223372036854775807n;
 
-    var VALID_POOLS = { transparent: true, sapling: true, orchard: true, ironwood: true };
-    var VALID_MEMO_STATUSES = {
-      not_fetched: true,
-      empty: true,
-      text: true,
-      binary_or_non_utf8: true,
-      not_applicable: true
-    };
+    var VALID_POOLS = new Set(["transparent", "sapling", "orchard", "ironwood"]);
+    var VALID_MEMO_STATUSES = new Set([
+      "not_fetched",
+      "empty",
+      "text",
+      "binary_or_non_utf8",
+      "not_applicable"
+    ]);
 
     function isPlainObject(v) {
       return v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof JsonInt);
@@ -1420,14 +1437,112 @@
       };
     }
 
+    function validatePoolCoverageEntry(raw, ctx) {
+      assertAllowedKeys(raw, ["status", "scanned_ranges"], ctx);
+      var status = reqString(raw, "status", ctx);
+      if (!VALID_POOL_COVERAGE_STATUSES.has(status)) {
+        throw new Error("Invalid pool_coverage status '" + status + "' in " + ctx);
+      }
+      var ranges = [];
+      if (Object.prototype.hasOwnProperty.call(raw, "scanned_ranges")) {
+        ranges = parseStringArray(raw.scanned_ranges, ctx + ".scanned_ranges");
+      }
+      return {
+        status: status,
+        scanned_ranges: ranges
+      };
+    }
+
+    function validatePoolCoverage(raw, ctx) {
+      assertAllowedKeys(raw, ["transparent", "sapling", "orchard", "ironwood"], ctx);
+      return {
+        transparent: validatePoolCoverageEntry(raw.transparent, ctx + ".transparent"),
+        sapling: validatePoolCoverageEntry(raw.sapling, ctx + ".sapling"),
+        orchard: validatePoolCoverageEntry(raw.orchard, ctx + ".orchard"),
+        ironwood: validatePoolCoverageEntry(raw.ironwood, ctx + ".ironwood")
+      };
+    }
+
+    function validateMissingPrevHashOverride(raw, ctx) {
+      assertAllowedKeys(
+        raw,
+        ["used", "affected_scan_runs", "missing_prev_hash_blocks", "unrecorded_scan_runs"],
+        ctx
+      );
+      var used = reqBool(raw, "used", ctx);
+      var affectedScanRuns = reqBigIntRange(raw, "affected_scan_runs", 0n, U64_MAX, ctx);
+      var missingPrevHashBlocks = reqBigIntRange(raw, "missing_prev_hash_blocks", 0n, U64_MAX, ctx);
+      var unrecordedScanRuns = optBigIntRange(raw, "unrecorded_scan_runs", 0n, U64_MAX, ctx);
+      if (used) {
+        if (missingPrevHashBlocks === 0n) {
+          throw new Error("Invalid missing_prev_hash_override: missing_prev_hash_blocks must be > 0 when used=true");
+        }
+        if (affectedScanRuns === 0n) {
+          throw new Error("Invalid missing_prev_hash_override: affected_scan_runs must be > 0 when used=true");
+        }
+        if (affectedScanRuns > missingPrevHashBlocks) {
+          throw new Error("Invalid missing_prev_hash_override: affected_scan_runs cannot exceed missing_prev_hash_blocks");
+        }
+      } else {
+        if (affectedScanRuns !== 0n || missingPrevHashBlocks !== 0n) {
+          throw new Error("Invalid missing_prev_hash_override: affected_scan_runs and missing_prev_hash_blocks must both be 0 when used=false");
+        }
+      }
+      return {
+        used: used,
+        affected_scan_runs: affectedScanRuns,
+        missing_prev_hash_blocks: missingPrevHashBlocks,
+        unrecorded_scan_runs: unrecordedScanRuns
+      };
+    }
+
+    function validateSignatureBlock(raw, ctx) {
+      assertAllowedKeys(raw, ["algorithm", "public_key_hex", "payload_sha256", "signature_hex"], ctx);
+      return {
+        algorithm: reqString(raw, "algorithm", ctx),
+        public_key_hex: reqString(raw, "public_key_hex", ctx),
+        payload_sha256: reqString(raw, "payload_sha256", ctx),
+        signature_hex: reqString(raw, "signature_hex", ctx)
+      };
+    }
+
+    function validateBundleManifest(raw, ctx) {
+      assertAllowedKeys(raw, ["payload", "signature"], ctx);
+      var rawPayload = raw.payload;
+      assertAllowedKeys(
+        rawPayload,
+        [
+          "bundle_schema_version", "report_id", "signing_key_fingerprint",
+          "report_payload_sha256", "report_signature_hex",
+          "csv_sha256", "csv_bytes", "pdf_sha256", "pdf_bytes"
+        ],
+        ctx + ".payload"
+      );
+      var payload = {
+        bundle_schema_version: reqString(rawPayload, "bundle_schema_version", ctx + ".payload"),
+        report_id: reqString(rawPayload, "report_id", ctx + ".payload"),
+        signing_key_fingerprint: reqString(rawPayload, "signing_key_fingerprint", ctx + ".payload"),
+        report_payload_sha256: reqString(rawPayload, "report_payload_sha256", ctx + ".payload"),
+        report_signature_hex: reqString(rawPayload, "report_signature_hex", ctx + ".payload"),
+        csv_sha256: reqString(rawPayload, "csv_sha256", ctx + ".payload"),
+        csv_bytes: reqBigIntRange(rawPayload, "csv_bytes", 0n, U64_MAX, ctx + ".payload"),
+        pdf_sha256: reqString(rawPayload, "pdf_sha256", ctx + ".payload"),
+        pdf_bytes: reqBigIntRange(rawPayload, "pdf_bytes", 0n, U64_MAX, ctx + ".payload")
+      };
+      return {
+        payload: payload,
+        signature: validateSignatureBlock(raw.signature, ctx + ".signature")
+      };
+    }
+
     function validateSignedReport(raw) {
       assertAllowedKeys(
         raw,
-        ["metadata", "methodology_and_limitations", "summary", "payments", "csv_sha256", "signature"],
+        ["metadata", "methodology_and_limitations", "summary", "payments", "csv_sha256", "signature", "bundle_manifest"],
         "SignedAuditReport"
       );
 
-      // metadata (exact ReportMetadata schema with v0.1.x optional fields)
+      // metadata (exact ReportMetadata schema with v0.1.x and 1.1.0 optional fields)
       var rawMeta = raw.metadata;
       assertAllowedKeys(
         rawMeta,
@@ -1438,10 +1553,33 @@
           "scanned_ranges", "unscanned_gaps", "coverage_complete",
           "min_confirmations_applied", "excluded_unconfirmed_count",
           "end_block_hash", "transparent_gap_limit", "latest_scan_run_id",
-          "latest_scan_at_utc", "total_scan_runs", "memos_included", "generated_at_utc"
+          "latest_scan_at_utc", "total_scan_runs", "memos_included", "generated_at_utc",
+          "pool_coverage", "missing_prev_hash_override"
         ],
         "metadata"
       );
+
+      var schemaVersion = reqString(rawMeta, "report_schema_version", "metadata");
+      if (!Object.prototype.hasOwnProperty.call(SUPPORTED_REPORT_SCHEMA_VERSIONS, schemaVersion)) {
+        throw new Error("Unsupported report_schema_version '" + schemaVersion + "' (supported: 1.0.0, 1.1.0)");
+      }
+      var hasPoolCoverage = Object.prototype.hasOwnProperty.call(rawMeta, "pool_coverage") && rawMeta.pool_coverage !== null;
+      var hasPrevHashOverride = Object.prototype.hasOwnProperty.call(rawMeta, "missing_prev_hash_override") && rawMeta.missing_prev_hash_override !== null;
+      var hasBundleManifest = Object.prototype.hasOwnProperty.call(raw, "bundle_manifest") && raw.bundle_manifest !== null;
+
+      if (schemaVersion === "1.0.0") {
+        if (hasPoolCoverage) {
+          throw new Error("Field 'metadata.pool_coverage' is not allowed in report_schema_version '1.0.0'");
+        }
+        if (hasPrevHashOverride) {
+          throw new Error("Field 'metadata.missing_prev_hash_override' is not allowed in report_schema_version '1.0.0'");
+        }
+        if (hasBundleManifest) {
+          throw new Error("Field 'bundle_manifest' is not allowed in report_schema_version '1.0.0'");
+        }
+      } else if (schemaVersion === "1.1.0" && !hasBundleManifest) {
+        throw new Error("Schema 1.1.0 report is missing required field 'bundle_manifest'");
+      }
 
       var scannedRanges = [];
       if (Object.prototype.hasOwnProperty.call(rawMeta, "scanned_ranges")) {
@@ -1453,10 +1591,15 @@
         unscannedGaps = parseStringArray(rawMeta.unscanned_gaps, "metadata.unscanned_gaps");
       }
 
+      var poolCoverage = hasPoolCoverage ? validatePoolCoverage(rawMeta.pool_coverage, "metadata.pool_coverage") : null;
+      var missingPrevHashOverride = hasPrevHashOverride
+        ? validateMissingPrevHashOverride(rawMeta.missing_prev_hash_override, "metadata.missing_prev_hash_override")
+        : null;
+
       var metadata = {
         tool_name: reqString(rawMeta, "tool_name", "metadata"),
         tool_version: reqString(rawMeta, "tool_version", "metadata"),
-        report_schema_version: reqString(rawMeta, "report_schema_version", "metadata"),
+        report_schema_version: schemaVersion,
         report_id: optString(rawMeta, "report_id", "metadata"),
         signing_key_fingerprint: optString(rawMeta, "signing_key_fingerprint", "metadata"),
         issuer: optString(rawMeta, "issuer", "metadata"),
@@ -1475,7 +1618,9 @@
         latest_scan_at_utc: reqString(rawMeta, "latest_scan_at_utc", "metadata"),
         total_scan_runs: reqBigIntRange(rawMeta, "total_scan_runs", 0n, U64_MAX, "metadata"),
         memos_included: reqBool(rawMeta, "memos_included", "metadata"),
-        generated_at_utc: reqString(rawMeta, "generated_at_utc", "metadata")
+        generated_at_utc: reqString(rawMeta, "generated_at_utc", "metadata"),
+        pool_coverage: poolCoverage,
+        missing_prev_hash_override: missingPrevHashOverride
       };
 
       // methodology_and_limitations
@@ -1538,11 +1683,11 @@
           pctx
         );
         var pool = reqString(rp, "pool", pctx);
-        if (!VALID_POOLS[pool]) {
+        if (!VALID_POOLS.has(pool)) {
           throw new Error("Invalid pool '" + pool + "' in " + pctx);
         }
         var memoStatus = reqString(rp, "memo_status", pctx);
-        if (!VALID_MEMO_STATUSES[memoStatus]) {
+        if (!VALID_MEMO_STATUSES.has(memoStatus)) {
           throw new Error("Invalid memo_status '" + memoStatus + "' in " + pctx);
         }
         if (!Object.prototype.hasOwnProperty.call(rp, "memo")) {
@@ -1572,14 +1717,10 @@
       var csvSha256 = reqString(raw, "csv_sha256", "SignedAuditReport");
 
       // signature
-      var rawSig = raw.signature;
-      assertAllowedKeys(rawSig, ["algorithm", "public_key_hex", "payload_sha256", "signature_hex"], "signature");
-      var signature = {
-        algorithm: reqString(rawSig, "algorithm", "signature"),
-        public_key_hex: reqString(rawSig, "public_key_hex", "signature"),
-        payload_sha256: reqString(rawSig, "payload_sha256", "signature"),
-        signature_hex: reqString(rawSig, "signature_hex", "signature")
-      };
+      var signature = validateSignatureBlock(raw.signature, "signature");
+
+      // optional bundle_manifest (required for schema 1.1.0, forbidden for 1.0.0)
+      var bundleManifest = hasBundleManifest ? validateBundleManifest(raw.bundle_manifest, "bundle_manifest") : null;
 
       return {
         metadata: metadata,
@@ -1587,7 +1728,8 @@
         summary: summary,
         payments: payments,
         csv_sha256: csvSha256,
-        signature: signature
+        signature: signature,
+        bundle_manifest: bundleManifest
       };
     }
 
@@ -1603,6 +1745,33 @@
       return "{\"count\":" + ps.count.toString() +
         ",\"total_zat\":" + ps.total_zat.toString() +
         ",\"total_zec\":" + serializeJsonString(ps.total_zec) + "}";
+    }
+
+    function serializePoolCoverageEntry(entry) {
+      var fields = ["\"status\":" + serializeJsonString(entry.status)];
+      if (entry.scanned_ranges.length > 0) {
+        fields.push("\"scanned_ranges\":" + serializeStringArray(entry.scanned_ranges));
+      }
+      return "{" + fields.join(",") + "}";
+    }
+
+    function serializePoolCoverage(pc) {
+      return "{\"transparent\":" + serializePoolCoverageEntry(pc.transparent) +
+        ",\"sapling\":" + serializePoolCoverageEntry(pc.sapling) +
+        ",\"orchard\":" + serializePoolCoverageEntry(pc.orchard) +
+        ",\"ironwood\":" + serializePoolCoverageEntry(pc.ironwood) + "}";
+    }
+
+    function serializeMissingPrevHashOverride(ov) {
+      var fields = [
+        "\"used\":" + (ov.used ? "true" : "false"),
+        "\"affected_scan_runs\":" + ov.affected_scan_runs.toString(),
+        "\"missing_prev_hash_blocks\":" + ov.missing_prev_hash_blocks.toString()
+      ];
+      if (ov.unrecorded_scan_runs !== null) {
+        fields.push("\"unrecorded_scan_runs\":" + ov.unrecorded_scan_runs.toString());
+      }
+      return "{" + fields.join(",") + "}";
     }
 
     function serializeMetadata(m) {
@@ -1645,7 +1814,31 @@
       fields.push("\"total_scan_runs\":" + m.total_scan_runs.toString());
       fields.push("\"memos_included\":" + (m.memos_included ? "true" : "false"));
       fields.push("\"generated_at_utc\":" + serializeJsonString(m.generated_at_utc));
+      if (m.pool_coverage !== null) {
+        fields.push("\"pool_coverage\":" + serializePoolCoverage(m.pool_coverage));
+      }
+      if (m.missing_prev_hash_override !== null) {
+        fields.push("\"missing_prev_hash_override\":" + serializeMissingPrevHashOverride(m.missing_prev_hash_override));
+      }
       return "{" + fields.join(",") + "}";
+    }
+
+    function buildCanonicalBundleManifestBytes(payload) {
+      var str =
+        "{\"bundle_schema_version\":" + serializeJsonString(payload.bundle_schema_version) +
+        ",\"report_id\":" + serializeJsonString(payload.report_id) +
+        ",\"signing_key_fingerprint\":" + serializeJsonString(payload.signing_key_fingerprint) +
+        ",\"report_payload_sha256\":" + serializeJsonString(payload.report_payload_sha256) +
+        ",\"report_signature_hex\":" + serializeJsonString(payload.report_signature_hex) +
+        ",\"csv_sha256\":" + serializeJsonString(payload.csv_sha256) +
+        ",\"csv_bytes\":" + payload.csv_bytes.toString() +
+        ",\"pdf_sha256\":" + serializeJsonString(payload.pdf_sha256) +
+        ",\"pdf_bytes\":" + payload.pdf_bytes.toString() + "}";
+      return utf8Encode(str);
+    }
+
+    function isLowercaseSha256Hex(value) {
+      return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
     }
 
     function serializeMethodology(meth) {
@@ -1720,6 +1913,7 @@
     async function verifyAuditBundle(params) {
       var jsonBytes = params.jsonBytes;
       var csvBytes = params.csvBytes || null;
+      var pdfBytes = params.pdfBytes || null;
       var expectedPubkeyRaw = (params.expectedPubkeyText || "").trim();
       var jsonOnly = Boolean(params.jsonOnly);
 
@@ -1730,6 +1924,8 @@
       var derivedFingerprint = null;
       var pinnedKeyMatch = false;
       var csvSkipped = false;
+      var pdfVerified = false;
+      var pdfNotCoveredBySchema = false;
 
       function addCheck(name, status, detail) {
         checks.push({ name: name, status: status, detail: detail });
@@ -1968,11 +2164,19 @@
         var csvHashRes = await sha256(csvBytes);
         var computedCsvSha256 = bytesToHex(csvHashRes.bytes);
         if (computedCsvSha256 === report.csv_sha256) {
-          addCheck(
-            "Companion CSV SHA-256",
-            "PASS",
-            computedCsvSha256 + " (" + csvBytes.length + " raw bytes, " + csvHashRes.backend + ")"
-          );
+          if (report.bundle_manifest !== null && BigInt(csvBytes.length) !== report.bundle_manifest.payload.csv_bytes) {
+            addCheck(
+              "Companion CSV SHA-256",
+              "FAIL",
+              "CSV byte length mismatch: expected " + report.bundle_manifest.payload.csv_bytes.toString() + ", got " + csvBytes.length + "."
+            );
+          } else {
+            addCheck(
+              "Companion CSV SHA-256",
+              "PASS",
+              computedCsvSha256 + " (" + csvBytes.length + " raw bytes, " + csvHashRes.backend + ")"
+            );
+          }
         } else {
           addCheck(
             "Companion CSV SHA-256",
@@ -1983,7 +2187,160 @@
         }
       }
 
-      // Coverage gap advisory warning (does not invalidate signature, but must be visible)
+      // 9. Bundle manifest verification (required on schema 1.1.0)
+      if (report.bundle_manifest !== null) {
+        var bm = report.bundle_manifest;
+        var bp = bm.payload;
+        var bmErrors = [];
+        if (bm.signature.algorithm !== "Ed25519") {
+          bmErrors.push("unsupported algorithm '" + sanitizeDisplayText(bm.signature.algorithm) + "'");
+        }
+        if (bm.signature.public_key_hex.toLowerCase() !== report.signature.public_key_hex.toLowerCase()) {
+          bmErrors.push("manifest public_key_hex does not match report public_key_hex");
+        }
+        if (bp.bundle_schema_version !== report.metadata.report_schema_version) {
+          bmErrors.push("bundle_schema_version mismatch");
+        }
+        if (bp.report_id.length === 0 || report.metadata.report_id !== bp.report_id) {
+          bmErrors.push("report_id mismatch");
+        }
+        if (derivedFingerprint === null || bp.signing_key_fingerprint !== derivedFingerprint) {
+          bmErrors.push("signing_key_fingerprint mismatch");
+        }
+        if (bp.report_payload_sha256 !== report.signature.payload_sha256) {
+          bmErrors.push("report_payload_sha256 mismatch");
+        }
+        if (bp.report_signature_hex !== report.signature.signature_hex) {
+          bmErrors.push("report_signature_hex mismatch");
+        }
+        if (bp.csv_sha256 !== report.csv_sha256 || !isLowercaseSha256Hex(bp.csv_sha256)) {
+          bmErrors.push("csv_sha256 mismatch");
+        }
+        if (bp.csv_bytes === 0n || bp.csv_bytes > BigInt(MAX_REPORT_CSV_BYTES)) {
+          bmErrors.push("csv_bytes out of valid range");
+        }
+        if (!isLowercaseSha256Hex(bp.pdf_sha256)) {
+          bmErrors.push("invalid pdf_sha256 digest format");
+        }
+        if (bp.pdf_bytes === 0n || bp.pdf_bytes > BigInt(MAX_REPORT_PDF_BYTES)) {
+          bmErrors.push("pdf_bytes out of valid range");
+        }
+        var bmBytes = buildCanonicalBundleManifestBytes(bp);
+        var bmHashRes = await sha256(bmBytes);
+        var bmComputedHash = bytesToHex(bmHashRes.bytes);
+        if (bmComputedHash !== bm.signature.payload_sha256) {
+          bmErrors.push("bundle_manifest payload_sha256 mismatch");
+        }
+        var bmSigBytes = hexToBytes(bm.signature.signature_hex);
+        if (!pkValid || bmSigBytes === null || bmSigBytes.length !== 64) {
+          bmErrors.push("invalid bundle_manifest Ed25519 signature encoding");
+        } else {
+          var bmSigRes = await verifyEd25519(pkBytes, bmSigBytes, bmBytes);
+          if (!bmSigRes.valid) {
+            bmErrors.push("bundle_manifest Ed25519 signature verification failed");
+          }
+        }
+        if (bmErrors.length === 0) {
+          addCheck(
+            "Bundle Manifest & Signature",
+            "PASS",
+            "Valid Ed25519-signed bundle_manifest binding JSON, CSV (" + bp.csv_bytes.toString() + " bytes), and PDF (" + bp.pdf_bytes.toString() + " bytes)."
+          );
+        } else {
+          addCheck(
+            "Bundle Manifest & Signature",
+            "FAIL",
+            "Bundle manifest failed verification: " + bmErrors.join("; ") + "."
+          );
+        }
+      }
+
+      // 10. Companion PDF SHA-256 verification (against bundle_manifest on schema 1.1.0)
+      if (!jsonOnly && pdfBytes instanceof Uint8Array) {
+        if (report.bundle_manifest === null) {
+          addCheck(
+            "Companion PDF SHA-256",
+            "FAIL",
+            "Schema 1.0.0 reports do not contain a bundle_manifest binding audit_report.pdf."
+          );
+        } else if (pdfBytes.length > MAX_REPORT_PDF_BYTES) {
+          addCheck(
+            "Companion PDF SHA-256",
+            "FAIL",
+            "audit_report.pdf exceeds maximum allowed size of " + MAX_REPORT_PDF_BYTES + " bytes."
+          );
+        } else {
+          var pdfHashRes = await sha256(pdfBytes);
+          var computedPdfSha256 = bytesToHex(pdfHashRes.bytes);
+          var expectedPdfHash = report.bundle_manifest.payload.pdf_sha256;
+          var expectedPdfBytes = report.bundle_manifest.payload.pdf_bytes;
+          if (computedPdfSha256 === expectedPdfHash && BigInt(pdfBytes.length) === expectedPdfBytes) {
+            pdfVerified = true;
+            addCheck(
+              "Companion PDF SHA-256",
+              "PASS",
+              computedPdfSha256 + " (" + pdfBytes.length + " raw bytes, " + pdfHashRes.backend + ")"
+            );
+          } else {
+            addCheck(
+              "Companion PDF SHA-256",
+              "FAIL",
+              "PDF digest or length mismatch -- audit_report.pdf was modified or is stale. Expected " +
+                expectedPdfHash + " (" + expectedPdfBytes.toString() + " bytes), computed " +
+                computedPdfSha256 + " (" + pdfBytes.length + " bytes)."
+            );
+          }
+        }
+      } else if (jsonOnly && pdfBytes instanceof Uint8Array) {
+        addCheck(
+          "Companion PDF SHA-256",
+          "WARN",
+          "Skipped because JSON-only mode was enabled; the selected audit_report.pdf was NOT checked and may be stale or tampered."
+        );
+        warnings.push(
+          "JSON-only mode skipped verification of the selected audit_report.pdf. It was NOT checked against bundle_manifest and may be stale or tampered."
+        );
+      } else if (report.bundle_manifest !== null) {
+        addCheck(
+          "Companion PDF SHA-256",
+          "WARN",
+          "No audit_report.pdf selected. PDF integrity against bundle_manifest was NOT verified."
+        );
+        warnings.push(
+          "PDF NOT VERIFIED: no audit_report.pdf was provided for this schema 1.1.0 bundle. Do not trust any companion audit_report.pdf until verified."
+        );
+      } else {
+        pdfNotCoveredBySchema = true;
+        addCheck(
+          "Companion PDF SHA-256",
+          "WARN",
+          "Schema 1.0.0 does not contain a bundle_manifest and does NOT cryptographically cover audit_report.pdf."
+        );
+        warnings.push(
+          "PDF NOT COVERED: schema 1.0.0 reports do not contain a bundle_manifest; any companion audit_report.pdf is NOT cryptographically bound to this signature."
+        );
+      }
+
+      // Coverage gap and missing_prev_hash_override advisory warnings
+      if (report.metadata.missing_prev_hash_override !== null) {
+        var ov = report.metadata.missing_prev_hash_override;
+        var ovUnrec = ov.unrecorded_scan_runs !== null ? ov.unrecorded_scan_runs : 0n;
+        if (ov.used) {
+          var ovMsg = "--allow-missing-prev-hash override accepted " +
+            ov.missing_prev_hash_blocks.toString() + " block(s) omitting prev_hash across " +
+            ov.affected_scan_runs.toString() + " recorded scan run(s)";
+          if (ovUnrec > 0n) {
+            ovMsg += " (" + ovUnrec.toString() + " contributing run(s) unrecorded)";
+          }
+          ovMsg += "; chain-continuity proof is weakened.";
+          warnings.push(ovMsg);
+        } else if (ovUnrec > 0n) {
+          warnings.push(
+            "Strict prev_hash continuity held across recorded runs, but " +
+              ovUnrec.toString() + " contributing scan run(s) lacked recorded override metadata."
+          );
+        }
+      }
       if (report.metadata.coverage_complete === false) {
         var gapText = (report.metadata.unscanned_gaps && report.metadata.unscanned_gaps.length > 0)
           ? sanitizeDisplayText(report.metadata.unscanned_gaps.join(", "))
@@ -1993,7 +2350,7 @@
         );
       }
 
-      // Final verdict classification (4 clear states)
+      // Final verdict classification (distinct warning verdicts when PDF is not verified)
       var statusCode;
       var statusTitle;
       var statusLevel;
@@ -2003,27 +2360,45 @@
         statusCode = "INVALID";
         statusTitle = "INVALID";
         statusLevel = "fail";
-        summaryMessage = "One or more cryptographic, schema, CSV, or pinned-key checks failed. Do not trust this report.";
+        summaryMessage = "One or more cryptographic, schema, CSV, PDF, or pinned-key checks failed. Do not trust this report.";
       } else if (csvSkipped && pinnedKeyMatch) {
         statusCode = "VALID_JSON_ONLY_PINNED";
-        statusTitle = "VALID (JSON-Only -- CSV Skipped | Pinned Key Match)";
+        statusTitle = "VALID (JSON-Only -- CSV & PDF Skipped | Pinned Key Match)";
         statusLevel = "warn";
-        summaryMessage = "JSON payload digest, Ed25519 signature, and pinned issuer key all match, but companion CSV verification was explicitly skipped.";
+        summaryMessage = "JSON payload digest, Ed25519 signature, and pinned issuer key all match, but companion CSV and PDF verification were explicitly skipped.";
       } else if (csvSkipped && !pinnedKeyMatch) {
         statusCode = "VALID_JSON_ONLY_UNPINNED";
-        statusTitle = "VALID (JSON-Only -- CSV Skipped | Unpinned Key)";
+        statusTitle = "VALID (JSON-Only -- CSV & PDF Skipped | Unpinned Key)";
         statusLevel = "warn";
-        summaryMessage = "JSON signature matches its embedded key, but BOTH issuer key pinning and CSV verification were omitted.";
-      } else if (pinnedKeyMatch) {
+        summaryMessage = "JSON signature matches its embedded key, but issuer key pinning, CSV verification, and PDF verification were omitted.";
+      } else if (pinnedKeyMatch && pdfVerified) {
         statusCode = "VALID_PINNED";
         statusTitle = "VALID (Pinned Key Match)";
         statusLevel = "pass";
-        summaryMessage = "JSON payload digest, companion CSV raw bytes, Ed25519 strict signature, key fingerprint, and pinned issuer public key all verified cleanly.";
-      } else {
+        summaryMessage = "JSON payload digest, companion CSV raw bytes, companion PDF raw bytes, Ed25519 strict signatures, bundle_manifest, key fingerprint, and pinned issuer public key all verified cleanly.";
+      } else if (pinnedKeyMatch) {
+        statusCode = "VALID_PINNED_PDF_UNVERIFIED";
+        statusTitle = pdfNotCoveredBySchema
+          ? "VALID (PINNED - PDF NOT COVERED BY SCHEMA 1.0.0)"
+          : "VALID (PINNED - PDF NOT VERIFIED)";
+        statusLevel = "warn";
+        summaryMessage = pdfNotCoveredBySchema
+          ? "JSON, CSV, Ed25519 signature, and pinned issuer key verified cleanly, but schema 1.0.0 does not cryptographically cover audit_report.pdf."
+          : "JSON, CSV, Ed25519 signatures, bundle_manifest, and pinned issuer key verified cleanly, but audit_report.pdf was NOT provided or verified.";
+      } else if (pdfVerified) {
         statusCode = "VALID_UNPINNED";
         statusTitle = "VALID SIGNATURE (Unpinned Key)";
         statusLevel = "warn";
-        summaryMessage = "JSON and CSV digests and Ed25519 signature are internally consistent with the embedded public key, but NO expected issuer public key was pinned.";
+        summaryMessage = "JSON, CSV, and PDF digests and Ed25519 signatures are internally consistent with the embedded public key, but NO expected issuer public key was pinned.";
+      } else {
+        statusCode = "VALID_UNPINNED_PDF_UNVERIFIED";
+        statusTitle = pdfNotCoveredBySchema
+          ? "VALID_UNPINNED (PDF NOT COVERED BY SCHEMA 1.0.0)"
+          : "VALID_UNPINNED (PDF NOT VERIFIED)";
+        statusLevel = "warn";
+        summaryMessage = pdfNotCoveredBySchema
+          ? "JSON and CSV match the embedded public key, but NO issuer key was pinned and schema 1.0.0 does not cryptographically cover audit_report.pdf."
+          : "JSON and CSV match the embedded public key, but NO issuer key was pinned and audit_report.pdf was NOT provided or verified.";
       }
 
       return {
@@ -2159,6 +2534,8 @@
         ["Confirmation Snapshot Height", (m.end_height !== null && m.end_height !== undefined) ? (m.end_height.toString() + " (confirmations measured at end_height, not live chain tip)") : "unknown", true],
         ["Coverage Complete", m.coverage_complete === null ? "(not specified -- legacy v0.1.x)" : (m.coverage_complete ? "true (contiguous)" : "false (GAPS DETECTED)"), false],
         ["Unscanned Gaps", m.unscanned_gaps === null ? "(not specified)" : (m.unscanned_gaps.length === 0 ? "None" : sanitizeDisplayText(m.unscanned_gaps.join(", "))), true],
+        ["Missing prev_hash Override", m.missing_prev_hash_override === null ? (m.report_schema_version === "1.1.0" ? "Not recorded (absence does not mean unused)" : "(not applicable -- schema 1.0.0)") : ((m.missing_prev_hash_override.used ? ("USED (" + m.missing_prev_hash_override.affected_scan_runs.toString() + " run(s), " + m.missing_prev_hash_override.missing_prev_hash_blocks.toString() + " block(s) omitted prev_hash)") : "false (strict prev_hash continuity enforced across recorded runs)") + ((m.missing_prev_hash_override.unrecorded_scan_runs !== null && m.missing_prev_hash_override.unrecorded_scan_runs > 0n) ? ("; " + m.missing_prev_hash_override.unrecorded_scan_runs.toString() + " contributing run(s) unrecorded") : "")), false],
+        ["Pool Coverage", m.pool_coverage === null ? "(not recorded)" : ("T:" + m.pool_coverage.transparent.status + " S:" + m.pool_coverage.sapling.status + " O:" + m.pool_coverage.orchard.status + " I:" + m.pool_coverage.ironwood.status), true],
         ["Min Confirmations Applied", m.min_confirmations_applied !== null ? m.min_confirmations_applied.toString() : "(not specified)", true],
         ["Excluded Unconfirmed Count", m.excluded_unconfirmed_count !== null ? m.excluded_unconfirmed_count.toString() : "(not specified)", true],
         ["Memos Included", m.memos_included ? "true (opt-in disclosed)" : "false (redacted by default)", false],
@@ -2293,7 +2670,9 @@
       jsonBytes: null,
       jsonName: null,
       csvBytes: null,
-      csvName: null
+      csvName: null,
+      pdfBytes: null,
+      pdfName: null
     };
 
     function bindUi() {
@@ -2302,11 +2681,13 @@
       }
       var inputJson = document.getElementById("input-json");
       var inputCsv = document.getElementById("input-csv");
+      var inputPdf = document.getElementById("input-pdf");
       var inputPubkeyText = document.getElementById("input-pubkey-text");
       var inputPubkeyFile = document.getElementById("input-pubkey-file");
       var inputJsonOnly = document.getElementById("input-json-only");
       var statusJson = document.getElementById("status-json");
       var statusCsv = document.getElementById("status-csv");
+      var statusPdf = document.getElementById("status-pdf");
       var statusPubkey = document.getElementById("status-pubkey");
       var btnVerify = document.getElementById("btn-verify");
       var btnPrint = document.getElementById("btn-print");
@@ -2435,8 +2816,41 @@
         });
       }
 
+      async function loadPdfFile(file) {
+        if (!file) return;
+        try {
+          if (file.size > MAX_REPORT_PDF_BYTES) {
+            state.pdfBytes = null;
+            state.pdfName = null;
+            inputPdf.value = "";
+            clearResultsView();
+            statusPdf.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_PDF_BYTES + " bytes).";
+            return;
+          }
+          var buf = await file.arrayBuffer();
+          if (buf.byteLength > MAX_REPORT_PDF_BYTES) {
+            state.pdfBytes = null;
+            state.pdfName = null;
+            inputPdf.value = "";
+            clearResultsView();
+            statusPdf.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_PDF_BYTES + " bytes).";
+            return;
+          }
+          state.pdfBytes = new Uint8Array(buf);
+          state.pdfName = file.name;
+          statusPdf.textContent = "Loaded: " + sanitizeDisplayText(file.name) + " (" + state.pdfBytes.length + " raw bytes)";
+        } catch (err) {
+          state.pdfBytes = null;
+          state.pdfName = null;
+          inputPdf.value = "";
+          clearResultsView();
+          statusPdf.textContent = "Error reading PDF file: " + sanitizeDisplayText(err && err.message ? err.message : err);
+        }
+      }
+
       setupDropzone("drop-json", loadJsonFile);
       setupDropzone("drop-csv", loadCsvFile);
+      setupDropzone("drop-pdf", loadPdfFile);
       setupDropzone("drop-pubkey", loadPubkeyFile);
 
       inputJson.addEventListener("change", function () {
@@ -2448,6 +2862,12 @@
       inputCsv.addEventListener("change", function () {
         if (inputCsv.files && inputCsv.files.length > 0) {
           loadCsvFile(inputCsv.files[0]);
+        }
+      });
+
+      inputPdf.addEventListener("change", function () {
+        if (inputPdf.files && inputPdf.files.length > 0) {
+          loadPdfFile(inputPdf.files[0]);
         }
       });
 
@@ -2469,6 +2889,7 @@
           var res = await verifyAuditBundle({
             jsonBytes: state.jsonBytes,
             csvBytes: state.csvBytes,
+            pdfBytes: state.pdfBytes,
             expectedPubkeyText: inputPubkeyText.value,
             jsonOnly: inputJsonOnly.checked
           });
@@ -2501,13 +2922,17 @@
         state.jsonName = null;
         state.csvBytes = null;
         state.csvName = null;
+        state.pdfBytes = null;
+        state.pdfName = null;
         inputJson.value = "";
         inputCsv.value = "";
+        inputPdf.value = "";
         inputPubkeyText.value = "";
         inputPubkeyFile.value = "";
         inputJsonOnly.checked = false;
         statusJson.textContent = "No file selected";
         statusCsv.textContent = "No file selected";
+        statusPdf.textContent = "No file selected";
         statusPubkey.textContent = "Not pinned (embedded report key only)";
         clearResultsView();
       });
@@ -2518,11 +2943,14 @@
         MAX_PUBKEY_FILE_BYTES: MAX_PUBKEY_FILE_BYTES,
         MAX_REPORT_JSON_BYTES: MAX_REPORT_JSON_BYTES,
         MAX_REPORT_CSV_BYTES: MAX_REPORT_CSV_BYTES,
+        MAX_REPORT_PDF_BYTES: MAX_REPORT_PDF_BYTES,
+        SUPPORTED_REPORT_SCHEMA_VERSIONS: SUPPORTED_REPORT_SCHEMA_VERSIONS,
         sanitizeDisplayText: sanitizeDisplayText,
         verifyAuditBundle: verifyAuditBundle,
         parseStrictJson: parseStrictJson,
         validateSignedReport: validateSignedReport,
         buildCanonicalPayloadBytes: buildCanonicalPayloadBytes,
+        buildCanonicalBundleManifestBytes: buildCanonicalBundleManifestBytes,
         sha256PureJs: sha256PureJs,
         sha512PureJs: sha512PureJs,
         verifyEd25519StrictPureJs: verifyEd25519StrictPureJs,
