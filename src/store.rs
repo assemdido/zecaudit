@@ -619,6 +619,8 @@ fn open_nofollow_read(path: &Path, is_dir: bool) -> std::io::Result<fs::File> {
         let mut flags = 0o400000 | 0o2000000; // O_NOFOLLOW | O_CLOEXEC
         if is_dir {
             flags |= 0o200000; // O_DIRECTORY
+        } else {
+            flags |= 0o4000; // O_NONBLOCK
         }
         opts.custom_flags(flags);
     }
@@ -627,6 +629,8 @@ fn open_nofollow_read(path: &Path, is_dir: bool) -> std::io::Result<fs::File> {
         let mut flags = 0o100000 | 0o2000000; // O_NOFOLLOW | O_CLOEXEC
         if is_dir {
             flags |= 0o40000; // O_DIRECTORY
+        } else {
+            flags |= 0o4000; // O_NONBLOCK
         }
         opts.custom_flags(flags);
     }
@@ -635,6 +639,8 @@ fn open_nofollow_read(path: &Path, is_dir: bool) -> std::io::Result<fs::File> {
         let mut flags = 0x0100 | 0x1000000; // O_NOFOLLOW | O_CLOEXEC
         if is_dir {
             flags |= 0x100000; // O_DIRECTORY
+        } else {
+            flags |= 0x0004; // O_NONBLOCK
         }
         opts.custom_flags(flags);
     }

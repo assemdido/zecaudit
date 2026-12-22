@@ -1078,6 +1078,8 @@ mod dirfd_ops {
     #[cfg(target_os = "linux")]
     const O_CLOEXEC: c_int = 0o2000000;
     #[cfg(target_os = "linux")]
+    const O_NONBLOCK: c_int = 0o4000;
+    #[cfg(target_os = "linux")]
     pub(super) const ELOOP: i32 = 40;
     #[cfg(target_os = "linux")]
     pub(super) const ENOTDIR: i32 = 20;
@@ -1100,6 +1102,8 @@ mod dirfd_ops {
     const O_NOFOLLOW: c_int = 0x0100;
     #[cfg(target_os = "macos")]
     const O_CLOEXEC: c_int = 0x1000000;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: c_int = 0x0004;
     #[cfg(target_os = "macos")]
     pub(super) const ELOOP: i32 = 62;
     #[cfg(target_os = "macos")]
@@ -1167,11 +1171,12 @@ mod dirfd_ops {
     pub(super) fn open_file_read_nofollow_at(dir: &File, name: &str) -> io::Result<File> {
         let c_name = to_cstring_bytes(name.as_bytes())?;
         // SAFETY: `dir` is open and `c_name` is valid NUL-terminated UTF-8 bytes.
+        // `O_NONBLOCK` ensures opening a FIFO/device never hangs before `fstat` rejects it.
         let fd = unsafe {
             openat(
                 dir.as_raw_fd(),
                 c_name.as_ptr(),
-                O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+                O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
             )
         };
         if fd < 0 {
@@ -1911,14 +1916,32 @@ where
 }
 
 /// Reads a secret key file with symlink rejection on the path and all parent directories,
-/// world-writable key directory enforcement on Unix, regular-file validation, permissive-mode
-/// warning on Unix (inspected on the open handle), and strict byte bounds into `Zeroizing<String>`.
-fn read_secret_file_bounded_with_warnings(
+/// world-writable key directory enforcement on Unix, non-blocking regular-file validation
+/// (pre-check + `O_NONBLOCK` + `fstat`), permissive-mode warning on Unix (inspected on the open
+/// handle), and strict byte bounds into `Zeroizing<String>`.
+fn read_secret_file_bounded_with_warnings_and_hook<F>(
     path: &Path,
     max_bytes: u64,
-) -> Result<(Zeroizing<String>, Vec<String>), ReportError> {
+    before_open: F,
+) -> Result<(Zeroizing<String>, Vec<String>), ReportError>
+where
+    F: FnOnce(),
+{
     reject_symlinked_path_and_parents(path)?;
     let _ = check_key_parent_dir_before_access(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ReportError::SymlinkNotAllowed(path.display().to_string()));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(ReportError::NotRegularFile(path.display().to_string()));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ReportError::SigningKeyNotFound(path.display().to_string()));
+        }
+        Err(_) => return Err(ReportError::KeyIoFailed),
+    }
     #[allow(unused_mut)]
     let mut warnings = Vec::new();
 
@@ -1960,6 +1983,7 @@ fn read_secret_file_bounded_with_warnings(
         if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
             warnings.push(dir_warn);
         }
+        before_open();
         dirfd_ops::open_file_read_nofollow_at(&parent_dir, file_name).map_err(|err| {
             if dirfd_ops::is_symlink_open_err(&err, path) {
                 ReportError::SymlinkNotAllowed(path.display().to_string())
@@ -1985,16 +2009,6 @@ fn read_secret_file_bounded_with_warnings(
         target_os = "macos"
     )))]
     let file = {
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(ReportError::SymlinkNotAllowed(path.display().to_string()));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ReportError::SigningKeyNotFound(path.display().to_string()));
-            }
-            Err(_) => return Err(ReportError::KeyIoFailed),
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2007,7 +2021,20 @@ fn read_secret_file_bounded_with_warnings(
                 warnings.push(dir_warn);
             }
         }
-        File::open(path).map_err(|_| ReportError::KeyIoFailed)?
+        before_open();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0o4000 | 0o2000000); // O_NONBLOCK | O_CLOEXEC
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0x0004 | 0x1000000); // O_NONBLOCK | O_CLOEXEC
+        }
+        opts.open(path).map_err(|_| ReportError::KeyIoFailed)?
     };
 
     let meta = file.metadata().map_err(|_| ReportError::KeyIoFailed)?;
@@ -2041,6 +2068,13 @@ fn read_secret_file_bounded_with_warnings(
             Err(ReportError::InvalidSigningKey)
         }
     }
+}
+
+fn read_secret_file_bounded_with_warnings(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Zeroizing<String>, Vec<String>), ReportError> {
+    read_secret_file_bounded_with_warnings_and_hook(path, max_bytes, || {})
 }
 
 #[cfg(test)]
@@ -5256,15 +5290,57 @@ pub fn verify_report_json(json_text: &str) -> Result<SignedAuditReport, ReportEr
     verify_report_json_inner(json_text, false).map(|(report, _, _, _)| report)
 }
 
-/// Reads an audit report JSON file with regular-file validation and a strict byte limit.
-pub(crate) fn read_report_json_bounded(path: &Path, max_bytes: u64) -> Result<String, ReportError> {
-    let file = File::open(path).map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| ReportError::ReadReportFailed(e.to_string()))?;
+/// Opens a regular file for reading without blocking on FIFOs/devices (`O_NONBLOCK | O_CLOEXEC`
+/// on Linux/macOS) and verifies `is_file()` both before open and via `fstat` on the opened handle.
+pub(crate) fn open_regular_file_read_nonblocking_with_hook<F, E>(
+    path: &Path,
+    map_io_err: E,
+    before_open: F,
+) -> Result<(File, fs::Metadata), ReportError>
+where
+    F: FnOnce(),
+    E: Fn(std::io::Error) -> ReportError,
+{
+    if let Ok(meta) = fs::metadata(path)
+        && !meta.is_file()
+    {
+        return Err(ReportError::NotRegularFile(path.display().to_string()));
+    }
+    before_open();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o4000 | 0o2000000); // O_NONBLOCK | O_CLOEXEC
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004 | 0x1000000); // O_NONBLOCK | O_CLOEXEC
+    }
+    let file = opts.open(path).map_err(&map_io_err)?;
+    let meta = file.metadata().map_err(&map_io_err)?;
     if !meta.is_file() {
         return Err(ReportError::NotRegularFile(path.display().to_string()));
     }
+    Ok((file, meta))
+}
+
+fn open_regular_file_read_nonblocking<E>(
+    path: &Path,
+    map_io_err: E,
+) -> Result<(File, fs::Metadata), ReportError>
+where
+    E: Fn(std::io::Error) -> ReportError,
+{
+    open_regular_file_read_nonblocking_with_hook(path, map_io_err, || {})
+}
+
+/// Reads an audit report JSON file with non-blocking regular-file validation and a strict byte limit.
+pub(crate) fn read_report_json_bounded(path: &Path, max_bytes: u64) -> Result<String, ReportError> {
+    let (file, _) =
+        open_regular_file_read_nonblocking(path, |e| ReportError::ReadReportFailed(e.to_string()))?;
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -5275,18 +5351,13 @@ pub(crate) fn read_report_json_bounded(path: &Path, max_bytes: u64) -> Result<St
     String::from_utf8(buf).map_err(|e| ReportError::ReadReportFailed(e.to_string()))
 }
 
-/// Reads an `--expected-pubkey` file with regular-file validation and a strict byte limit.
+/// Reads an `--expected-pubkey` file with non-blocking regular-file validation and a strict byte limit.
 pub(crate) fn read_expected_pubkey_file_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> Result<String, ReportError> {
-    let file = File::open(path).map_err(|_| ReportError::InvalidExpectedPublicKey)?;
-    let meta = file
-        .metadata()
-        .map_err(|_| ReportError::InvalidExpectedPublicKey)?;
-    if !meta.is_file() {
-        return Err(ReportError::NotRegularFile(path.display().to_string()));
-    }
+    let (file, _) =
+        open_regular_file_read_nonblocking(path, |_| ReportError::InvalidExpectedPublicKey)?;
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -5328,13 +5399,8 @@ pub(crate) fn hash_file_sha256_streaming(
     path: &Path,
     max_bytes: u64,
 ) -> Result<String, ReportError> {
-    let mut file = File::open(path).map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
-    if !meta.is_file() {
-        return Err(ReportError::NotRegularFile(path.display().to_string()));
-    }
+    let (mut file, _) =
+        open_regular_file_read_nonblocking(path, |e| ReportError::ReadCsvFailed(e.to_string()))?;
     hash_open_file_sha256_streaming(&mut file, max_bytes)
 }
 
@@ -5504,13 +5570,8 @@ fn verify_csv_file_integrity_and_semantics(
     policy: SchemaToolPolicy,
     max_bytes: u64,
 ) -> Result<(), ReportError> {
-    let mut file = File::open(path).map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| ReportError::ReadCsvFailed(e.to_string()))?;
-    if !meta.is_file() {
-        return Err(ReportError::NotRegularFile(path.display().to_string()));
-    }
+    let (mut file, meta) =
+        open_regular_file_read_nonblocking(path, |e| ReportError::ReadCsvFailed(e.to_string()))?;
 
     let computed_csv_hash = hash_open_file_sha256_streaming(&mut file, max_bytes)?;
     if computed_csv_hash != report.csv_sha256 {
@@ -5563,10 +5624,12 @@ fn verify_csv_file_integrity_and_semantics(
 }
 
 fn resolve_expected_pubkey(spec: &str) -> Result<String, ReportError> {
-    let raw = if fs::metadata(spec).is_ok_and(|m| m.is_file()) {
-        read_expected_pubkey_file_bounded(Path::new(spec), MAX_KEY_FILE_BYTES)?
-    } else {
-        spec.to_string()
+    let raw = match fs::metadata(spec) {
+        Ok(m) if m.is_file() => {
+            read_expected_pubkey_file_bounded(Path::new(spec), MAX_KEY_FILE_BYTES)?
+        }
+        Ok(_) => return Err(ReportError::NotRegularFile(spec.to_string())),
+        Err(_) => spec.to_string(),
     };
     let trimmed = raw.trim();
     let pk_vec = hex::decode(trimmed).map_err(|_| ReportError::InvalidExpectedPublicKey)?;
@@ -5582,13 +5645,8 @@ fn verify_pdf_file_integrity(
     manifest: &SignedBundleManifest,
     max_bytes: u64,
 ) -> Result<(), ReportError> {
-    let mut file = File::open(path).map_err(|e| ReportError::ReadPdfFailed(e.to_string()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| ReportError::ReadPdfFailed(e.to_string()))?;
-    if !meta.is_file() {
-        return Err(ReportError::NotRegularFile(path.display().to_string()));
-    }
+    let (mut file, _) =
+        open_regular_file_read_nonblocking(path, |e| ReportError::ReadPdfFailed(e.to_string()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CSV_HASH_CHUNK_BYTES];
     let mut total_bytes: u64 = 0;
@@ -5662,10 +5720,13 @@ pub fn verify_report_file(
             return Err(ReportError::EmptyCsvSha256);
         }
         let sibling = report_path.with_file_name("audit_report.csv");
-        if !sibling.exists() {
-            return Err(ReportError::CsvFileMissing(sibling.display().to_string()));
+        match fs::symlink_metadata(&sibling) {
+            Ok(_) => Some(sibling),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ReportError::CsvFileMissing(sibling.display().to_string()));
+            }
+            Err(err) => return Err(ReportError::ReadCsvFailed(err.to_string())),
         }
-        Some(sibling)
     };
 
     let verified_csv = csv_to_verify.is_some();
@@ -12305,6 +12366,241 @@ mod tests {
                 .any(|w| w.contains("could not be removed")),
             "expected backup cleanup warning when foreign file present: {:?}",
             res.warnings
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue19_signing_key_and_report_paths_fifo_device_and_swap_fail_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = make_isolated_temp_dir("issue19_fifo");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700 dir");
+
+        let make_fifo = |name: &str| {
+            let p = dir.join(name);
+            let status = Command::new("mkfifo")
+                .arg(&p)
+                .status()
+                .expect("create fifo");
+            assert!(status.success(), "mkfifo {name} must succeed");
+            p
+        };
+
+        let assert_not_regular_fast =
+            |label: &'static str, f: Box<dyn FnOnce() -> ReportError + Send>| {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let err = f();
+                    let _ = tx.send(err);
+                });
+                let err = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_else(|_| panic!("{label} hung instead of failing fast"));
+                assert!(
+                    matches!(err, ReportError::NotRegularFile(_)),
+                    "{label}: expected NotRegularFile, got {err}"
+                );
+            };
+
+        let key_fifo = make_fifo("key.fifo");
+        let report_fifo = make_fifo("report.fifo");
+        let csv_fifo = make_fifo("report_csv.fifo");
+        let pdf_fifo = make_fifo("report_pdf.fifo");
+        let pubkey_fifo = make_fifo("pubkey.fifo");
+
+        // Signing key: FIFO and /dev/null.
+        let kf = key_fifo.clone();
+        assert_not_regular_fast(
+            "signing key fifo",
+            Box::new(move || load_existing_signing_key(&kf).unwrap_err()),
+        );
+        assert_not_regular_fast(
+            "signing key /dev/null",
+            Box::new(|| load_existing_signing_key(Path::new("/dev/null")).unwrap_err()),
+        );
+
+        // Signing key: regular file swapped to FIFO after pre-check.
+        let key_swap = dir.join("swap.key");
+        fs::write(&key_swap, b"00".repeat(32)).expect("write dummy key file");
+        fs::set_permissions(&key_swap, fs::Permissions::from_mode(0o600)).expect("chmod 0600 key");
+        let key_swap_hook = key_swap.clone();
+        let key_fifo_swap = make_fifo("key_swap.fifo");
+        assert_not_regular_fast(
+            "signing key swap-to-fifo-after-check",
+            Box::new(move || {
+                read_secret_file_bounded_with_warnings_and_hook(
+                    &key_swap_hook,
+                    MAX_KEY_FILE_BYTES,
+                    || {
+                        let _ = fs::remove_file(&key_swap_hook);
+                        fs::rename(&key_fifo_swap, &key_swap_hook)
+                            .expect("swap key regular file to fifo");
+                    },
+                )
+                .unwrap_err()
+            }),
+        );
+
+        // Report JSON: FIFO and /dev/null.
+        let rf = report_fifo.clone();
+        assert_not_regular_fast(
+            "report json fifo",
+            Box::new(move || verify_report_file(&rf, VerifyOptions::default()).unwrap_err()),
+        );
+        assert_not_regular_fast(
+            "report json /dev/null",
+            Box::new(|| {
+                verify_report_file(Path::new("/dev/null"), VerifyOptions::default()).unwrap_err()
+            }),
+        );
+
+        // Generic report/CSV/PDF non-blocking helper: swap-after-check to FIFO.
+        let report_swap = dir.join("swap.json");
+        fs::write(&report_swap, b"{}").expect("write regular report file");
+        let report_swap_hook = report_swap.clone();
+        let swap_fifo = make_fifo("report_swap.fifo");
+        assert_not_regular_fast(
+            "report swap-to-fifo-after-check",
+            Box::new(move || {
+                open_regular_file_read_nonblocking_with_hook(
+                    &report_swap_hook,
+                    |e| ReportError::ReadReportFailed(e.to_string()),
+                    || {
+                        let _ = fs::remove_file(&report_swap_hook);
+                        fs::rename(&swap_fifo, &report_swap_hook)
+                            .expect("swap report regular file to fifo");
+                    },
+                )
+                .unwrap_err()
+            }),
+        );
+
+        // Build a valid signed 1.1.0 report bundle to test sibling CSV, PDF, and --expected-pubkey FIFOs.
+        let valid_dir = dir.join("bundle");
+        fs::create_dir_all(&valid_dir).unwrap();
+        let key_path = dir.join("valid.key");
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        fs::write(&key_path, format!("{}\n", hex::encode(sk.to_bytes()))).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let db_path = dir.join("bundle.db");
+        let mut store = AuditStore::open(&db_path).expect("open temp db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"ab".repeat(32),
+                20,
+                &[],
+            )
+            .expect("record empty scan run");
+        drop(store);
+        let export = export_reports(
+            &db_path,
+            &key_path,
+            &valid_dir,
+            false,
+            None,
+            DEFAULT_MIN_CONFIRMATIONS,
+            None,
+            false,
+        )
+        .expect("export valid bundle");
+        let valid_json = valid_dir.join("audit_report.json");
+
+        // --csv FIFO
+        let vj1 = valid_json.clone();
+        let cf = csv_fifo.clone();
+        assert_not_regular_fast(
+            "csv override fifo",
+            Box::new(move || {
+                verify_report_file(
+                    &vj1,
+                    VerifyOptions {
+                        csv_override: Some(&cf),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err()
+            }),
+        );
+
+        // --pdf FIFO
+        let vj2 = valid_json.clone();
+        let pf = pdf_fifo.clone();
+        assert_not_regular_fast(
+            "pdf override fifo",
+            Box::new(move || {
+                verify_report_file(
+                    &vj2,
+                    VerifyOptions {
+                        pdf_override: Some(&pf),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err()
+            }),
+        );
+
+        // --expected-pubkey FIFO
+        let vj3 = valid_json.clone();
+        let pkf = pubkey_fifo.to_string_lossy().into_owned();
+        assert_not_regular_fast(
+            "expected pubkey fifo",
+            Box::new(move || {
+                verify_report_file(
+                    &vj3,
+                    VerifyOptions {
+                        expected_pubkey: Some(&pkf),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err()
+            }),
+        );
+
+        // Sibling audit_report.csv FIFO
+        let csv_sibling_dir = dir.join("csv_sib");
+        fs::create_dir_all(&csv_sibling_dir).unwrap();
+        fs::copy(&valid_json, csv_sibling_dir.join("audit_report.json")).unwrap();
+        fs::rename(&csv_fifo, csv_sibling_dir.join("audit_report.csv")).unwrap();
+        let csj = csv_sibling_dir.join("audit_report.json");
+        assert_not_regular_fast(
+            "sibling csv fifo",
+            Box::new(move || verify_report_file(&csj, VerifyOptions::default()).unwrap_err()),
+        );
+
+        // Sibling audit_report.pdf FIFO
+        let pdf_sibling_dir = dir.join("pdf_sib");
+        fs::create_dir_all(&pdf_sibling_dir).unwrap();
+        fs::copy(&valid_json, pdf_sibling_dir.join("audit_report.json")).unwrap();
+        fs::copy(
+            valid_dir.join("audit_report.csv"),
+            pdf_sibling_dir.join("audit_report.csv"),
+        )
+        .unwrap();
+        fs::rename(&pdf_fifo, pdf_sibling_dir.join("audit_report.pdf")).unwrap();
+        let psj = pdf_sibling_dir.join("audit_report.json");
+        let epk = export.public_key_hex;
+        assert_not_regular_fast(
+            "sibling pdf fifo",
+            Box::new(move || {
+                verify_report_file(
+                    &psj,
+                    VerifyOptions {
+                        expected_pubkey: Some(&epk),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err()
+            }),
         );
 
         let _ = fs::remove_dir_all(&dir);

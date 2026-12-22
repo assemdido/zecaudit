@@ -69,13 +69,22 @@ flowchart LR
 
 ### Transport Security (TLS) and Chain Validation (`GetLightdInfo`)
 
-- **Pure-Rust WebPKI TLS (`https://`) & Bounded Streaming:** ZecAudit enables `tonic` with `tls-ring` and `tls-webpki-roots` (zero external OpenSSL system dependencies), split gRPC decoding limits (`8 MiB` for `CompactBlock` streams and `16 MiB` for raw transactions/metadata), incremental per-block `GetBlockRange` streaming with strict count, height-continuity, EOF, and cumulative chunk byte-budget (`16-512 MiB`) checks, bounded transparent transaction streams (`100,000` txs / `512 MiB` per derived address, aggregate `500,000` txs / `2 GiB` / `1,800s` across all derived addresses, and strict `10,000` derived-address cap clamping with clean near-cap empty-tail completion), explicit timeouts (`15s` connect, `60s` unary RPC and stream-open, `30s` per-message stream, and `600s`/`300s` total stream deadlines), and sanitized rejection of embedded URL userinfo/credentials, query-string tokens (`?token=...`), and URL fragments (`#...`). Any `--endpoint` beginning with `https://` automatically configures `ClientTlsConfig::new().with_webpki_roots()`, while plaintext `http://` remains allowed silently for loopback nodes (`127.0.0.1`, `localhost`, `[::1]`) and `regtest`.
+- **Pure-Rust WebPKI TLS (`https://`) & Bounded Streaming:** ZecAudit enables `tonic` with `tls-ring` and `tls-webpki-roots` (zero external OpenSSL system dependencies), split gRPC decoding limits (`8 MiB` for `CompactBlock` streams and `16 MiB` for raw transactions/metadata), incremental per-block `GetBlockRange` streaming with strict count, height-continuity, EOF, and cumulative chunk byte-budget (`16-512 MiB`) checks (automatically splitting oversized legitimate multi-block chunks down to single blocks, while still failing closed if a single block exceeds the budget), per-chunk transparent streaming with zero full `all_payments` retention in memory (transparent payments commit directly with each chunk so budget failures preserve prior committed progress), bounded transparent transaction streams (`100,000` txs / `512 MiB` per derived address, aggregate `500,000` txs / `500,000` payments / `2 GiB` / `1,800s` across all derived addresses, and strict `10,000` derived-address cap clamping with clean empty-tail completion inside the final batch), transient open/mid-stream retry with bounded backoff on both `GetTaddressTransactions` and `GetTaddressTxids` fallback (attempt-local staging prevents duplicate payments), strict fail-closed rejection of invalid transparent heights (`0`, `u64::MAX`, or above the chunk/end height) with surfaced counts and no checkpoint advance, quarantine of provably non-paying malformed transparent transactions (counted in `quarantined_transparent_txs`, flagged `transparent_stream_incomplete: true`, excluded from gap-limit activity, while unreadable or possibly-paying malformed transactions fail closed), explicit timeouts (`15s` connect, `60s` unary RPC and stream-open, `30s` per-message stream, and configurable `--compact-stream-timeout-secs` default `600`, `--taddr-stream-timeout-secs` default `300`, and `--taddr-total-timeout-secs` default `1800` with validated bounds; deadlines are checked **between messages**, so a single huge decode is bounded by the gRPC decoding size limit rather than stream deadlines, and large `--chunk-size` values may require raising `--compact-stream-timeout-secs`), and sanitized rejection of embedded URL userinfo/credentials, query-string tokens (`?token=...`), and URL fragments (`#...`). Any `--endpoint` beginning with `https://` automatically configures `ClientTlsConfig::new().with_webpki_roots()`, while plaintext `http://` remains allowed silently for loopback nodes (`127.0.0.1`, `localhost`, `[::1]`) and `regtest`.
 - **Default Rejection of Unencrypted Remote Endpoints (Behavior Change in v0.2.4):** On `--network mainnet` and `--network testnet`, remote, unparseable, or unrecognized plaintext `http://` endpoints (including `0.0.0.0`, `localhost.`, `::ffff:127.0.0.1`, and `100.64.0.0/10` CGNAT/Tailscale addresses) fail closed by default before connecting or opening SQLite (`ScanError::InsecureRemoteEndpoint`). Pass `--allow-insecure-remote` explicitly to override (which logs a prominent `stderr` warning). Plaintext `http://` to private/link-local LAN addresses (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `fc00::/7`, `fe80::/10`) is permitted with an explicit `stderr` warning recommending TLS or an encrypted tunnel.
 - **Automatic `GetLightdInfo` Chain Guard:** Before opening SQLite or issuing block/transaction queries, ZecAudit calls `GetLightdInfo` and validates `chain_name` and consensus Sapling activation heights:
   - `--network mainnet`: accepts only `main` or `mainnet` with canonical Mainnet `sapling_activation_height` (`419,200`).
   - `--network testnet`: accepts only `test` or `testnet` with canonical Testnet `sapling_activation_height` (`280,000`).
   - `--network regtest`: accepts `regtest` (and Zebra/Zaino Regtest servers reporting `test` with custom `sapling_activation_height < 280,000`, while still rejecting public Zcash Testnet and Mainnet).
-  Any mismatch aborts immediately with a sanitized error without creating or modifying the database.
+  Any mismatch aborts immediately with a sanitized error without creating or modifying the database. On `mainnet`/`testnet`, `--allow-sapling-activation-mismatch` explicitly overrides only the Sapling activation height check (`chain_name` mismatches still fail closed), emits a loud `stderr` warning naming expected vs. reported heights, and sets `summary.sapling_activation_override_used: true` in scan output only (**signed audit reports do NOT record use of this override**).
+
+### Server Compatibility Matrix (Tested Environments)
+
+| Server Stack | Network | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| `zebra 6.2.3` + `zainod 0.6.0-no-tls` + `zallet v0.1.0-beta.3` | `regtest` (NU6.3 / Ironwood) | Tested (local Z3 Regtest stack) | Verified local Regtest scan, memo decryption, and report export; `zainod` reports `chain_name = "test"` with custom Sapling height `< 280,000`. |
+| In-process mock `CompactTxStreamer` (automated test suite) | `regtest` (scan/stream/retry/reorg/memo/quarantine) | Tested (`cargo test --locked`) | Covers `GetBlockRange` continuity/auto-split, `GetTransaction` memo integrity, `GetTaddressTransactions` + `GetTaddressTxids` fallback/retry/quarantine, invalid heights, and budgets. |
+| `GetLightdInfo` & endpoint policy unit tests | `mainnet`, `testnet`, `regtest` | Tested (`cargo test --locked`) | Unit tests only (no live network connection in default CI). |
+| Public/live `mainnet` or `testnet` `lightwalletd` / hosted `zainod` | `mainnet`, `testnet` | Not run in automated offline CI | Only an opt-in `#[ignore]` live Mainnet TLS `GetLightdInfo` check exists (`cargo test -- --ignored`); no live-server compatibility claim is made for unrun environments. |
 
 ### Local SQLite Persistence, Idempotency, and Reorg Checkpoint Rollback
 
@@ -143,7 +152,7 @@ cargo build --release
 cargo test -- --ignored
 ```
 
-All 161 automated tests (160 offline default + 1 `#[ignore]` live Mainnet TLS check) verify:
+All 175 automated tests (174 offline default + 1 `#[ignore]` live Mainnet TLS check) verify:
 - Zero key leakage in `inspect-key` outputs and error messages, `64 KiB` regular-file bounds on key/pubkey inputs, `zeroize` buffer handling for raw UIVK and Ed25519 keys, symlink rejection and permissive Unix key-file (`0644`) warnings, and zero-allocation case-insensitive `UFVK` (`uview1...`/`uviewtest1...`) Least Privilege rejection.
 - `https://` WebPKI TLS endpoint configuration (client-only `tonic`, split `8 MiB`/`16 MiB` decoding limits, explicit `15s` connect, `60s` unary/stream-open, `30s` per-message, and `600s`/`300s` total stream deadlines, embedded URL credential rejection), incremental `GetBlockRange` count/continuity/EOF/byte-budget guardrails, fail-closed `32`-byte `CompactTx.txid` validation, mid-chunk retry isolation, fail-closed plaintext `http://` policy with `--allow-insecure-remote` opt-in, and live Mainnet TLS `GetLightdInfo` (`#[ignore]`).
 - `GetLightdInfo` `chain_name` and canonical Sapling activation height validation across `mainnet`, `testnet`, and `regtest`, plus `GetTransaction` memo `txid`, block-height, output-index, and decryption integrity checks.
@@ -204,7 +213,7 @@ zecaudit scan \
 
 When `--fetch-memos` is passed, each shielded payment records `memo_status` (`empty`, `text`, or `binary_or_non_utf8`) and sanitized `memo_text` (when `text`), while transparent outputs record `memo_status = "not_applicable"`. Even when a text memo is present, `sender_identified` remains `false` and `classification` remains `"Insufficient information / Unverifiable"` because a memo is self-declared free text, not cryptographic proof of identity.
 
-Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transparent_addresses_scanned: 40` across batches `0..20` and empty `20..40`):
+Example output (summary-only; per-payment rows are persisted atomically to SQLite and never retained in memory across chunks; first scan: `newly_inserted: 3`, `already_recorded: 0`, `transparent_addresses_scanned: 40` across batches `0..20` and empty `20..40`):
 
 ```json
 {
@@ -219,48 +228,6 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transpa
   "fetch_memos": true,
   "reorg_detected": false,
   "reorg_rollback_height": null,
-  "payments": [
-    {
-      "network": "regtest",
-      "txid": "12f458fb7f91dbc3464c47d0c2f42ce8c2509d84ed44e700b07ac84bb811d3b6",
-      "pool": "ironwood",
-      "output_index": 1,
-      "amount_zat": 150000000,
-      "block_height": 108,
-      "detected": true,
-      "sender_identified": false,
-      "classification": "Insufficient information / Unverifiable",
-      "limitations": "Ironwood (NU6.3) shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key. Decrypted memo is self-declared free text from the sender and is not cryptographic proof of sender identity.",
-      "memo_status": "text",
-      "memo_text": "Q4 Emergency Relief Grant"
-    },
-    {
-      "network": "regtest",
-      "txid": "6ce73842f4433c239551e4626333b3033d86d37e8e7cf2eb2c40dee058f1aec9",
-      "pool": "sapling",
-      "output_index": 1,
-      "amount_zat": 75000000,
-      "block_height": 108,
-      "detected": true,
-      "sender_identified": false,
-      "classification": "Insufficient information / Unverifiable",
-      "limitations": "Sapling shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key.",
-      "memo_status": "empty"
-    },
-    {
-      "network": "regtest",
-      "txid": "e65b5549ed24b7b02c242d785342de8d3ca0a022c628b2c094aafd8ebc64f80b",
-      "pool": "transparent",
-      "output_index": 0,
-      "amount_zat": 25000000,
-      "block_height": 110,
-      "detected": true,
-      "sender_identified": false,
-      "classification": "Insufficient information / Unverifiable",
-      "limitations": "Transparent output funded from a shielded pool (no transparent inputs): sender address and origin are cryptographically hidden on-chain and cannot be verified.",
-      "memo_status": "not_applicable"
-    }
-  ],
   "summary": {
     "transparent": { "count": 1, "total_zat": 25000000, "total_zec": "0.25000000" },
     "sapling": { "count": 1, "total_zat": 75000000, "total_zec": "0.75000000" },
@@ -268,7 +235,15 @@ Example output (first scan: `newly_inserted: 3`, `already_recorded: 0`, `transpa
     "ironwood": { "count": 1, "total_zat": 150000000, "total_zec": "1.50000000" },
     "total": { "count": 3, "total_zat": 250000000, "total_zec": "2.50000000" },
     "newly_inserted": 3,
-    "already_recorded": 0
+    "already_recorded": 0,
+    "grpc_requests": 44,
+    "allow_missing_prev_hash_used": false,
+    "missing_prev_hash_blocks": 0,
+    "invalid_transparent_heights": 0,
+    "quarantined_transparent_txs": 0,
+    "transparent_stream_incomplete": false,
+    "compact_chunk_splits": 0,
+    "sapling_activation_override_used": false
   }
 }
 ```

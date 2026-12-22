@@ -161,16 +161,48 @@ pub fn decode_uivk_str(
         .map_err(|_| KeyError::InvalidKeyMaterial)
 }
 
-/// Reads a UIVK file with strict regular-file and byte-size bounds into a `Zeroizing<String>`.
-pub(crate) fn read_uivk_file_bounded(
+/// Opens `path` for reading without blocking on FIFOs/devices (`O_NONBLOCK | O_CLOEXEC` on
+/// Linux/macOS) and validates `is_file()` both before open and via `fstat` on the opened handle.
+pub(crate) fn open_regular_file_read_nonblocking_with_hook<F>(
     path: &Path,
-    max_bytes: u64,
-) -> Result<Zeroizing<String>, KeyError> {
-    let file = File::open(path).map_err(|_| KeyError::ReadFileFailed)?;
+    before_open: F,
+) -> Result<File, KeyError>
+where
+    F: FnOnce(),
+{
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_file()
+    {
+        return Err(KeyError::NotRegularFile);
+    }
+    before_open();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o4000 | 0o2000000); // O_NONBLOCK | O_CLOEXEC
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004 | 0x1000000); // O_NONBLOCK | O_CLOEXEC
+    }
+    let file = opts.open(path).map_err(|_| KeyError::ReadFileFailed)?;
     let meta = file.metadata().map_err(|_| KeyError::ReadFileFailed)?;
     if !meta.is_file() {
         return Err(KeyError::NotRegularFile);
     }
+    Ok(file)
+}
+
+/// Reads a UIVK file with strict non-blocking regular-file and byte-size bounds into a
+/// `Zeroizing<String>`.
+pub(crate) fn read_uivk_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Zeroizing<String>, KeyError> {
+    let file = open_regular_file_read_nonblocking_with_hook(path, || {})?;
     let mut buf = Zeroizing::new(Vec::new());
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -336,5 +368,66 @@ mod tests {
         }
         assert!(starts_with_ignore_ascii_case("uview1abc", "uview1"));
         assert!(!starts_with_ignore_ascii_case("uv", "uview1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue19_uivk_fifo_device_and_swap_after_check_fail_promptly() {
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = make_temp_dir("issue19_fifo");
+        let fifo_path = dir.join("uivk.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("create fifo with mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+
+        let run_with_timeout = |label: &'static str, f: Box<dyn FnOnce() -> KeyError + Send>| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let err = f();
+                let _ = tx.send(err);
+            });
+            let err = rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{label} hung instead of failing fast"));
+            assert_eq!(err, KeyError::NotRegularFile, "{label}");
+        };
+
+        // 1. Direct FIFO path.
+        let p = fifo_path.clone();
+        run_with_timeout(
+            "uivk fifo",
+            Box::new(move || read_uivk_file_bounded(&p, MAX_KEY_FILE_BYTES).unwrap_err()),
+        );
+
+        // 2. Character device (/dev/null).
+        run_with_timeout(
+            "uivk /dev/null",
+            Box::new(|| {
+                read_uivk_file_bounded(Path::new("/dev/null"), MAX_KEY_FILE_BYTES).unwrap_err()
+            }),
+        );
+
+        // 3. Regular file swapped to FIFO after the pre-open metadata check.
+        let swap_path = dir.join("swap.uivk");
+        fs::write(&swap_path, b"placeholder").expect("write regular file");
+        let swap_in_hook = swap_path.clone();
+        let fifo_for_hook = fifo_path.clone();
+        run_with_timeout(
+            "uivk swap-to-fifo-after-check",
+            Box::new(move || {
+                open_regular_file_read_nonblocking_with_hook(&swap_in_hook, || {
+                    let _ = fs::remove_file(&swap_in_hook);
+                    fs::rename(&fifo_for_hook, &swap_in_hook).expect("swap regular file to fifo");
+                })
+                .unwrap_err()
+            }),
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,9 @@ use crate::report::{
 };
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
-    connect_and_validate_zaino, scan_output_to_json, scan_zaino_with_prev_hash_override,
+    GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS, GRPC_TADDR_SCAN_TOTAL_TIMEOUT_SECS,
+    GRPC_TADDR_STREAM_TIMEOUT_SECS, ScanDeadlines, ScanRuntimeOptions,
+    connect_and_validate_zaino_with_options, scan_output_to_json, scan_zaino_with_options,
     validate_gap_limit,
 };
 use crate::store::AuditStore;
@@ -95,6 +97,22 @@ enum Commands {
         /// Explicitly allow CompactBlock streams that omit prev_hash fields (rejected by default; weakens chain-continuity proof).
         #[arg(long, default_value_t = false)]
         allow_missing_prev_hash: bool,
+
+        /// Explicitly allow Mainnet/Testnet Sapling activation height mismatches reported by GetLightdInfo (rejected by default; emits a loud stderr warning and is NOT recorded in signed audit reports).
+        #[arg(long, default_value_t = false)]
+        allow_sapling_activation_mismatch: bool,
+
+        /// Total wall-clock deadline in seconds for each compact-block chunk stream (checked between messages; one huge decode is bounded by the decoding size limit, and large --chunk-size values may require raising this).
+        #[arg(long, default_value_t = GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS)]
+        compact_stream_timeout_secs: u64,
+
+        /// Total wall-clock deadline in seconds for each per-address transparent transaction stream (checked between messages; one huge decode is bounded by the decoding size limit).
+        #[arg(long, default_value_t = GRPC_TADDR_STREAM_TIMEOUT_SECS)]
+        taddr_stream_timeout_secs: u64,
+
+        /// Aggregate wall-clock deadline in seconds across the entire transparent scan phase (checked between messages; one huge decode is bounded by the decoding size limit).
+        #[arg(long, default_value_t = GRPC_TADDR_SCAN_TOTAL_TIMEOUT_SECS)]
+        taddr_total_timeout_secs: u64,
 
         /// Path to the local SQLite database for persisting scan runs and donations.
         #[arg(long, default_value = "zecaudit.db")]
@@ -248,8 +266,21 @@ async fn main() -> ExitCode {
             allow_gap,
             allow_insecure_remote,
             allow_missing_prev_hash,
+            allow_sapling_activation_mismatch,
+            compact_stream_timeout_secs,
+            taddr_stream_timeout_secs,
+            taddr_total_timeout_secs,
             db,
         } => {
+            let deadlines = ScanDeadlines {
+                compact_stream_timeout_secs,
+                taddr_stream_timeout_secs,
+                taddr_total_timeout_secs,
+            };
+            if let Err(err) = deadlines.validate() {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
             if let Err(err) = validate_gap_limit(gap_limit) {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
@@ -263,20 +294,22 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let (mut client, tip_height, initial_grpc_requests) = match connect_and_validate_zaino(
-                &endpoint,
-                network,
-                start_height,
-                allow_insecure_remote,
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let (mut client, tip_height, initial_grpc_requests, sapling_override_used) =
+                match connect_and_validate_zaino_with_options(
+                    &endpoint,
+                    network,
+                    start_height,
+                    allow_insecure_remote,
+                    allow_sapling_activation_mismatch,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
 
             let mut audit_store = match AuditStore::open(&db) {
                 Ok(s) => s,
@@ -286,7 +319,7 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let mut output = match scan_zaino_with_prev_hash_override(
+            let mut output = match scan_zaino_with_options(
                 &mut audit_store,
                 &mut client,
                 &uivk,
@@ -301,7 +334,13 @@ async fn main() -> ExitCode {
                 fetch_memos,
                 allow_gap,
                 initial_grpc_requests,
-                allow_missing_prev_hash,
+                #[allow(clippy::needless_update)]
+                ScanRuntimeOptions {
+                    deadlines,
+                    allow_missing_prev_hash,
+                    sapling_activation_override_used: sapling_override_used,
+                    ..Default::default()
+                },
             )
             .await
             {
@@ -590,7 +629,7 @@ mod tests {
     #[test]
     fn scan_summary_and_json_schema_match_contract() {
         let payments = sample_payments();
-        let mut summary = summarize_payments(&payments);
+        let mut summary = summarize_payments(&payments).expect("summarize payments");
         summary.newly_inserted = 3;
         summary.already_recorded = 0;
 
@@ -606,7 +645,6 @@ mod tests {
             fetch_memos: false,
             reorg_detected: false,
             reorg_rollback_height: None,
-            payments,
             summary,
             block_checkpoints: Vec::new(),
             max_used_transparent_index: None,
@@ -615,6 +653,7 @@ mod tests {
         let json = scan_output_to_json(&output).expect("serialize scan output");
         assert!(!json.contains("uivk"));
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert!(parsed.get("payments").is_none());
         assert_eq!(parsed["transparent_addresses_scanned"], 40);
         assert_eq!(parsed["reorg_detected"], false);
         assert_eq!(parsed["summary"]["transparent"]["total_zat"], 25_000_000);
@@ -625,6 +664,11 @@ mod tests {
         assert_eq!(parsed["summary"]["total"]["total_zec"], "2.50000000");
         assert_eq!(parsed["summary"]["newly_inserted"], 3);
         assert_eq!(parsed["summary"]["already_recorded"], 0);
+        assert_eq!(parsed["summary"]["invalid_transparent_heights"], 0);
+        assert_eq!(parsed["summary"]["quarantined_transparent_txs"], 0);
+        assert_eq!(parsed["summary"]["transparent_stream_incomplete"], false);
+        assert_eq!(parsed["summary"]["compact_chunk_splits"], 0);
+        assert_eq!(parsed["summary"]["sapling_activation_override_used"], false);
     }
 
     #[test]
@@ -3752,5 +3796,67 @@ mod tests {
             } => assert!(allow_immutable_db, "--allow-immutable-db must parse true"),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn issue22_cli_deadline_flags_defaults_and_bounds() {
+        let cli = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "dummy.uivk",
+            "--network",
+            "regtest",
+            "--endpoint",
+            "http://127.0.0.1:28137",
+        ])
+        .expect("default scan CLI args should parse");
+        let crate::Commands::Scan {
+            compact_stream_timeout_secs,
+            taddr_stream_timeout_secs,
+            taddr_total_timeout_secs,
+            allow_sapling_activation_mismatch,
+            ..
+        } = cli.command
+        else {
+            panic!("expected Scan subcommand");
+        };
+        assert_eq!(compact_stream_timeout_secs, 600);
+        assert_eq!(taddr_stream_timeout_secs, 300);
+        assert_eq!(taddr_total_timeout_secs, 1_800);
+        assert!(!allow_sapling_activation_mismatch);
+
+        let override_cli = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "dummy.uivk",
+            "--network",
+            "mainnet",
+            "--endpoint",
+            "https://example.invalid:443",
+            "--compact-stream-timeout-secs",
+            "1200",
+            "--taddr-stream-timeout-secs",
+            "600",
+            "--taddr-total-timeout-secs",
+            "3600",
+            "--allow-sapling-activation-mismatch",
+        ])
+        .expect("custom deadline and Sapling override CLI args should parse");
+        let crate::Commands::Scan {
+            compact_stream_timeout_secs: c2,
+            taddr_stream_timeout_secs: t2,
+            taddr_total_timeout_secs: a2,
+            allow_sapling_activation_mismatch: ov2,
+            ..
+        } = override_cli.command
+        else {
+            panic!("expected Scan subcommand");
+        };
+        assert_eq!(c2, 1200);
+        assert_eq!(t2, 600);
+        assert_eq!(a2, 3600);
+        assert!(ov2);
     }
 }
