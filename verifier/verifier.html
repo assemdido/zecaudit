@@ -567,6 +567,11 @@
       </div>
     </section>
 
+    <div id="progress-box" class="card hidden" role="status" aria-live="polite">
+      <div id="progress-phase" class="banner-title">Verifying report...</div>
+      <div id="progress-detail" class="subtitle">Preparing inputs...</div>
+    </div>
+
     <div id="results-root" class="hidden" aria-live="polite">
       <div id="verdict-banner" class="banner"></div>
 
@@ -613,8 +618,8 @@
         </div>
       </section>
 
-      <section class="card" id="section-payments">
-        <h2>6. Verified Payment Entries</h2>
+      <section class="card hidden" id="section-payments">
+        <h2 id="payments-heading"></h2>
         <div id="payments-container"></div>
       </section>
 
@@ -637,17 +642,84 @@
     var MAX_REPORT_JSON_BYTES = 64 * 1024 * 1024;
     var MAX_REPORT_CSV_BYTES = 128 * 1024 * 1024;
     var MAX_REPORT_PDF_BYTES = 128 * 1024 * 1024;
+    var MAX_JSON_DEPTH = 32;
+    var MAX_PAYMENT_COUNT = 50000;
+    var MAX_JSON_ARRAY_ELEMENTS = 100000;
+    var MAX_JSON_OBJECT_KEYS = 1024;
+    var MAX_JSON_NUMBER_CHARS = 64;
+    var PARSE_CHAR_YIELD_INTERVAL = 65536;
+    var MAX_ZCASH_SUPPLY_ZAT = 2100000000000000n;
+    var VERIFICATION_CHUNK_SIZE = 250;
+    var RENDER_CHUNK_SIZE = 100;
+    var SHA256_PUREJS_YIELD_BLOCKS = 4096;
+    var JSON_PARSE_YIELD_OPS = 2048;
+
+    function hasOwn(obj, key) {
+      return obj !== null && obj !== undefined && Object.prototype.hasOwnProperty.call(obj, key);
+    }
+
+    var SUPPORTED_SCHEMA_VERSION_SET = new Set(["1.0.0", "1.1.0"]);
     var SUPPORTED_REPORT_SCHEMA_VERSIONS = Object.freeze(
       Object.assign(Object.create(null), { "1.0.0": true, "1.1.0": true })
     );
+    var SUPPORTED_REPORT_NETWORKS = new Set(["mainnet", "testnet", "regtest"]);
     var VALID_POOL_COVERAGE_STATUSES = new Set([
       "scanned",
       "partial",
       "not_scanned",
       "not_recorded"
     ]);
+    var RELEASED_V02_VERSIONS = new Set([
+      "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7"
+    ]);
+    var LEGACY_CSV_COLUMNS = new Set([
+      "network",
+      "block_height",
+      "txid",
+      "pool",
+      "output_index",
+      "amount_zat",
+      "amount_zec",
+      "detected",
+      "sender_identified",
+      "classification",
+      "limitations",
+      "memo_status"
+    ]);
+    var MODERN_EXTRA_CSV_COLUMNS = new Set([
+      "confirmations",
+      "verification_status",
+      "risk_assessment"
+    ]);
+    var CLASSIFICATION_NO_RISK_INDICATORS = "No automated risk flags triggered (not an AML/compliance clearance)";
+    var CLASSIFICATION_UNVERIFIABLE = "Insufficient information / Unverifiable";
+
+    function yieldToEventLoop() {
+      return new Promise(function (resolve) {
+        setTimeout(resolve, 0);
+      });
+    }
 
     var DISPLAY_STRIP_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+    var CSV_WS_OR_INVISIBLE_RE = /[\s\u0085\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+
+    function asciiTrim(str) {
+      return String(str).replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "");
+    }
+
+    function asciiToLowerCase(str) {
+      var s = String(str);
+      var out = "";
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c >= 0x41 && c <= 0x5a) {
+          out += String.fromCharCode(c + 32);
+        } else {
+          out += s.charAt(i);
+        }
+      }
+      return out;
+    }
 
     function sanitizeDisplayText(val, preserveNewlines) {
       if (val === null || val === undefined) {
@@ -705,7 +777,7 @@
     }
 
     function utf8DecodeStrict(bytes) {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     }
 
     // =========================================================================
@@ -860,7 +932,68 @@
       return out;
     }
 
-    async function sha256(bytes) {
+    async function sha256PureJsAsync(bytes, opts) {
+      var len = bytes.length;
+      if (len > MAX_REPORT_CSV_BYTES) {
+        throw new Error("SHA-256 input exceeds maximum allowed size of " + MAX_REPORT_CSV_BYTES + " bytes");
+      }
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
+      var bitLenHi = Math.floor(len / 0x20000000);
+      var bitLenLo = (len << 3) >>> 0;
+      var padLen = ((len + 9 + 63) & ~63);
+      var padded = new Uint8Array(padLen);
+      padded.set(bytes);
+      padded[len] = 0x80;
+      var dv = new DataView(padded.buffer);
+      dv.setUint32(padLen - 8, bitLenHi, false);
+      dv.setUint32(padLen - 4, bitLenLo, false);
+
+      var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+      var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+      var w = new Uint32Array(64);
+      var blockCount = 0;
+
+      for (var off = 0; off < padLen; off += 64) {
+        if (blockCount > 0 && (blockCount % SHA256_PUREJS_YIELD_BLOCKS) === 0) {
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            return null;
+          }
+        }
+        blockCount++;
+        for (var i = 0; i < 16; i++) {
+          w[i] = dv.getUint32(off + i * 4, false);
+        }
+        for (var j = 16; j < 64; j++) {
+          var s0 = ((w[j - 15] >>> 7) | (w[j - 15] << 25)) ^ ((w[j - 15] >>> 18) | (w[j - 15] << 14)) ^ (w[j - 15] >>> 3);
+          var s1 = ((w[j - 2] >>> 17) | (w[j - 2] << 15)) ^ ((w[j - 2] >>> 19) | (w[j - 2] << 13)) ^ (w[j - 2] >>> 10);
+          w[j] = (w[j - 16] + s0 + w[j - 7] + s1) >>> 0;
+        }
+        var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+        for (var k = 0; k < 64; k++) {
+          var S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+          var ch = (e & f) ^ (~e & g);
+          var temp1 = (h + S1 + ch + SHA256_K[k] + w[k]) >>> 0;
+          var S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+          var maj = (a & b) ^ (a & c) ^ (b & c);
+          var temp2 = (S0 + maj) >>> 0;
+          h = g; g = f; f = e; e = (d + temp1) >>> 0;
+          d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+        }
+        h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+        h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+      }
+
+      var out = new Uint8Array(32);
+      var outDv = new DataView(out.buffer);
+      outDv.setUint32(0, h0, false); outDv.setUint32(4, h1, false);
+      outDv.setUint32(8, h2, false); outDv.setUint32(12, h3, false);
+      outDv.setUint32(16, h4, false); outDv.setUint32(20, h5, false);
+      outDv.setUint32(24, h6, false); outDv.setUint32(28, h7, false);
+      return out;
+    }
+
+    async function sha256(bytes, opts) {
       if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function") {
         try {
           var buf = await crypto.subtle.digest("SHA-256", bytes);
@@ -869,7 +1002,11 @@
           // Fall through to pure-JS SHA-256.
         }
       }
-      return { bytes: sha256PureJs(bytes), backend: "Pure-JS fallback" };
+      var pure = await sha256PureJsAsync(bytes, opts);
+      if (pure === null) {
+        return { cancelled: true, bytes: null, backend: "Pure-JS fallback" };
+      }
+      return { bytes: pure, backend: "Pure-JS fallback" };
     }
 
     // =========================================================================
@@ -1065,9 +1202,28 @@
       this.negative = Boolean(negative);
     }
 
-    function parseStrictJson(text) {
+    function parseStrictJson(text, options) {
+      if (typeof text !== "string") {
+        throw new Error("JSON input must be a string");
+      }
+      if (text.length > MAX_REPORT_JSON_BYTES) {
+        throw new Error("JSON input exceeds maximum allowed size of " + MAX_REPORT_JSON_BYTES + " bytes");
+      }
+      var maxDepth = (options && typeof options.maxDepth === "number" && options.maxDepth > 0)
+        ? options.maxDepth
+        : MAX_JSON_DEPTH;
+      var maxArrayLen = (options && typeof options.maxArrayLen === "number" && options.maxArrayLen >= 0)
+        ? options.maxArrayLen
+        : MAX_JSON_ARRAY_ELEMENTS;
+      var maxObjectKeys = (options && typeof options.maxObjectKeys === "number" && options.maxObjectKeys >= 0)
+        ? options.maxObjectKeys
+        : MAX_JSON_OBJECT_KEYS;
+      var maxNumberChars = (options && typeof options.maxNumberChars === "number" && options.maxNumberChars > 0)
+        ? options.maxNumberChars
+        : MAX_JSON_NUMBER_CHARS;
       var i = 0;
       var len = text.length;
+      var depth = 0;
 
       function skipWs() {
         while (i < len) {
@@ -1160,6 +1316,9 @@
           i++;
         } else if (text.charCodeAt(i) >= 0x31 && text.charCodeAt(i) <= 0x39) {
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
         } else {
@@ -1171,6 +1330,9 @@
           i++;
           var fracStart = i;
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
           if (i === fracStart) {
@@ -1185,11 +1347,17 @@
           }
           var expStart = i;
           while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
             i++;
           }
           if (i === expStart) {
             throw new Error("Invalid exponent at position " + start);
           }
+        }
+        if (i - start > maxNumberChars) {
+          throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
         }
         var raw = text.slice(start, i);
         if (isFloat) {
@@ -1199,14 +1367,22 @@
       }
 
       function parseArray() {
+        depth++;
+        if (depth > maxDepth) {
+          throw new Error("JSON nesting depth exceeds maximum allowed depth of " + maxDepth);
+        }
         i++; // '['
         skipWs();
         var arr = [];
         if (i < len && text.charCodeAt(i) === 0x5d) {
           i++;
+          depth--;
           return arr;
         }
         while (i < len) {
+          if (arr.length >= maxArrayLen) {
+            throw new Error("JSON array length exceeds maximum allowed limit of " + maxArrayLen);
+          }
           arr.push(parseValue());
           skipWs();
           if (i < len && text.charCodeAt(i) === 0x2c) {
@@ -1214,6 +1390,7 @@
             skipWs();
           } else if (i < len && text.charCodeAt(i) === 0x5d) {
             i++;
+            depth--;
             return arr;
           } else {
             throw new Error("Expected ',' or ']' in array at position " + i);
@@ -1223,19 +1400,29 @@
       }
 
       function parseObject() {
+        depth++;
+        if (depth > maxDepth) {
+          throw new Error("JSON nesting depth exceeds maximum allowed depth of " + maxDepth);
+        }
         i++; // '{'
         skipWs();
         var obj = Object.create(null);
+        var keyCount = 0;
         if (i < len && text.charCodeAt(i) === 0x7d) {
           i++;
+          depth--;
           return obj;
         }
         while (i < len) {
+          if (keyCount >= maxObjectKeys) {
+            throw new Error("JSON object key count exceeds maximum allowed limit of " + maxObjectKeys);
+          }
+          keyCount++;
           if (text.charCodeAt(i) !== 0x22) {
             throw new Error("Expected object key string at position " + i);
           }
           var key = parseString();
-          if (Object.prototype.hasOwnProperty.call(obj, key)) {
+          if (hasOwn(obj, key)) {
             throw new Error("Duplicate JSON key '" + key + "'");
           }
           skipWs();
@@ -1244,13 +1431,20 @@
           }
           i++;
           skipWs();
-          obj[key] = parseValue();
+          var val = parseValue();
+          Object.defineProperty(obj, key, {
+            value: val,
+            enumerable: true,
+            writable: true,
+            configurable: true
+          });
           skipWs();
           if (i < len && text.charCodeAt(i) === 0x2c) {
             i++;
             skipWs();
           } else if (i < len && text.charCodeAt(i) === 0x7d) {
             i++;
+            depth--;
             return obj;
           } else {
             throw new Error("Expected ',' or '}' in object at position " + i);
@@ -1276,6 +1470,338 @@
       }
 
       var result = parseValue();
+      skipWs();
+      if (i !== len) {
+        throw new Error("Trailing characters after JSON value at position " + i);
+      }
+      return result;
+    }
+
+    var CANCELLED_SENTINEL = Object.freeze(Object.create(null));
+
+    async function parseStrictJsonAsync(text, options) {
+      if (typeof text !== "string") {
+        throw new Error("JSON input must be a string");
+      }
+      if (text.length > MAX_REPORT_JSON_BYTES) {
+        throw new Error("JSON input exceeds maximum allowed size of " + MAX_REPORT_JSON_BYTES + " bytes");
+      }
+      var maxDepth = (options && typeof options.maxDepth === "number" && options.maxDepth > 0)
+        ? options.maxDepth
+        : MAX_JSON_DEPTH;
+      var maxArrayLen = (options && typeof options.maxArrayLen === "number" && options.maxArrayLen >= 0)
+        ? options.maxArrayLen
+        : MAX_JSON_ARRAY_ELEMENTS;
+      var maxObjectKeys = (options && typeof options.maxObjectKeys === "number" && options.maxObjectKeys >= 0)
+        ? options.maxObjectKeys
+        : MAX_JSON_OBJECT_KEYS;
+      var maxNumberChars = (options && typeof options.maxNumberChars === "number" && options.maxNumberChars > 0)
+        ? options.maxNumberChars
+        : MAX_JSON_NUMBER_CHARS;
+      var isCancelled = options && typeof options.isCancelled === "function" ? options.isCancelled : null;
+      var onProgress = options && typeof options.onProgress === "function" ? options.onProgress : null;
+      var i = 0;
+      var len = text.length;
+      var depth = 0;
+      var ops = 0;
+
+      function skipWs() {
+        while (i < len) {
+          var c = text.charCodeAt(i);
+          if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+
+      async function maybeYield() {
+        ops++;
+        if (ops >= JSON_PARSE_YIELD_OPS) {
+          ops = 0;
+          if (onProgress) {
+            onProgress({
+              phase: "Parsing JSON...",
+              detail: "Parsed " + i + " / " + len + " chars",
+              done: i,
+              total: len
+            });
+          }
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            throw CANCELLED_SENTINEL;
+          }
+        }
+      }
+
+      async function parseString() {
+        if (text.charCodeAt(i) !== 0x22) {
+          throw new Error("Expected '\"' at position " + i);
+        }
+        i++;
+        var chunks = [];
+        var segStart = i;
+        var scannedSinceYield = 0;
+        while (i < len) {
+          if (scannedSinceYield >= PARSE_CHAR_YIELD_INTERVAL) {
+            if (i > segStart) {
+              chunks.push(text.slice(segStart, i));
+              segStart = i;
+            }
+            scannedSinceYield = 0;
+            if (onProgress) {
+              onProgress({
+                phase: "Parsing JSON...",
+                detail: "Parsed " + i + " / " + len + " chars",
+                done: i,
+                total: len
+              });
+            }
+            await yieldToEventLoop();
+            if (isCancelled && isCancelled()) {
+              throw CANCELLED_SENTINEL;
+            }
+          }
+          var ch = text.charCodeAt(i);
+          if (ch === 0x22) {
+            if (i > segStart) {
+              chunks.push(text.slice(segStart, i));
+            }
+            i++;
+            return chunks.length === 1 ? chunks[0] : chunks.join("");
+          }
+          if (ch < 0x20) {
+            throw new Error("Unescaped control character in JSON string at position " + i);
+          }
+          if (ch === 0x5c) {
+            if (i > segStart) {
+              chunks.push(text.slice(segStart, i));
+            }
+            i++;
+            if (i >= len) {
+              throw new Error("Unterminated escape sequence in JSON string");
+            }
+            var esc = text.charAt(i++);
+            scannedSinceYield += 2;
+            switch (esc) {
+              case "\"": chunks.push("\""); break;
+              case "\\": chunks.push("\\"); break;
+              case "/": chunks.push("/"); break;
+              case "b": chunks.push("\b"); break;
+              case "f": chunks.push("\f"); break;
+              case "n": chunks.push("\n"); break;
+              case "r": chunks.push("\r"); break;
+              case "t": chunks.push("\t"); break;
+              case "u": {
+                var hex = text.slice(i, i + 4);
+                if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+                  throw new Error("Invalid \\u escape at position " + i);
+                }
+                i += 4;
+                scannedSinceYield += 4;
+                var codeUnit = parseInt(hex, 16);
+                if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+                  if (text.charCodeAt(i) !== 0x5c || text.charAt(i + 1) !== "u") {
+                    throw new Error("Unpaired high surrogate in JSON string at position " + (i - 4));
+                  }
+                  var lowHex = text.slice(i + 2, i + 6);
+                  if (!/^[0-9a-fA-F]{4}$/.test(lowHex)) {
+                    throw new Error("Invalid low surrogate \\u escape at position " + (i + 2));
+                  }
+                  var lowUnit = parseInt(lowHex, 16);
+                  if (lowUnit < 0xdc00 || lowUnit > 0xdfff) {
+                    throw new Error("Invalid low surrogate in JSON string at position " + (i + 2));
+                  }
+                  i += 6;
+                  scannedSinceYield += 6;
+                  chunks.push(String.fromCharCode(codeUnit, lowUnit));
+                } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+                  throw new Error("Unpaired low surrogate in JSON string at position " + (i - 4));
+                } else {
+                  chunks.push(String.fromCharCode(codeUnit));
+                }
+                break;
+              }
+              default:
+                throw new Error("Invalid escape '\\" + esc + "' at position " + (i - 1));
+            }
+            segStart = i;
+          } else {
+            i++;
+            scannedSinceYield++;
+          }
+        }
+        throw new Error("Unterminated JSON string");
+      }
+
+      function parseNumber() {
+        var start = i;
+        if (text.charCodeAt(i) === 0x2d) {
+          i++;
+        }
+        if (i >= len) {
+          throw new Error("Unexpected end of number at position " + start);
+        }
+        if (text.charCodeAt(i) === 0x30) {
+          i++;
+        } else if (text.charCodeAt(i) >= 0x31 && text.charCodeAt(i) <= 0x39) {
+          while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
+            i++;
+          }
+        } else {
+          throw new Error("Invalid number at position " + start);
+        }
+        var isFloat = false;
+        if (i < len && text.charCodeAt(i) === 0x2e) {
+          isFloat = true;
+          i++;
+          var fracStart = i;
+          while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
+            i++;
+          }
+          if (i === fracStart) {
+            throw new Error("Invalid fractional number at position " + start);
+          }
+        }
+        if (i < len && (text.charCodeAt(i) === 0x65 || text.charCodeAt(i) === 0x45)) {
+          isFloat = true;
+          i++;
+          if (i < len && (text.charCodeAt(i) === 0x2b || text.charCodeAt(i) === 0x2d)) {
+            i++;
+          }
+          var expStart = i;
+          while (i < len && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) {
+            if (i - start >= maxNumberChars) {
+              throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+            }
+            i++;
+          }
+          if (i === expStart) {
+            throw new Error("Invalid exponent at position " + start);
+          }
+        }
+        if (i - start > maxNumberChars) {
+          throw new Error("JSON number token exceeds maximum allowed length of " + maxNumberChars + " characters at position " + start);
+        }
+        var raw = text.slice(start, i);
+        if (isFloat) {
+          return Number(raw);
+        }
+        return new JsonInt(BigInt(raw), raw.charCodeAt(0) === 0x2d);
+      }
+
+      async function parseArray() {
+        depth++;
+        if (depth > maxDepth) {
+          throw new Error("JSON nesting depth exceeds maximum allowed depth of " + maxDepth);
+        }
+        i++; // '['
+        skipWs();
+        var arr = [];
+        if (i < len && text.charCodeAt(i) === 0x5d) {
+          i++;
+          depth--;
+          return arr;
+        }
+        while (i < len) {
+          if (arr.length >= maxArrayLen) {
+            throw new Error("JSON array length exceeds maximum allowed limit of " + maxArrayLen);
+          }
+          arr.push(await parseValue());
+          skipWs();
+          if (i < len && text.charCodeAt(i) === 0x2c) {
+            i++;
+            skipWs();
+          } else if (i < len && text.charCodeAt(i) === 0x5d) {
+            i++;
+            depth--;
+            return arr;
+          } else {
+            throw new Error("Expected ',' or ']' in array at position " + i);
+          }
+        }
+        throw new Error("Unterminated JSON array");
+      }
+
+      async function parseObject() {
+        depth++;
+        if (depth > maxDepth) {
+          throw new Error("JSON nesting depth exceeds maximum allowed depth of " + maxDepth);
+        }
+        i++; // '{'
+        skipWs();
+        var obj = Object.create(null);
+        var keyCount = 0;
+        if (i < len && text.charCodeAt(i) === 0x7d) {
+          i++;
+          depth--;
+          return obj;
+        }
+        while (i < len) {
+          if (keyCount >= maxObjectKeys) {
+            throw new Error("JSON object key count exceeds maximum allowed limit of " + maxObjectKeys);
+          }
+          keyCount++;
+          if (text.charCodeAt(i) !== 0x22) {
+            throw new Error("Expected object key string at position " + i);
+          }
+          var key = await parseString();
+          if (hasOwn(obj, key)) {
+            throw new Error("Duplicate JSON key '" + key + "'");
+          }
+          skipWs();
+          if (i >= len || text.charCodeAt(i) !== 0x3a) {
+            throw new Error("Expected ':' after key '" + key + "' at position " + i);
+          }
+          i++;
+          skipWs();
+          var val = await parseValue();
+          Object.defineProperty(obj, key, {
+            value: val,
+            enumerable: true,
+            writable: true,
+            configurable: true
+          });
+          skipWs();
+          if (i < len && text.charCodeAt(i) === 0x2c) {
+            i++;
+            skipWs();
+          } else if (i < len && text.charCodeAt(i) === 0x7d) {
+            i++;
+            depth--;
+            return obj;
+          } else {
+            throw new Error("Expected ',' or '}' in object at position " + i);
+          }
+        }
+        throw new Error("Unterminated JSON object");
+      }
+
+      async function parseValue() {
+        await maybeYield();
+        skipWs();
+        if (i >= len) {
+          throw new Error("Unexpected end of JSON input");
+        }
+        var ch = text.charCodeAt(i);
+        if (ch === 0x7b) return parseObject();
+        if (ch === 0x5b) return parseArray();
+        if (ch === 0x22) return parseString();
+        if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) return parseNumber();
+        if (text.startsWith("true", i)) { i += 4; return true; }
+        if (text.startsWith("false", i)) { i += 5; return false; }
+        if (text.startsWith("null", i)) { i += 4; return null; }
+        throw new Error("Unexpected token at position " + i);
+      }
+
+      var result = await parseValue();
       skipWs();
       if (i !== len) {
         throw new Error("Trailing characters after JSON value at position " + i);
@@ -1330,34 +1856,42 @@
     ]);
 
     function isPlainObject(v) {
-      return v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof JsonInt);
+      if (v === null || typeof v !== "object" || Array.isArray(v) || v instanceof JsonInt) {
+        return false;
+      }
+      var proto = Object.getPrototypeOf(v);
+      return proto === null || proto === Object.prototype;
     }
 
     function assertAllowedKeys(obj, allowedList, ctx) {
       if (!isPlainObject(obj)) {
         throw new Error(ctx + " must be a JSON object");
       }
-      var allowed = Object.create(null);
-      for (var i = 0; i < allowedList.length; i++) {
-        allowed[allowedList[i]] = true;
-      }
+      var allowed = new Set(allowedList);
       var keys = Object.keys(obj);
       for (var j = 0; j < keys.length; j++) {
-        if (!allowed[keys[j]]) {
+        if (!allowed.has(keys[j])) {
           throw new Error("Unknown field '" + keys[j] + "' in " + ctx);
         }
       }
     }
 
+    function reqObj(obj, key, ctx) {
+      if (!hasOwn(obj, key) || !isPlainObject(obj[key])) {
+        throw new Error("Missing or non-object field '" + key + "' in " + ctx);
+      }
+      return obj[key];
+    }
+
     function reqString(obj, key, ctx) {
-      if (!Object.prototype.hasOwnProperty.call(obj, key) || typeof obj[key] !== "string") {
+      if (!hasOwn(obj, key) || typeof obj[key] !== "string") {
         throw new Error("Missing or non-string field '" + key + "' in " + ctx);
       }
       return obj[key];
     }
 
     function optString(obj, key, ctx) {
-      if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === null) {
+      if (!hasOwn(obj, key) || obj[key] === null) {
         return null;
       }
       if (typeof obj[key] !== "string") {
@@ -1367,14 +1901,14 @@
     }
 
     function reqBool(obj, key, ctx) {
-      if (!Object.prototype.hasOwnProperty.call(obj, key) || typeof obj[key] !== "boolean") {
+      if (!hasOwn(obj, key) || typeof obj[key] !== "boolean") {
         throw new Error("Missing or non-boolean field '" + key + "' in " + ctx);
       }
       return obj[key];
     }
 
     function optBool(obj, key, ctx) {
-      if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === null) {
+      if (!hasOwn(obj, key) || obj[key] === null) {
         return null;
       }
       if (typeof obj[key] !== "boolean") {
@@ -1384,7 +1918,7 @@
     }
 
     function reqBigIntRange(obj, key, minVal, maxVal, ctx) {
-      if (!Object.prototype.hasOwnProperty.call(obj, key) || !(obj[key] instanceof JsonInt)) {
+      if (!hasOwn(obj, key) || !(obj[key] instanceof JsonInt)) {
         throw new Error("Missing or non-integer field '" + key + "' in " + ctx);
       }
       if (minVal >= 0n && obj[key].negative) {
@@ -1398,7 +1932,7 @@
     }
 
     function optBigIntRange(obj, key, minVal, maxVal, ctx) {
-      if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === null) {
+      if (!hasOwn(obj, key) || obj[key] === null) {
         return null;
       }
       if (!(obj[key] instanceof JsonInt)) {
@@ -1444,7 +1978,7 @@
         throw new Error("Invalid pool_coverage status '" + status + "' in " + ctx);
       }
       var ranges = [];
-      if (Object.prototype.hasOwnProperty.call(raw, "scanned_ranges")) {
+      if (hasOwn(raw, "scanned_ranges")) {
         ranges = parseStringArray(raw.scanned_ranges, ctx + ".scanned_ranges");
       }
       return {
@@ -1456,10 +1990,10 @@
     function validatePoolCoverage(raw, ctx) {
       assertAllowedKeys(raw, ["transparent", "sapling", "orchard", "ironwood"], ctx);
       return {
-        transparent: validatePoolCoverageEntry(raw.transparent, ctx + ".transparent"),
-        sapling: validatePoolCoverageEntry(raw.sapling, ctx + ".sapling"),
-        orchard: validatePoolCoverageEntry(raw.orchard, ctx + ".orchard"),
-        ironwood: validatePoolCoverageEntry(raw.ironwood, ctx + ".ironwood")
+        transparent: validatePoolCoverageEntry(reqObj(raw, "transparent", ctx), ctx + ".transparent"),
+        sapling: validatePoolCoverageEntry(reqObj(raw, "sapling", ctx), ctx + ".sapling"),
+        orchard: validatePoolCoverageEntry(reqObj(raw, "orchard", ctx), ctx + ".orchard"),
+        ironwood: validatePoolCoverageEntry(reqObj(raw, "ironwood", ctx), ctx + ".ironwood")
       };
     }
 
@@ -1508,7 +2042,7 @@
 
     function validateBundleManifest(raw, ctx) {
       assertAllowedKeys(raw, ["payload", "signature"], ctx);
-      var rawPayload = raw.payload;
+      var rawPayload = reqObj(raw, "payload", ctx);
       assertAllowedKeys(
         rawPayload,
         [
@@ -1531,19 +2065,58 @@
       };
       return {
         payload: payload,
-        signature: validateSignatureBlock(raw.signature, ctx + ".signature")
+        signature: validateSignatureBlock(reqObj(raw, "signature", ctx), ctx + ".signature")
       };
     }
 
-    function validateSignedReport(raw) {
+    var PAYMENT_ALLOWED_KEYS = [
+      "network", "txid", "pool", "output_index", "amount_zat", "amount_zec",
+      "block_height", "confirmations", "detected", "sender_identified",
+      "verification_status", "risk_assessment", "classification",
+      "limitations", "memo_status", "memo"
+    ];
+
+    function validatePaymentEntry(rp, pctx) {
+      assertAllowedKeys(rp, PAYMENT_ALLOWED_KEYS, pctx);
+      var pool = reqString(rp, "pool", pctx);
+      if (!VALID_POOLS.has(pool)) {
+        throw new Error("Invalid pool '" + pool + "' in " + pctx);
+      }
+      var memoStatus = reqString(rp, "memo_status", pctx);
+      if (!VALID_MEMO_STATUSES.has(memoStatus)) {
+        throw new Error("Invalid memo_status '" + memoStatus + "' in " + pctx);
+      }
+      if (!hasOwn(rp, "memo")) {
+        throw new Error("Missing field 'memo' in " + pctx);
+      }
+      return {
+        network: reqString(rp, "network", pctx),
+        txid: reqString(rp, "txid", pctx),
+        pool: pool,
+        output_index: reqBigIntRange(rp, "output_index", 0n, U32_MAX, pctx),
+        amount_zat: reqBigIntRange(rp, "amount_zat", 0n, U64_MAX, pctx),
+        amount_zec: reqString(rp, "amount_zec", pctx),
+        block_height: reqBigIntRange(rp, "block_height", 0n, U64_MAX, pctx),
+        confirmations: optBigIntRange(rp, "confirmations", 0n, U64_MAX, pctx),
+        detected: reqBool(rp, "detected", pctx),
+        sender_identified: reqBool(rp, "sender_identified", pctx),
+        verification_status: optString(rp, "verification_status", pctx),
+        risk_assessment: optString(rp, "risk_assessment", pctx),
+        classification: reqString(rp, "classification", pctx),
+        limitations: reqString(rp, "limitations", pctx),
+        memo_status: memoStatus,
+        memo: optString(rp, "memo", pctx)
+      };
+    }
+
+    function validateReportEnvelope(raw) {
       assertAllowedKeys(
         raw,
         ["metadata", "methodology_and_limitations", "summary", "payments", "csv_sha256", "signature", "bundle_manifest"],
         "SignedAuditReport"
       );
 
-      // metadata (exact ReportMetadata schema with v0.1.x and 1.1.0 optional fields)
-      var rawMeta = raw.metadata;
+      var rawMeta = reqObj(raw, "metadata", "SignedAuditReport");
       assertAllowedKeys(
         rawMeta,
         [
@@ -1560,12 +2133,12 @@
       );
 
       var schemaVersion = reqString(rawMeta, "report_schema_version", "metadata");
-      if (!Object.prototype.hasOwnProperty.call(SUPPORTED_REPORT_SCHEMA_VERSIONS, schemaVersion)) {
+      if (!SUPPORTED_SCHEMA_VERSION_SET.has(schemaVersion) || !hasOwn(SUPPORTED_REPORT_SCHEMA_VERSIONS, schemaVersion)) {
         throw new Error("Unsupported report_schema_version '" + schemaVersion + "' (supported: 1.0.0, 1.1.0)");
       }
-      var hasPoolCoverage = Object.prototype.hasOwnProperty.call(rawMeta, "pool_coverage") && rawMeta.pool_coverage !== null;
-      var hasPrevHashOverride = Object.prototype.hasOwnProperty.call(rawMeta, "missing_prev_hash_override") && rawMeta.missing_prev_hash_override !== null;
-      var hasBundleManifest = Object.prototype.hasOwnProperty.call(raw, "bundle_manifest") && raw.bundle_manifest !== null;
+      var hasPoolCoverage = hasOwn(rawMeta, "pool_coverage") && rawMeta.pool_coverage !== null;
+      var hasPrevHashOverride = hasOwn(rawMeta, "missing_prev_hash_override") && rawMeta.missing_prev_hash_override !== null;
+      var hasBundleManifest = hasOwn(raw, "bundle_manifest") && raw.bundle_manifest !== null;
 
       if (schemaVersion === "1.0.0") {
         if (hasPoolCoverage) {
@@ -1582,18 +2155,18 @@
       }
 
       var scannedRanges = [];
-      if (Object.prototype.hasOwnProperty.call(rawMeta, "scanned_ranges")) {
+      if (hasOwn(rawMeta, "scanned_ranges")) {
         scannedRanges = parseStringArray(rawMeta.scanned_ranges, "metadata.scanned_ranges");
       }
 
       var unscannedGaps = null;
-      if (Object.prototype.hasOwnProperty.call(rawMeta, "unscanned_gaps") && rawMeta.unscanned_gaps !== null) {
+      if (hasOwn(rawMeta, "unscanned_gaps") && rawMeta.unscanned_gaps !== null) {
         unscannedGaps = parseStringArray(rawMeta.unscanned_gaps, "metadata.unscanned_gaps");
       }
 
-      var poolCoverage = hasPoolCoverage ? validatePoolCoverage(rawMeta.pool_coverage, "metadata.pool_coverage") : null;
+      var poolCoverage = hasPoolCoverage ? validatePoolCoverage(reqObj(rawMeta, "pool_coverage", "metadata"), "metadata.pool_coverage") : null;
       var missingPrevHashOverride = hasPrevHashOverride
-        ? validateMissingPrevHashOverride(rawMeta.missing_prev_hash_override, "metadata.missing_prev_hash_override")
+        ? validateMissingPrevHashOverride(reqObj(rawMeta, "missing_prev_hash_override", "metadata"), "metadata.missing_prev_hash_override")
         : null;
 
       var metadata = {
@@ -1623,8 +2196,7 @@
         missing_prev_hash_override: missingPrevHashOverride
       };
 
-      // methodology_and_limitations
-      var rawMeth = raw.methodology_and_limitations;
+      var rawMeth = reqObj(raw, "methodology_and_limitations", "SignedAuditReport");
       assertAllowedKeys(
         rawMeth,
         [
@@ -1633,7 +2205,7 @@
         ],
         "methodology_and_limitations"
       );
-      if (!Array.isArray(rawMeth.classification_definitions)) {
+      if (!hasOwn(rawMeth, "classification_definitions") || !Array.isArray(rawMeth.classification_definitions)) {
         throw new Error("methodology_and_limitations.classification_definitions must be an array");
       }
       var classDefs = [];
@@ -1653,83 +2225,87 @@
         classification_definitions: classDefs
       };
 
-      // summary
-      var rawSum = raw.summary;
+      var rawSum = reqObj(raw, "summary", "SignedAuditReport");
       assertAllowedKeys(rawSum, ["transparent", "sapling", "orchard", "ironwood", "total"], "summary");
       var summary = {
-        transparent: validatePoolSummary(rawSum.transparent, "summary.transparent"),
-        sapling: validatePoolSummary(rawSum.sapling, "summary.sapling"),
-        orchard: validatePoolSummary(rawSum.orchard, "summary.orchard"),
-        ironwood: validatePoolSummary(rawSum.ironwood, "summary.ironwood"),
-        total: validatePoolSummary(rawSum.total, "summary.total")
+        transparent: validatePoolSummary(reqObj(rawSum, "transparent", "summary"), "summary.transparent"),
+        sapling: validatePoolSummary(reqObj(rawSum, "sapling", "summary"), "summary.sapling"),
+        orchard: validatePoolSummary(reqObj(rawSum, "orchard", "summary"), "summary.orchard"),
+        ironwood: validatePoolSummary(reqObj(rawSum, "ironwood", "summary"), "summary.ironwood"),
+        total: validatePoolSummary(reqObj(rawSum, "total", "summary"), "summary.total")
       };
 
-      // payments
-      if (!Array.isArray(raw.payments)) {
+      if (!hasOwn(raw, "payments") || !Array.isArray(raw.payments)) {
         throw new Error("payments must be an array");
       }
-      var payments = [];
-      for (var p = 0; p < raw.payments.length; p++) {
-        var rp = raw.payments[p];
-        var pctx = "payments[" + p + "]";
-        assertAllowedKeys(
-          rp,
-          [
-            "network", "txid", "pool", "output_index", "amount_zat", "amount_zec",
-            "block_height", "confirmations", "detected", "sender_identified",
-            "verification_status", "risk_assessment", "classification",
-            "limitations", "memo_status", "memo"
-          ],
-          pctx
-        );
-        var pool = reqString(rp, "pool", pctx);
-        if (!VALID_POOLS.has(pool)) {
-          throw new Error("Invalid pool '" + pool + "' in " + pctx);
-        }
-        var memoStatus = reqString(rp, "memo_status", pctx);
-        if (!VALID_MEMO_STATUSES.has(memoStatus)) {
-          throw new Error("Invalid memo_status '" + memoStatus + "' in " + pctx);
-        }
-        if (!Object.prototype.hasOwnProperty.call(rp, "memo")) {
-          throw new Error("Missing field 'memo' in " + pctx);
-        }
-        payments.push({
-          network: reqString(rp, "network", pctx),
-          txid: reqString(rp, "txid", pctx),
-          pool: pool,
-          output_index: reqBigIntRange(rp, "output_index", 0n, U32_MAX, pctx),
-          amount_zat: reqBigIntRange(rp, "amount_zat", 0n, U64_MAX, pctx),
-          amount_zec: reqString(rp, "amount_zec", pctx),
-          block_height: reqBigIntRange(rp, "block_height", 0n, U64_MAX, pctx),
-          confirmations: optBigIntRange(rp, "confirmations", 0n, U64_MAX, pctx),
-          detected: reqBool(rp, "detected", pctx),
-          sender_identified: reqBool(rp, "sender_identified", pctx),
-          verification_status: optString(rp, "verification_status", pctx),
-          risk_assessment: optString(rp, "risk_assessment", pctx),
-          classification: reqString(rp, "classification", pctx),
-          limitations: reqString(rp, "limitations", pctx),
-          memo_status: memoStatus,
-          memo: optString(rp, "memo", pctx)
-        });
+      if (raw.payments.length > MAX_PAYMENT_COUNT) {
+        throw new Error("Payment count (" + raw.payments.length + ") exceeds maximum allowed limit of " + MAX_PAYMENT_COUNT);
       }
 
-      // csv_sha256
       var csvSha256 = reqString(raw, "csv_sha256", "SignedAuditReport");
-
-      // signature
-      var signature = validateSignatureBlock(raw.signature, "signature");
-
-      // optional bundle_manifest (required for schema 1.1.0, forbidden for 1.0.0)
-      var bundleManifest = hasBundleManifest ? validateBundleManifest(raw.bundle_manifest, "bundle_manifest") : null;
+      var signature = validateSignatureBlock(reqObj(raw, "signature", "SignedAuditReport"), "signature");
+      var bundleManifest = hasBundleManifest ? validateBundleManifest(reqObj(raw, "bundle_manifest", "SignedAuditReport"), "bundle_manifest") : null;
 
       return {
         metadata: metadata,
         methodology_and_limitations: methodology,
         summary: summary,
-        payments: payments,
         csv_sha256: csvSha256,
         signature: signature,
-        bundle_manifest: bundleManifest
+        bundle_manifest: bundleManifest,
+        rawPayments: raw.payments
+      };
+    }
+
+    function validateSignedReport(raw) {
+      var env = validateReportEnvelope(raw);
+      var payments = [];
+      for (var p = 0; p < env.rawPayments.length; p++) {
+        payments.push(validatePaymentEntry(env.rawPayments[p], "payments[" + p + "]"));
+      }
+      return {
+        metadata: env.metadata,
+        methodology_and_limitations: env.methodology_and_limitations,
+        summary: env.summary,
+        payments: payments,
+        csv_sha256: env.csv_sha256,
+        signature: env.signature,
+        bundle_manifest: env.bundle_manifest
+      };
+    }
+
+    async function validateSignedReportAsync(raw, opts) {
+      var env = validateReportEnvelope(raw);
+      var chunkSize = (opts && opts.chunkSize) || VERIFICATION_CHUNK_SIZE;
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
+      var onProgress = opts && typeof opts.onProgress === "function" ? opts.onProgress : null;
+      var total = env.rawPayments.length;
+      var payments = new Array(total);
+      for (var p = 0; p < total; p++) {
+        if (p > 0 && (p % chunkSize) === 0) {
+          if (onProgress) {
+            onProgress({
+              phase: "Validating report schema...",
+              detail: "Validated " + p + " / " + total + " payment entries",
+              done: p,
+              total: total
+            });
+          }
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            return null;
+          }
+        }
+        payments[p] = validatePaymentEntry(env.rawPayments[p], "payments[" + p + "]");
+      }
+      return {
+        metadata: env.metadata,
+        methodology_and_limitations: env.methodology_and_limitations,
+        summary: env.summary,
+        payments: payments,
+        csv_sha256: env.csv_sha256,
+        signature: env.signature,
+        bundle_manifest: env.bundle_manifest
       };
     }
 
@@ -1906,9 +2482,985 @@
       return utf8Encode(canonicalStr);
     }
 
+    async function buildCanonicalPayloadBytesAsync(report, opts) {
+      var chunkSize = (opts && opts.chunkSize) || VERIFICATION_CHUNK_SIZE;
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
+      var onProgress = opts && typeof opts.onProgress === "function" ? opts.onProgress : null;
+      var total = report.payments.length;
+      var payParts = new Array(total);
+      for (var i = 0; i < total; i++) {
+        if (i > 0 && (i % chunkSize) === 0) {
+          if (onProgress) {
+            onProgress({
+              phase: "Canonicalizing payload...",
+              detail: "Serialized " + i + " / " + total + " payment entries",
+              done: i,
+              total: total
+            });
+          }
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            return null;
+          }
+        }
+        payParts[i] = serializePayment(report.payments[i]);
+      }
+      var canonicalStr =
+        "{\"metadata\":" + serializeMetadata(report.metadata) +
+        ",\"methodology_and_limitations\":" + serializeMethodology(report.methodology_and_limitations) +
+        ",\"summary\":" + serializeSummary(report.summary) +
+        ",\"payments\":[" + payParts.join(",") + "]" +
+        ",\"csv_sha256\":" + serializeJsonString(report.csv_sha256) + "}";
+      return utf8Encode(canonicalStr);
+    }
+
     // =========================================================================
-    // 6. Core End-to-End Verification Engine
+    // 5b. Semantic Parity & Deterministic RFC 4180 CSV Engine (src/report.rs)
     // =========================================================================
+
+    function isValidHex64(value) {
+      return typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value);
+    }
+
+    function formatZatAsZec(zat) {
+      var whole = zat / 100000000n;
+      var frac = zat % 100000000n;
+      return whole.toString() + "." + frac.toString().padStart(8, "0");
+    }
+
+    function checkedAddU64(a, b) {
+      var sum = a + b;
+      if (sum < 0n || sum > U64_MAX) {
+        return null;
+      }
+      return sum;
+    }
+
+    function parseCanonicalToolVersion(version) {
+      if (typeof version !== "string") {
+        return null;
+      }
+      var parts = version.split(".");
+      if (parts.length !== 3) {
+        return null;
+      }
+      for (var i = 0; i < 3; i++) {
+        var p = parts[i];
+        if (p.length === 0 || !/^[0-9]+$/.test(p) || (p.length > 1 && p.charAt(0) === "0")) {
+          return null;
+        }
+      }
+      var major = BigInt(parts[0]);
+      var minor = BigInt(parts[1]);
+      var patch = BigInt(parts[2]);
+      if (major > U64_MAX || minor > U64_MAX || patch > U64_MAX) {
+        return null;
+      }
+      if (major === 0n && minor < 1n) {
+        return null;
+      }
+      if (major === 0n && minor === 1n && patch > 2n) {
+        return null;
+      }
+      return [major, minor, patch];
+    }
+
+    function resolveToolPolicy(metadata) {
+      var parsed = parseCanonicalToolVersion(metadata.tool_version);
+      if (parsed === null) {
+        throw new Error("Invalid or unsupported tool_version '" + sanitizeDisplayText(metadata.tool_version) + "'");
+      }
+      if (metadata.report_schema_version !== "1.0.0") {
+        return {
+          allowPre020Omissions: false,
+          allowPre012CoverageOmissions: false
+        };
+      }
+      if (metadata.tool_version === "0.1.0" || metadata.tool_version === "0.1.1") {
+        return {
+          allowPre020Omissions: true,
+          allowPre012CoverageOmissions: true
+        };
+      }
+      if (metadata.tool_version === "0.1.2") {
+        return {
+          allowPre020Omissions: true,
+          allowPre012CoverageOmissions: false
+        };
+      }
+      return {
+        allowPre020Omissions: false,
+        allowPre012CoverageOmissions: false
+      };
+    }
+
+    function parseHeightRange(field, value) {
+      if (typeof value !== "string") {
+        throw new Error("Malformed height range in '" + field + "'");
+      }
+      var parts = value.split("..=");
+      if (parts.length !== 2) {
+        throw new Error("Malformed height range in '" + field + "': '" + sanitizeDisplayText(value) + "' (expected '<start>..=<end>' with 1 <= start <= end)");
+      }
+      for (var i = 0; i < 2; i++) {
+        var p = parts[i];
+        if (!/^[1-9][0-9]*$/.test(p)) {
+          throw new Error("Malformed height range in '" + field + "': '" + sanitizeDisplayText(value) + "' (expected '<start>..=<end>' with 1 <= start <= end)");
+        }
+      }
+      var start = BigInt(parts[0]);
+      var end = BigInt(parts[1]);
+      if (start > U64_MAX || end > U64_MAX || start === 0n || start > end) {
+        throw new Error("Malformed height range in '" + field + "': '" + sanitizeDisplayText(value) + "' (expected '<start>..=<end>' with 1 <= start <= end)");
+      }
+      return [start, end];
+    }
+
+    function heightInScannedRanges(height, ranges) {
+      if (height <= 0n) {
+        return false;
+      }
+      for (var i = 0; i < ranges.length; i++) {
+        if (height >= ranges[i][0] && height <= ranges[i][1]) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function rangesEqual(a, b) {
+      if (a.length !== b.length) {
+        return false;
+      }
+      for (var i = 0; i < a.length; i++) {
+        if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1]) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function defaultMethodologyForSchema(schemaVersion, unscannedGaps) {
+      var dataCompleteness;
+      if (unscannedGaps.length === 0) {
+        dataCompleteness = "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height). Export fails closed if any stored donation falls outside metadata.scanned_ranges.";
+      } else {
+        dataCompleteness = "Data Completeness: WARNING -- INCOMPLETE COVERAGE DETECTED. This database contains disjoint scanned block ranges with unscanned gaps (" + unscannedGaps.join(", ") + "). Export fails closed if any stored donation falls outside metadata.scanned_ranges (before start_height, inside an unscanned gap, or above end_height), so donations confirmed inside those unscanned block heights are not included in this report. Furthermore, completeness always depends on scanning from the true wallet creation (birthday) height through the target end height using a trustworthy, fully synced Zaino indexer (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height).";
+      }
+      if (schemaVersion !== "1.0.0") {
+        dataCompleteness += " When present, metadata.missing_prev_hash_override reports totals across recorded surviving scan runs contributing to covered height intervals (counts may still reflect overlapping rescans), while unrecorded_scan_runs discloses contributing runs lacking recorded override metadata (omitting missing_prev_hash_override means no contributing run recorded override metadata, never that the override was unused).";
+      }
+      var cryptographicIntegrity = schemaVersion === "1.0.0"
+        ? "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation."
+        : "Cryptographic Integrity: The Ed25519 signatures and SHA-256 digests (payload_sha256, csv_sha256, and bundle_manifest.payload.pdf_sha256) prove only that audit_report.json, audit_report.csv, and audit_report.pdf have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.";
+      return {
+        verification_scope: "All shielded notes across Sapling, Orchard, and Ironwood (NU6.3) were detected locally via trial decryption using a read-only Unified Incoming Viewing Key (UIVK). Transparent external p2pkh receiving addresses (m/44'/133'/account'/0/i) were derived locally in consecutive dynamic gap-limit batches and queried against the local Zaino gRPC indexer until a full empty batch was observed. No seed phrase or spending key was ever requested, and no viewing key material was logged, persisted in SQLite, or transmitted over any network.",
+        cryptographic_integrity: cryptographicIntegrity,
+        data_completeness: dataCompleteness,
+        shielded_pool_limitations: "Zcash shielded pools (Sapling, Orchard, and Ironwood) cryptographically conceal sender addresses and funding provenance on-chain. An Incoming Viewing Key proves receipt of confirmed funds and exact amounts, but cannot cryptographically identify the sender or source pool for shielded transactions or shielded-to-transparent deshielding outputs. Such transactions are explicitly labeled as 'Insufficient information / Unverifiable' with sender_identified set to false. Any decrypted memo text is self-declared free text from the sender (not cryptographic proof of identity) and is redacted by default unless --include-memos is explicitly enabled.",
+        classification_definitions: [
+          {
+            label: CLASSIFICATION_NO_RISK_INDICATORS,
+            meaning: "Observable transparent inputs or coinbase origins were inspected with no automated risk flags triggered in local verification scope. This is NOT an AML, KYC, or legal compliance clearance, and real-world identity cannot be established from chain data alone."
+          },
+          {
+            label: "Potential risk indicators detected",
+            meaning: "Observable on-chain data triggered a locally configured review indicator requiring manual compliance follow-up."
+          },
+          {
+            label: "High-risk association detected",
+            meaning: "Observable transparent input data matched a verified high-risk indicator under local screening rules."
+          },
+          {
+            label: CLASSIFICATION_UNVERIFIABLE,
+            meaning: "Sender address or funding provenance is cryptographically hidden (e.g., Sapling, Orchard, Ironwood, or shielded-funded transparent output) and cannot be verified from viewing keys alone."
+          }
+        ]
+      };
+    }
+
+    function v02DataCompleteness(unscannedGaps) {
+      if (unscannedGaps.length === 0) {
+        return "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches.";
+      }
+      return "Data Completeness: WARNING -- INCOMPLETE COVERAGE DETECTED. This database contains disjoint scanned block ranges with unscanned gaps (" + unscannedGaps.join(", ") + "). Any donations confirmed inside those unscanned block heights are NOT included in this report. Furthermore, completeness always depends on scanning from the true wallet creation (birthday) height through the target end height using a trustworthy, fully synced Zaino indexer.";
+    }
+
+    function validateReportMethodology(report, expectedGaps, policy, legacyExemptions) {
+      if (policy.allowPre020Omissions) {
+        legacyExemptions.push("legacy_methodology_exemption");
+        return;
+      }
+      var expected = defaultMethodologyForSchema(report.metadata.report_schema_version, expectedGaps);
+      var actual = report.methodology_and_limitations;
+      var isReleasedV02 = RELEASED_V02_VERSIONS.has(report.metadata.tool_version);
+      var dataCompletenessOk = actual.data_completeness === expected.data_completeness ||
+        (report.metadata.report_schema_version === "1.0.0" &&
+          isReleasedV02 &&
+          actual.data_completeness === v02DataCompleteness(expectedGaps));
+      if (!dataCompletenessOk) {
+        throw new Error("data_completeness does not match verified coverage and unscanned_gaps");
+      }
+      if (actual.verification_scope !== expected.verification_scope) {
+        throw new Error("verification_scope does not match expected methodology");
+      }
+      if (actual.cryptographic_integrity !== expected.cryptographic_integrity) {
+        throw new Error("cryptographic_integrity does not match expected methodology");
+      }
+      if (actual.shielded_pool_limitations !== expected.shielded_pool_limitations) {
+        throw new Error("shielded_pool_limitations does not match expected methodology");
+      }
+      if (actual.classification_definitions.length !== expected.classification_definitions.length) {
+        throw new Error("classification_definitions does not match expected methodology");
+      }
+      for (var i = 0; i < expected.classification_definitions.length; i++) {
+        if (actual.classification_definitions[i].label !== expected.classification_definitions[i].label ||
+            actual.classification_definitions[i].meaning !== expected.classification_definitions[i].meaning) {
+          throw new Error("classification_definitions does not match expected methodology");
+        }
+      }
+    }
+
+    function validateReportCoverage(metadata, policy, legacyExemptions) {
+      if (metadata.start_height === 0n || metadata.start_height > metadata.end_height) {
+        throw new Error("Corrupt or inverted scan coverage range: start_height=" + metadata.start_height.toString() + ", end_height=" + metadata.end_height.toString());
+      }
+      if (metadata.scanned_ranges.length === 0) {
+        if (!policy.allowPre012CoverageOmissions) {
+          throw new Error("scanned_ranges must not be empty");
+        }
+        if (metadata.unscanned_gaps !== null || metadata.coverage_complete !== null) {
+          throw new Error("unscanned_gaps or coverage_complete present while scanned_ranges is empty");
+        }
+        var legacyRangeStr = metadata.start_height.toString() + "..=" + metadata.end_height.toString();
+        if (metadata.scanned_height_range !== legacyRangeStr) {
+          throw new Error("scanned_height_range '" + sanitizeDisplayText(metadata.scanned_height_range) + "' does not match expected '" + legacyRangeStr + "'");
+        }
+        legacyExemptions.push("missing_scanned_ranges");
+        legacyExemptions.push("missing_unscanned_gaps");
+        legacyExemptions.push("missing_coverage_complete");
+        return {
+          effectiveRanges: [[metadata.start_height, metadata.end_height]],
+          effectiveRangesDisplay: legacyRangeStr,
+          expectedGapStrs: []
+        };
+      }
+
+      var parsedRanges = [];
+      for (var i = 0; i < metadata.scanned_ranges.length; i++) {
+        parsedRanges.push(parseHeightRange("scanned_ranges", metadata.scanned_ranges[i]));
+      }
+
+      var expectedGaps = [];
+      for (var w = 1; w < parsedRanges.length; w++) {
+        var e1 = parsedRanges[w - 1][1];
+        var s2 = parsedRanges[w][0];
+        if (s2 <= e1) {
+          throw new Error("scanned_ranges contains overlapping or unsorted intervals");
+        }
+        var nextAfterE1 = checkedAddU64(e1, 1n);
+        if (nextAfterE1 !== null && nextAfterE1 === s2) {
+          throw new Error("scanned_ranges contains unmerged adjacent intervals");
+        }
+        if (nextAfterE1 === null) {
+          throw new Error("height overflow computing gap start");
+        }
+        var gapEnd = s2 - 1n;
+        expectedGaps.push([nextAfterE1, gapEnd]);
+      }
+
+      if (parsedRanges[0][0] !== metadata.start_height) {
+        throw new Error("scanned_ranges start height " + parsedRanges[0][0].toString() + " does not match metadata.start_height " + metadata.start_height.toString());
+      }
+      var lastEnd = parsedRanges[parsedRanges.length - 1][1];
+      if (lastEnd !== metadata.end_height) {
+        throw new Error("scanned_ranges end height " + lastEnd.toString() + " does not match metadata.end_height " + metadata.end_height.toString());
+      }
+
+      var expectedComplete = expectedGaps.length === 0;
+      var expectedGapStrs = [];
+      for (var g = 0; g < expectedGaps.length; g++) {
+        expectedGapStrs.push(expectedGaps[g][0].toString() + "..=" + expectedGaps[g][1].toString());
+      }
+
+      if (metadata.unscanned_gaps !== null) {
+        var claimedGaps = [];
+        for (var cg = 0; cg < metadata.unscanned_gaps.length; cg++) {
+          claimedGaps.push(parseHeightRange("unscanned_gaps", metadata.unscanned_gaps[cg]));
+        }
+        if (!rangesEqual(claimedGaps, expectedGaps)) {
+          throw new Error("unscanned_gaps does not match gaps implied by scanned_ranges");
+        }
+      } else {
+        if (!policy.allowPre012CoverageOmissions) {
+          throw new Error("missing unscanned_gaps");
+        }
+        legacyExemptions.push("missing_unscanned_gaps");
+      }
+
+      if (metadata.coverage_complete !== null) {
+        if (metadata.coverage_complete !== expectedComplete) {
+          throw new Error("coverage_complete=" + String(metadata.coverage_complete) + " contradicts scanned_ranges (expected " + String(expectedComplete) + ")");
+        }
+      } else {
+        if (!policy.allowPre012CoverageOmissions) {
+          throw new Error("missing coverage_complete");
+        }
+        legacyExemptions.push("missing_coverage_complete");
+      }
+
+      var rangesDisplay = metadata.scanned_ranges.join(", ");
+      var expectedRangeStr = expectedComplete
+        ? (metadata.start_height.toString() + "..=" + metadata.end_height.toString())
+        : (rangesDisplay + " (GAPS: " + expectedGapStrs.join(", ") + ")");
+      if (metadata.scanned_height_range !== expectedRangeStr) {
+        throw new Error("scanned_height_range '" + sanitizeDisplayText(metadata.scanned_height_range) + "' does not match expected '" + expectedRangeStr + "'");
+      }
+
+      return {
+        effectiveRanges: parsedRanges,
+        effectiveRangesDisplay: rangesDisplay,
+        expectedGapStrs: expectedGapStrs
+      };
+    }
+
+    function validatePoolCoverageEntrySemantic(poolName, entry, reportRanges) {
+      var parsed = [];
+      for (var i = 0; i < entry.scanned_ranges.length; i++) {
+        parsed.push(parseHeightRange("pool_coverage.scanned_ranges", entry.scanned_ranges[i]));
+      }
+      for (var w = 1; w < parsed.length; w++) {
+        var e1 = parsed[w - 1][1];
+        var s2 = parsed[w][0];
+        if (s2 <= e1) {
+          throw new Error(poolName + " scanned_ranges contains overlapping or unsorted intervals");
+        }
+        var nextAfterE1 = checkedAddU64(e1, 1n);
+        if (nextAfterE1 !== null && nextAfterE1 === s2) {
+          throw new Error(poolName + " scanned_ranges contains unmerged adjacent intervals");
+        }
+      }
+      if (entry.status === "not_scanned" || entry.status === "not_recorded") {
+        if (parsed.length > 0) {
+          throw new Error(poolName + " has status '" + entry.status + "' but non-empty scanned_ranges");
+        }
+      } else if (entry.status === "scanned") {
+        if (parsed.length === 0 || !rangesEqual(parsed, reportRanges)) {
+          throw new Error(poolName + " has status 'scanned' but scanned_ranges does not equal overall report scanned_ranges");
+        }
+      } else if (entry.status === "partial") {
+        if (parsed.length === 0) {
+          throw new Error(poolName + " has status 'partial' but scanned_ranges is empty");
+        }
+        for (var p = 0; p < parsed.length; p++) {
+          var ps = parsed[p][0];
+          var pe = parsed[p][1];
+          var contained = false;
+          for (var r = 0; r < reportRanges.length; r++) {
+            if (reportRanges[r][0] <= ps && pe <= reportRanges[r][1]) {
+              contained = true;
+              break;
+            }
+          }
+          if (!contained) {
+            throw new Error(poolName + " partial range '" + ps.toString() + "..=" + pe.toString() + "' is not contained within report scanned_ranges");
+          }
+        }
+        if (rangesEqual(parsed, reportRanges)) {
+          throw new Error(poolName + " has status 'partial' but covers the entire report scanned_ranges (use 'scanned')");
+        }
+      }
+    }
+
+    function validatePoolCoverageSemantic(metadata, reportRanges) {
+      var pc = metadata.pool_coverage;
+      if (pc === null) {
+        return;
+      }
+      validatePoolCoverageEntrySemantic("transparent", pc.transparent, reportRanges);
+      validatePoolCoverageEntrySemantic("sapling", pc.sapling, reportRanges);
+      validatePoolCoverageEntrySemantic("orchard", pc.orchard, reportRanges);
+      validatePoolCoverageEntrySemantic("ironwood", pc.ironwood, reportRanges);
+    }
+
+    function validateMissingPrevHashOverrideSemantic(metadata) {
+      var ov = metadata.missing_prev_hash_override;
+      if (ov === null) {
+        return;
+      }
+      if (ov.used) {
+        if (ov.missing_prev_hash_blocks === 0n) {
+          throw new Error("missing_prev_hash_blocks must be > 0 when used=true");
+        }
+        if (ov.affected_scan_runs === 0n ||
+            ov.affected_scan_runs > ov.missing_prev_hash_blocks ||
+            ov.affected_scan_runs > metadata.total_scan_runs) {
+          throw new Error(
+            "affected_scan_runs (" + ov.affected_scan_runs.toString() +
+            ") must be between 1 and min(missing_prev_hash_blocks=" + ov.missing_prev_hash_blocks.toString() +
+            ", total_scan_runs=" + metadata.total_scan_runs.toString() + ") when used=true"
+          );
+        }
+      } else if (ov.affected_scan_runs !== 0n || ov.missing_prev_hash_blocks !== 0n) {
+        throw new Error("affected_scan_runs and missing_prev_hash_blocks must both be 0 when used=false");
+      }
+      if (ov.unrecorded_scan_runs !== null) {
+        var unrec = ov.unrecorded_scan_runs;
+        var combined = checkedAddU64(ov.affected_scan_runs, unrec);
+        if (combined === null) {
+          throw new Error("affected_scan_runs + unrecorded_scan_runs overflow");
+        }
+        if (combined > metadata.total_scan_runs) {
+          throw new Error(
+            "affected_scan_runs (" + ov.affected_scan_runs.toString() +
+            ") + unrecorded_scan_runs (" + unrec.toString() +
+            ") exceeds total_scan_runs (" + metadata.total_scan_runs.toString() + ")"
+          );
+        }
+        if (metadata.total_scan_runs > 0n && unrec >= metadata.total_scan_runs) {
+          throw new Error(
+            "unrecorded_scan_runs (" + unrec.toString() +
+            ") must be < total_scan_runs (" + metadata.total_scan_runs.toString() +
+            ") when missing_prev_hash_override is present"
+          );
+        }
+      }
+    }
+
+    function checkPoolSummaryMatch(poolName, claimed, expectedCount, expectedZat) {
+      var expectedZec = formatZatAsZec(expectedZat);
+      if (claimed.count !== expectedCount) {
+        throw new Error(poolName + ".count claimed " + claimed.count.toString() + ", expected " + expectedCount.toString());
+      }
+      if (claimed.total_zat !== expectedZat) {
+        throw new Error(poolName + ".total_zat claimed " + claimed.total_zat.toString() + ", expected " + expectedZat.toString());
+      }
+      if (claimed.total_zec !== expectedZec) {
+        throw new Error(poolName + ".total_zec claimed '" + sanitizeDisplayText(claimed.total_zec) + "', expected '" + expectedZec + "'");
+      }
+    }
+
+    async function validateReportPaymentsAndSummaryAsync(report, policy, effectiveRanges, effectiveRangesDisplay, effectiveMinConf, legacyExemptions, opts) {
+      var chunkSize = (opts && opts.chunkSize) || VERIFICATION_CHUNK_SIZE;
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
+      var onProgress = opts && typeof opts.onProgress === "function" ? opts.onProgress : null;
+      var seen = new Set();
+      var usedMissingConfExemption = false;
+      var totals = Object.create(null);
+      totals.transparent = [0n, 0n];
+      totals.sapling = [0n, 0n];
+      totals.orchard = [0n, 0n];
+      totals.ironwood = [0n, 0n];
+
+      var totalPayments = report.payments.length;
+      for (var i = 0; i < totalPayments; i++) {
+        if (i > 0 && (i % chunkSize) === 0) {
+          if (onProgress) {
+            onProgress({
+              phase: "Verifying payment semantics...",
+              detail: "Checked " + i + " / " + totalPayments + " payment entries",
+              done: i,
+              total: totalPayments
+            });
+          }
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            return { cancelled: true };
+          }
+        }
+        var payment = report.payments[i];
+        var safeTx = sanitizeDisplayText(payment.txid);
+
+        if (payment.network !== report.metadata.network) {
+          throw new Error("payment '" + safeTx + "' has network '" + sanitizeDisplayText(payment.network) + "' which does not match report network '" + sanitizeDisplayText(report.metadata.network) + "'");
+        }
+        if (!isValidHex64(payment.txid)) {
+          throw new Error("payment has invalid txid '" + safeTx + "' (expected 64 hexadecimal ASCII characters)");
+        }
+        if (payment.detected !== true) {
+          throw new Error("payment '" + safeTx + "' has detected=false");
+        }
+        if (payment.amount_zat === 0n || payment.amount_zat > MAX_ZCASH_SUPPLY_ZAT) {
+          throw new Error("payment '" + safeTx + "' has invalid amount_zat " + payment.amount_zat.toString() + " (expected 1..=" + MAX_ZCASH_SUPPLY_ZAT.toString() + ")");
+        }
+        var dedupKey = asciiToLowerCase(payment.txid) + "|" + payment.pool + "|" + payment.output_index.toString();
+        if (seen.has(dedupKey)) {
+          throw new Error("duplicate payment entry for txid '" + safeTx + "', pool '" + payment.pool + "', output_index " + payment.output_index.toString());
+        }
+        seen.add(dedupKey);
+
+        var expectedZec = formatZatAsZec(payment.amount_zat);
+        if (payment.amount_zec !== expectedZec) {
+          throw new Error("payment '" + safeTx + "' has amount_zec '" + sanitizeDisplayText(payment.amount_zec) + "' which does not match exact amount_zat " + payment.amount_zat.toString() + " (expected '" + expectedZec + "')");
+        }
+        if (effectiveRanges !== null) {
+          if (payment.block_height > report.metadata.end_height || !heightInScannedRanges(payment.block_height, effectiveRanges)) {
+            throw new Error("payment '" + safeTx + "' at block_height " + payment.block_height.toString() + " falls outside scanned coverage ranges (" + sanitizeDisplayText(effectiveRangesDisplay) + ")");
+          }
+          var expectedConf = checkedAddU64(report.metadata.end_height - payment.block_height, 1n);
+          if (expectedConf === null) {
+            throw new Error("integer overflow computing confirmations for payment '" + safeTx + "'");
+          }
+          if (payment.confirmations !== null) {
+            if (payment.confirmations !== expectedConf) {
+              throw new Error("payment '" + safeTx + "' at block_height " + payment.block_height.toString() + " claims " + payment.confirmations.toString() + " confirmations, expected " + expectedConf.toString() + " from end_height " + report.metadata.end_height.toString());
+            }
+          } else {
+            if (!policy.allowPre020Omissions) {
+              throw new Error("payment '" + safeTx + "' is missing required confirmations field");
+            }
+            usedMissingConfExemption = true;
+          }
+          if (effectiveMinConf !== null && expectedConf < effectiveMinConf) {
+            throw new Error("payment '" + safeTx + "' has " + expectedConf.toString() + " confirmations, below min_confirmations_applied " + effectiveMinConf.toString());
+          }
+        } else if (payment.confirmations === null) {
+          if (!policy.allowPre020Omissions) {
+            throw new Error("payment '" + safeTx + "' is missing required confirmations field");
+          }
+          usedMissingConfExemption = true;
+        }
+
+        // Memo policy: never echo memo plaintext in error messages.
+        if (payment.pool === "transparent") {
+          if (payment.memo_status !== "not_applicable") {
+            throw new Error("payment '" + safeTx + "' violates memo policy: transparent payment must have memo_status 'not_applicable' (got '" + sanitizeDisplayText(payment.memo_status) + "')");
+          }
+          if (payment.memo !== null) {
+            throw new Error("payment '" + safeTx + "' violates memo policy: transparent payment must not carry memo text");
+          }
+        } else if (payment.memo_status === "not_applicable") {
+          throw new Error("payment '" + safeTx + "' violates memo policy: shielded payment cannot have memo_status 'not_applicable'");
+        }
+
+        if (!report.metadata.memos_included) {
+          if (payment.memo !== null) {
+            throw new Error("payment '" + safeTx + "' violates memo policy: report has memos_included=false (redacted), but payment carries memo text");
+          }
+        } else if (payment.memo_status === "text") {
+          if (payment.memo === null || payment.memo.length === 0) {
+            throw new Error("payment '" + safeTx + "' violates memo policy: report has memos_included=true and memo_status='text', but memo text is missing or empty");
+          }
+        } else if (payment.memo !== null) {
+          throw new Error("payment '" + safeTx + "' violates memo policy: payment with memo_status '" + sanitizeDisplayText(payment.memo_status) + "' must not carry memo text");
+        }
+
+        var bucket = totals[payment.pool];
+        var nextCount = checkedAddU64(bucket[0], 1n);
+        var nextZat = checkedAddU64(bucket[1], payment.amount_zat);
+        if (nextCount === null || nextZat === null) {
+          throw new Error("integer overflow while aggregating report totals");
+        }
+        bucket[0] = nextCount;
+        bucket[1] = nextZat;
+      }
+
+      if (usedMissingConfExemption) {
+        legacyExemptions.push("missing_payment_confirmations");
+      }
+
+      var totalCount = checkedAddU64(totals.transparent[0], totals.sapling[0]);
+      totalCount = totalCount !== null ? checkedAddU64(totalCount, totals.orchard[0]) : null;
+      totalCount = totalCount !== null ? checkedAddU64(totalCount, totals.ironwood[0]) : null;
+      var totalZat = checkedAddU64(totals.transparent[1], totals.sapling[1]);
+      totalZat = totalZat !== null ? checkedAddU64(totalZat, totals.orchard[1]) : null;
+      totalZat = totalZat !== null ? checkedAddU64(totalZat, totals.ironwood[1]) : null;
+      if (totalCount === null || totalZat === null) {
+        throw new Error("integer overflow while aggregating report totals");
+      }
+
+      checkPoolSummaryMatch("transparent", report.summary.transparent, totals.transparent[0], totals.transparent[1]);
+      checkPoolSummaryMatch("sapling", report.summary.sapling, totals.sapling[0], totals.sapling[1]);
+      checkPoolSummaryMatch("orchard", report.summary.orchard, totals.orchard[0], totals.orchard[1]);
+      checkPoolSummaryMatch("ironwood", report.summary.ironwood, totals.ironwood[0], totals.ironwood[1]);
+      checkPoolSummaryMatch("total", report.summary.total, totalCount, totalZat);
+
+      return { cancelled: false };
+    }
+
+    function sanitizeCsvCell(value) {
+      var s = value === null || value === undefined ? "" : String(value);
+      if (s.length === 0) {
+        return "";
+      }
+      var first = s.charAt(0);
+      var dangerous = first === "=" || first === "+" || first === "-" || first === "@" ||
+        first === "\t" || first === "\r" || first === "\n";
+      if (!dangerous) {
+        for (var i = 0; i < s.length; i++) {
+          var ch = s.charAt(i);
+          if (!CSV_WS_OR_INVISIBLE_RE.test(ch)) {
+            if (ch === "=" || ch === "+" || ch === "-" || ch === "@") {
+              dangerous = true;
+            }
+            break;
+          }
+        }
+      }
+      return dangerous ? ("'" + s) : s;
+    }
+
+    function encodeCsvField(value) {
+      if (/[,"\r\n]/.test(value)) {
+        return "\"" + value.replace(/"/g, "\"\"") + "\"";
+      }
+      return value;
+    }
+
+    function lexCompare(a, b) {
+      if (a < b) return -1;
+      if (a > b) return 1;
+      return 0;
+    }
+
+    async function renderAuditReportCsvAsync(payments, includeMemos, opts) {
+      var chunkSize = (opts && opts.chunkSize) || VERIFICATION_CHUNK_SIZE;
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
+      var onProgress = opts && typeof opts.onProgress === "function" ? opts.onProgress : null;
+      var ordered = payments.slice();
+      ordered.sort(function (a, b) {
+        if (a.block_height < b.block_height) return -1;
+        if (a.block_height > b.block_height) return 1;
+        var txCmp = lexCompare(a.txid, b.txid);
+        if (txCmp !== 0) return txCmp;
+        var poolCmp = lexCompare(a.pool, b.pool);
+        if (poolCmp !== 0) return poolCmp;
+        if (a.output_index < b.output_index) return -1;
+        if (a.output_index > b.output_index) return 1;
+        return 0;
+      });
+
+      var header = [
+        "network", "block_height", "confirmations", "txid", "pool",
+        "output_index", "amount_zat", "amount_zec", "detected",
+        "sender_identified", "verification_status", "risk_assessment",
+        "classification", "limitations", "memo_status"
+      ];
+      if (includeMemos) {
+        header.push("memo");
+      }
+      var lines = [header.join(",")];
+      var total = ordered.length;
+      for (var i = 0; i < total; i++) {
+        if (i > 0 && (i % chunkSize) === 0) {
+          if (onProgress) {
+            onProgress({
+              phase: "Regenerating expected CSV...",
+              detail: "Formatted " + i + " / " + total + " rows",
+              done: i,
+              total: total
+            });
+          }
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            return null;
+          }
+        }
+        var p = ordered[i];
+        var row = [
+          sanitizeCsvCell(p.network),
+          p.block_height.toString(),
+          p.confirmations !== null ? p.confirmations.toString() : "",
+          sanitizeCsvCell(p.txid),
+          sanitizeCsvCell(p.pool),
+          p.output_index.toString(),
+          p.amount_zat.toString(),
+          p.amount_zec,
+          p.detected ? "true" : "false",
+          p.sender_identified ? "true" : "false",
+          sanitizeCsvCell(p.verification_status !== null ? p.verification_status : ""),
+          sanitizeCsvCell(p.risk_assessment !== null ? p.risk_assessment : ""),
+          sanitizeCsvCell(p.classification),
+          sanitizeCsvCell(p.limitations),
+          sanitizeCsvCell(p.memo_status)
+        ];
+        if (includeMemos) {
+          row.push(sanitizeCsvCell(p.memo !== null ? p.memo : ""));
+        }
+        var encoded = new Array(row.length);
+        for (var c = 0; c < row.length; c++) {
+          encoded[c] = encodeCsvField(row[c]);
+        }
+        lines.push(encoded.join(","));
+      }
+      return utf8Encode(lines.join("\n") + "\n");
+    }
+
+    function bytesEqual(a, b) {
+      if (a.length !== b.length) {
+        return false;
+      }
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    async function parseRfc4180CsvAsync(csvBytes, opts) {
+      var text;
+      try {
+        text = utf8DecodeStrict(csvBytes);
+      } catch (_err) {
+        throw new Error("CSV is not valid UTF-8");
+      }
+      var chunkSize = (opts && opts.chunkSize) || VERIFICATION_CHUNK_SIZE;
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
+      var rows = [];
+      var len = text.length;
+      var i = 0;
+      var charsSinceYield = 0;
+      if (len === 0) {
+        return rows;
+      }
+      while (i < len) {
+        if (rows.length > 0 && (rows.length % chunkSize) === 0) {
+          charsSinceYield = 0;
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            return null;
+          }
+        }
+        if (rows.length > MAX_PAYMENT_COUNT + 1) {
+          throw new Error("CSV row count exceeds maximum allowed limit of " + MAX_PAYMENT_COUNT);
+        }
+        var row = [];
+        while (true) {
+          if (charsSinceYield >= PARSE_CHAR_YIELD_INTERVAL) {
+            charsSinceYield = 0;
+            await yieldToEventLoop();
+            if (isCancelled && isCancelled()) {
+              return null;
+            }
+          }
+          var field;
+          if (i < len && text.charCodeAt(i) === 0x22) {
+            i++;
+            charsSinceYield++;
+            var closed = false;
+            var qChunks = [];
+            var qSegStart = i;
+            while (i < len) {
+              if (charsSinceYield >= PARSE_CHAR_YIELD_INTERVAL) {
+                if (i > qSegStart) {
+                  qChunks.push(text.slice(qSegStart, i));
+                  qSegStart = i;
+                }
+                charsSinceYield = 0;
+                await yieldToEventLoop();
+                if (isCancelled && isCancelled()) {
+                  return null;
+                }
+              }
+              var ch = text.charCodeAt(i);
+              if (ch === 0x22) {
+                if (i + 1 < len && text.charCodeAt(i + 1) === 0x22) {
+                  if (i > qSegStart) {
+                    qChunks.push(text.slice(qSegStart, i));
+                  }
+                  qChunks.push("\"");
+                  i += 2;
+                  charsSinceYield += 2;
+                  qSegStart = i;
+                } else {
+                  if (i > qSegStart) {
+                    qChunks.push(text.slice(qSegStart, i));
+                  }
+                  i++;
+                  charsSinceYield++;
+                  closed = true;
+                  break;
+                }
+              } else {
+                i++;
+                charsSinceYield++;
+              }
+            }
+            if (!closed) {
+              throw new Error("malformed CSV: unclosed quoted field");
+            }
+            field = qChunks.length === 0 ? "" : (qChunks.length === 1 ? qChunks[0] : qChunks.join(""));
+            if (i < len) {
+              var after = text.charCodeAt(i);
+              if (after !== 0x2c && after !== 0x0a && after !== 0x0d) {
+                throw new Error("malformed CSV: unexpected character after closing quote");
+              }
+            }
+          } else {
+            var uChunks = [];
+            var uSegStart = i;
+            while (i < len) {
+              if (charsSinceYield >= PARSE_CHAR_YIELD_INTERVAL) {
+                if (i > uSegStart) {
+                  uChunks.push(text.slice(uSegStart, i));
+                  uSegStart = i;
+                }
+                charsSinceYield = 0;
+                await yieldToEventLoop();
+                if (isCancelled && isCancelled()) {
+                  return null;
+                }
+              }
+              var c = text.charCodeAt(i);
+              if (c === 0x2c || c === 0x0a || c === 0x0d) {
+                break;
+              }
+              if (c === 0x22) {
+                throw new Error("malformed CSV: unexpected quote in unquoted field");
+              }
+              i++;
+              charsSinceYield++;
+            }
+            if (i > uSegStart) {
+              uChunks.push(text.slice(uSegStart, i));
+            }
+            field = uChunks.length === 0 ? "" : (uChunks.length === 1 ? uChunks[0] : uChunks.join(""));
+          }
+          row.push(field);
+          if (i >= len) {
+            rows.push(row);
+            break;
+          }
+          var sep = text.charCodeAt(i);
+          if (sep === 0x2c) {
+            i++;
+            charsSinceYield++;
+            continue;
+          }
+          if (sep === 0x0d) {
+            i++;
+            charsSinceYield++;
+            if (i < len && text.charCodeAt(i) === 0x0a) {
+              i++;
+              charsSinceYield++;
+            }
+            rows.push(row);
+            break;
+          }
+          if (sep === 0x0a) {
+            i++;
+            charsSinceYield++;
+            rows.push(row);
+            break;
+          }
+        }
+      }
+      return rows;
+    }
+
+    async function validateCsvHeaderAndRowsAsync(csvBytes, memosIncluded, expectedRowCount, isLegacy, opts) {
+      var rows = await parseRfc4180CsvAsync(csvBytes, opts);
+      if (rows === null) {
+        return { cancelled: true };
+      }
+      var chunkSize = (opts && opts.chunkSize) || VERIFICATION_CHUNK_SIZE;
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
+      if (rows.length === 0) {
+        throw new Error("malformed CSV header");
+      }
+      var headers = rows[0];
+      var expectedCols = headers.length;
+      var seenHeaders = new Set();
+      var memoColIdx = -1;
+      var memoStatusColIdx = -1;
+
+      for (var idx = 0; idx < headers.length; idx++) {
+        var normalized = asciiToLowerCase(asciiTrim(headers[idx]));
+        if ((normalized === "memo" || normalized === "memo_text") && !memosIncluded) {
+          throw new Error("report has memos_included=false (redacted), but CSV contains a memo column");
+        }
+        if (seenHeaders.has(normalized)) {
+          throw new Error("CSV contains duplicate column header");
+        }
+        seenHeaders.add(normalized);
+        var allowed = LEGACY_CSV_COLUMNS.has(normalized) ||
+          (!isLegacy && MODERN_EXTRA_CSV_COLUMNS.has(normalized)) ||
+          (memosIncluded && normalized === "memo");
+        if (!allowed) {
+          throw new Error("CSV contains unrecognized column header at index " + idx);
+        }
+        if (normalized === "memo") {
+          memoColIdx = idx;
+        } else if (normalized === "memo_status") {
+          memoStatusColIdx = idx;
+        }
+      }
+
+      if (isLegacy) {
+        LEGACY_CSV_COLUMNS.forEach(function (reqCol) {
+          if (!seenHeaders.has(reqCol)) {
+            throw new Error("legacy CSV is missing required column '" + reqCol + "'");
+          }
+        });
+      }
+
+      if (memoStatusColIdx < 0) {
+        throw new Error("CSV is missing required memo_status column");
+      }
+      if (memosIncluded && memoColIdx < 0) {
+        throw new Error("report has memos_included=true, but CSV is missing a memo column");
+      }
+
+      var rowCount = 0;
+      for (var r = 1; r < rows.length; r++) {
+        if (r > 1 && ((r - 1) % chunkSize) === 0) {
+          await yieldToEventLoop();
+          if (isCancelled && isCancelled()) {
+            return { cancelled: true };
+          }
+        }
+        var record = rows[r];
+        if (record.length !== expectedCols) {
+          throw new Error("malformed CSV row " + r + ": expected " + expectedCols + " columns, got " + record.length);
+        }
+        rowCount++;
+        var status = asciiTrim(record[memoStatusColIdx]);
+        if (!VALID_MEMO_STATUSES.has(status)) {
+          throw new Error("CSV row " + rowCount + " has unknown memo_status");
+        }
+        if (memoColIdx >= 0) {
+          var memoCell = record[memoColIdx];
+          if (status === "text") {
+            if (memoCell.length === 0) {
+              throw new Error("CSV row " + rowCount + " has memo_status 'text' with empty memo cell");
+            }
+          } else if (memoCell.length > 0) {
+            throw new Error("CSV row " + rowCount + " has non-text memo_status with non-empty memo cell");
+          }
+        }
+      }
+
+      if (rowCount !== expectedRowCount) {
+        throw new Error("CSV row count (" + rowCount + ") does not match JSON payments count (" + expectedRowCount + ")");
+      }
+
+      return { cancelled: false };
+    }
+
+    // =========================================================================
+    // 6. Core End-to-End Verification Engine (Crypto + Full Semantic Parity)
+    // =========================================================================
+
+    function makeCancelledResult() {
+      return {
+        cancelled: true,
+        valid: false,
+        statusCode: "CANCELLED",
+        statusTitle: "CANCELLED",
+        statusLevel: "warn",
+        summaryMessage: "Verification was cancelled because inputs changed.",
+        warnings: [],
+        checks: [],
+        report: null,
+        derivedFingerprint: null,
+        isLegacy: false,
+        legacyExemptions: [],
+        csvVerified: false,
+        pdfVerified: false,
+        pinnedKeyMatch: false
+      };
+    }
 
     async function verifyAuditBundle(params) {
       var jsonBytes = params.jsonBytes;
@@ -1916,14 +3468,36 @@
       var pdfBytes = params.pdfBytes || null;
       var expectedPubkeyRaw = (params.expectedPubkeyText || "").trim();
       var jsonOnly = Boolean(params.jsonOnly);
+      var isCancelled = typeof params.isCancelled === "function" ? params.isCancelled : null;
+      var onProgress = typeof params.onProgress === "function" ? params.onProgress : null;
+      var chunkSize = (typeof params.chunkSize === "number" && params.chunkSize > 0)
+        ? params.chunkSize
+        : VERIFICATION_CHUNK_SIZE;
+      var asyncOpts = {
+        isCancelled: isCancelled,
+        onProgress: onProgress,
+        chunkSize: chunkSize
+      };
+
+      function checkCancelled() {
+        return isCancelled !== null && isCancelled();
+      }
+
+      function reportProgress(phase, detail, done, total) {
+        if (onProgress !== null) {
+          onProgress({ phase: phase, detail: detail, done: done, total: total });
+        }
+      }
 
       var checks = [];
       var warnings = [];
+      var legacyExemptions = [];
       var allPassed = true;
       var report = null;
       var derivedFingerprint = null;
       var pinnedKeyMatch = false;
       var csvSkipped = false;
+      var csvVerified = false;
       var pdfVerified = false;
       var pdfNotCoveredBySchema = false;
 
@@ -1934,20 +3508,34 @@
         }
       }
 
-      // 1. Parse & validate JSON schema
-      if (!(jsonBytes instanceof Uint8Array) || jsonBytes.length === 0) {
-        addCheck("JSON Structure & Schema", "FAIL", "No audit_report.json file provided or file is empty.");
+      function makeEarlyInvalid(summaryMessage) {
         return {
+          cancelled: false,
           valid: false,
           statusCode: "INVALID",
           statusTitle: "INVALID",
           statusLevel: "fail",
-          summaryMessage: "Provide a valid audit_report.json file to run verification.",
+          summaryMessage: summaryMessage,
           warnings: warnings,
           checks: checks,
           report: null,
-          derivedFingerprint: null
+          derivedFingerprint: null,
+          isLegacy: false,
+          legacyExemptions: [],
+          csvVerified: false,
+          pdfVerified: false,
+          pinnedKeyMatch: false
         };
+      }
+
+      if (checkCancelled()) {
+        return makeCancelledResult();
+      }
+
+      // 1. Parse & validate JSON schema (with size, depth, and payment-count bounds)
+      if (!(jsonBytes instanceof Uint8Array) || jsonBytes.length === 0) {
+        addCheck("JSON Structure & Schema", "FAIL", "No audit_report.json file provided or file is empty.");
+        return makeEarlyInvalid("Provide a valid audit_report.json file to run verification.");
       }
       if (jsonBytes.length > MAX_REPORT_JSON_BYTES) {
         addCheck(
@@ -1955,41 +3543,43 @@
           "FAIL",
           "audit_report.json exceeds maximum allowed size of " + MAX_REPORT_JSON_BYTES + " bytes."
         );
-        return {
-          valid: false,
-          statusCode: "INVALID",
-          statusTitle: "INVALID",
-          statusLevel: "fail",
-          summaryMessage: "Report JSON exceeds the maximum allowed size limit.",
-          warnings: warnings,
-          checks: checks,
-          report: null,
-          derivedFingerprint: null
-        };
+        return makeEarlyInvalid("Report JSON exceeds the maximum allowed size limit.");
+      }
+
+      reportProgress("Parsing JSON...", "Decoding UTF-8 and checking nesting depth/array bounds...", 0, 1);
+      await yieldToEventLoop();
+      if (checkCancelled()) {
+        return makeCancelledResult();
       }
 
       try {
         var jsonText = utf8DecodeStrict(jsonBytes);
-        var parsedRaw = parseStrictJson(jsonText);
-        report = validateSignedReport(parsedRaw);
+        var parsedRaw = await parseStrictJsonAsync(jsonText, {
+          maxDepth: MAX_JSON_DEPTH,
+          maxArrayLen: MAX_JSON_ARRAY_ELEMENTS,
+          maxObjectKeys: MAX_JSON_OBJECT_KEYS,
+          maxNumberChars: MAX_JSON_NUMBER_CHARS,
+          isCancelled: isCancelled,
+          onProgress: onProgress
+        });
+        if (checkCancelled()) {
+          return makeCancelledResult();
+        }
+        report = await validateSignedReportAsync(parsedRaw, asyncOpts);
+        if (report === null || checkCancelled()) {
+          return makeCancelledResult();
+        }
         addCheck(
           "JSON Structure & Schema",
           "PASS",
           "Valid SignedAuditReport schema (tool " + sanitizeDisplayText(report.metadata.tool_name) + " v" + sanitizeDisplayText(report.metadata.tool_version) + ", schema " + sanitizeDisplayText(report.metadata.report_schema_version) + ")."
         );
       } catch (err) {
+        if (err === CANCELLED_SENTINEL || checkCancelled()) {
+          return makeCancelledResult();
+        }
         addCheck("JSON Structure & Schema", "FAIL", "Invalid audit report JSON: " + sanitizeDisplayText(err.message));
-        return {
-          valid: false,
-          statusCode: "INVALID",
-          statusTitle: "INVALID",
-          statusLevel: "fail",
-          summaryMessage: "Report JSON failed strict schema validation and cannot be verified.",
-          warnings: warnings,
-          checks: checks,
-          report: null,
-          derivedFingerprint: null
-        };
+        return makeEarlyInvalid("Report JSON failed strict schema or bounds validation and cannot be verified.");
       }
 
       // 2. Algorithm check
@@ -2004,8 +3594,16 @@
       }
 
       // 3. Canonical payload serialization & SHA-256 digest
-      var canonicalBytes = buildCanonicalPayloadBytes(report);
-      var payloadHashRes = await sha256(canonicalBytes);
+      reportProgress("Canonicalizing payload...", "Re-serializing canonical payload bytes...", 0, report.payments.length);
+      var canonicalBytes = await buildCanonicalPayloadBytesAsync(report, asyncOpts);
+      if (canonicalBytes === null || checkCancelled()) {
+        return makeCancelledResult();
+      }
+      reportProgress("Hashing payload...", "Computing SHA-256 over canonical payload...", 0, 1);
+      var payloadHashRes = await sha256(canonicalBytes, asyncOpts);
+      if (payloadHashRes.cancelled || checkCancelled()) {
+        return makeCancelledResult();
+      }
       var computedPayloadSha256 = bytesToHex(payloadHashRes.bytes);
       if (computedPayloadSha256 === report.signature.payload_sha256) {
         addCheck(
@@ -2018,7 +3616,7 @@
           "Payload SHA-256 Digest",
           "FAIL",
           "Digest mismatch -- report JSON was modified after signing. Expected " +
-            report.signature.payload_sha256 + ", computed " + computedPayloadSha256 + "."
+            sanitizeDisplayText(report.signature.payload_sha256) + ", computed " + computedPayloadSha256 + "."
         );
       }
 
@@ -2026,12 +3624,15 @@
       var pkBytes = hexToBytes(report.signature.public_key_hex);
       var pkValid = pkBytes !== null && pkBytes.length === 32 && isValidEd25519PublicKeyStrict(pkBytes);
       if (pkValid) {
-        var fpHashRes = await sha256(pkBytes);
+        var fpHashRes = await sha256(pkBytes, asyncOpts);
+        if (fpHashRes.cancelled || checkCancelled()) {
+          return makeCancelledResult();
+        }
         derivedFingerprint = bytesToHex(fpHashRes.bytes).slice(0, 16);
         addCheck(
           "Embedded Ed25519 Public Key",
           "PASS",
-          report.signature.public_key_hex.toLowerCase() + " (valid canonical 32-byte key)"
+          asciiToLowerCase(report.signature.public_key_hex) + " (valid canonical 32-byte key)"
         );
       } else {
         addCheck(
@@ -2062,11 +3663,16 @@
         addCheck(
           "Signing Key Fingerprint",
           "WARN",
-          "Omitted in legacy v0.1.x metadata; derived from embedded key: " + (derivedFingerprint || "unavailable")
+          "Omitted in metadata (requires legacy v0.1.x policy); derived from embedded key: " + (derivedFingerprint || "unavailable")
         );
       }
 
       // 6. Ed25519 strict signature verification over canonical payload bytes
+      reportProgress("Verifying Ed25519 signature...", "Running strict RFC 8032 signature verification...", 0, 1);
+      await yieldToEventLoop();
+      if (checkCancelled()) {
+        return makeCancelledResult();
+      }
       var sigBytes = hexToBytes(report.signature.signature_hex);
       if (!pkValid) {
         addCheck("Ed25519 Signature", "FAIL", "Cannot verify signature because embedded public key is invalid.");
@@ -2074,6 +3680,9 @@
         addCheck("Ed25519 Signature", "FAIL", "Invalid Ed25519 signature encoding (expected 128 hex characters).");
       } else {
         var sigRes = await verifyEd25519(pkBytes, sigBytes, canonicalBytes);
+        if (checkCancelled()) {
+          return makeCancelledResult();
+        }
         if (sigRes.valid) {
           addCheck("Ed25519 Signature", "PASS", "Valid strict Ed25519 signature over canonical payload (" + sigRes.backend + ").");
         } else {
@@ -2081,7 +3690,196 @@
         }
       }
 
-      // 7. Expected Issuer Public Key pinning
+      // 7. Semantic parity checks (matching src/report.rs)
+      reportProgress("Checking semantic rules...", "Validating tool_version, network, coverage, methodology, and payments...", 0, report.payments.length);
+      await yieldToEventLoop();
+      if (checkCancelled()) {
+        return makeCancelledResult();
+      }
+
+      // 7a. Tool version & legacy policy
+      var policy = {
+        allowPre020Omissions: false,
+        allowPre012CoverageOmissions: false
+      };
+      var toolPolicyValid = false;
+      try {
+        policy = resolveToolPolicy(report.metadata);
+        toolPolicyValid = true;
+        if (policy.allowPre020Omissions) {
+          addCheck(
+            "Tool Version & Legacy Policy",
+            "WARN",
+            "Legacy v" + sanitizeDisplayText(report.metadata.tool_version) + " compatibility mode enabled for schema 1.0.0 report (exemptions will be listed below)."
+          );
+        } else {
+          addCheck(
+            "Tool Version & Legacy Policy",
+            "PASS",
+            "Canonical tool_version v" + sanitizeDisplayText(report.metadata.tool_version) + " (strict modern verification rules applied)."
+          );
+        }
+      } catch (err) {
+        addCheck("Tool Version & Legacy Policy", "FAIL", sanitizeDisplayText(err.message));
+      }
+
+      // 7b. Closed metadata.network check
+      if (SUPPORTED_REPORT_NETWORKS.has(report.metadata.network)) {
+        addCheck("Report Network", "PASS", sanitizeDisplayText(report.metadata.network));
+      } else {
+        addCheck(
+          "Report Network",
+          "FAIL",
+          "Unsupported network '" + sanitizeDisplayText(report.metadata.network) + "' (supported: mainnet, testnet, regtest)."
+        );
+      }
+
+      // 7c. end_block_hash check
+      if (report.metadata.end_block_hash.length === 0) {
+        if (policy.allowPre020Omissions) {
+          legacyExemptions.push("empty_end_block_hash");
+          addCheck("End Block Hash", "WARN", "Empty end_block_hash allowed under legacy v0.1.x compatibility exemption.");
+        } else {
+          addCheck("End Block Hash", "FAIL", "Missing end_block_hash for end_height " + report.metadata.end_height.toString() + " (expected 64 hex characters).");
+        }
+      } else if (isValidHex64(report.metadata.end_block_hash)) {
+        addCheck("End Block Hash", "PASS", asciiToLowerCase(report.metadata.end_block_hash));
+      } else {
+        addCheck("End Block Hash", "FAIL", "Invalid end_block_hash format for end_height " + report.metadata.end_height.toString() + " (expected 64 hex characters).");
+      }
+
+      // 7d. Required modern metadata fields (block field-deletion legacy downgrades)
+      var reqMetaErrors = [];
+      if (report.metadata.signing_key_fingerprint === null) {
+        if (policy.allowPre020Omissions) {
+          legacyExemptions.push("missing_signing_key_fingerprint");
+        } else {
+          reqMetaErrors.push("missing required signing_key_fingerprint metadata");
+        }
+      }
+      if (report.metadata.report_id === null) {
+        if (policy.allowPre020Omissions) {
+          legacyExemptions.push("missing_report_id");
+        } else {
+          reqMetaErrors.push("missing required report_id metadata");
+        }
+      }
+      var effectiveMinConf = null;
+      if (report.metadata.min_confirmations_applied === 0n) {
+        reqMetaErrors.push("min_confirmations_applied must be >= 1 (got 0)");
+      } else if (report.metadata.min_confirmations_applied === null) {
+        if (policy.allowPre020Omissions) {
+          legacyExemptions.push("missing_min_confirmations_applied");
+        } else {
+          reqMetaErrors.push("missing required min_confirmations_applied metadata");
+        }
+      } else {
+        effectiveMinConf = report.metadata.min_confirmations_applied;
+      }
+      if (reqMetaErrors.length === 0) {
+        if (policy.allowPre020Omissions &&
+            (report.metadata.signing_key_fingerprint === null ||
+             report.metadata.report_id === null ||
+             report.metadata.min_confirmations_applied === null)) {
+          addCheck(
+            "Required Modern Metadata",
+            "WARN",
+            "Optional omissions allowed under legacy v" + sanitizeDisplayText(report.metadata.tool_version) + " compatibility mode."
+          );
+        } else {
+          addCheck(
+            "Required Modern Metadata",
+            "PASS",
+            "report_id, signing_key_fingerprint, and min_confirmations_applied (>=" + (effectiveMinConf !== null ? effectiveMinConf.toString() : "1") + ") present."
+          );
+        }
+      } else {
+        addCheck("Required Modern Metadata", "FAIL", reqMetaErrors.join("; ") + ".");
+      }
+
+      // 7e. Coverage & scanned_ranges consistency
+      var validatedCoverage = null;
+      try {
+        validatedCoverage = validateReportCoverage(report.metadata, policy, legacyExemptions);
+        addCheck(
+          "Coverage & Scanned Ranges",
+          policy.allowPre012CoverageOmissions && report.metadata.scanned_ranges.length === 0 ? "WARN" : "PASS",
+          "Consistent coverage (" + sanitizeDisplayText(validatedCoverage.effectiveRangesDisplay) +
+            (validatedCoverage.expectedGapStrs.length > 0 ? ", gaps: " + sanitizeDisplayText(validatedCoverage.expectedGapStrs.join(", ")) : ", contiguous") + ")."
+        );
+      } catch (err) {
+        addCheck("Coverage & Scanned Ranges", "FAIL", sanitizeDisplayText(err.message));
+      }
+
+      // 7f. Schema 1.1.0 pool_coverage & missing_prev_hash_override semantic checks
+      if (report.metadata.report_schema_version === "1.1.0") {
+        if (report.metadata.pool_coverage !== null) {
+          if (validatedCoverage === null) {
+            addCheck("Pool Coverage Consistency", "FAIL", "Cannot validate pool_coverage because overall scanned_ranges failed validation.");
+          } else {
+            try {
+              validatePoolCoverageSemantic(report.metadata, validatedCoverage.effectiveRanges);
+              addCheck("Pool Coverage Consistency", "PASS", "metadata.pool_coverage is consistent with overall scanned_ranges.");
+            } catch (err) {
+              addCheck("Pool Coverage Consistency", "FAIL", "Invalid pool_coverage metadata: " + sanitizeDisplayText(err.message));
+            }
+          }
+        }
+        if (report.metadata.missing_prev_hash_override !== null) {
+          try {
+            validateMissingPrevHashOverrideSemantic(report.metadata);
+            addCheck("Missing prev_hash Override Metadata", "PASS", "metadata.missing_prev_hash_override counts are internally consistent.");
+          } catch (err) {
+            addCheck("Missing prev_hash Override Metadata", "FAIL", "Invalid missing_prev_hash_override metadata: " + sanitizeDisplayText(err.message));
+          }
+        }
+      }
+
+      // 7g. Methodology & limitations parity
+      if (validatedCoverage !== null && toolPolicyValid) {
+        try {
+          validateReportMethodology(report, validatedCoverage.expectedGapStrs, policy, legacyExemptions);
+          addCheck(
+            "Methodology & Limitations",
+            policy.allowPre020Omissions ? "WARN" : "PASS",
+            policy.allowPre020Omissions
+              ? "Exempted under legacy v" + sanitizeDisplayText(report.metadata.tool_version) + " compatibility mode."
+              : "Matches canonical methodology for schema " + sanitizeDisplayText(report.metadata.report_schema_version) + " and verified coverage."
+          );
+        } catch (err) {
+          addCheck("Methodology & Limitations", "FAIL", "Methodology mismatch: " + sanitizeDisplayText(err.message));
+        }
+      } else {
+        addCheck("Methodology & Limitations", "FAIL", "Cannot verify methodology consistency because coverage or tool_version failed validation.");
+      }
+
+      // 7h. Payments & summary recomputation (chunked async with checked BigInt math)
+      try {
+        var payCheckRes = await validateReportPaymentsAndSummaryAsync(
+          report,
+          policy,
+          validatedCoverage ? validatedCoverage.effectiveRanges : null,
+          validatedCoverage ? validatedCoverage.effectiveRangesDisplay : "",
+          effectiveMinConf,
+          legacyExemptions,
+          asyncOpts
+        );
+        if (payCheckRes.cancelled || checkCancelled()) {
+          return makeCancelledResult();
+        }
+        addCheck(
+          "Payments & Summary Semantics",
+          "PASS",
+          "Verified " + report.payments.length + " payment(s): txids, amounts, fixed-point formatting, uniqueness, heights, confirmations, memo policy, and checked summary totals match."
+        );
+      } catch (err) {
+        if (checkCancelled()) {
+          return makeCancelledResult();
+        }
+        addCheck("Payments & Summary Semantics", "FAIL", sanitizeDisplayText(err.message));
+      }
+
+      // 8. Expected Issuer Public Key pinning
       if (expectedPubkeyRaw.length > 0) {
         var expectedBytes = hexToBytes(expectedPubkeyRaw);
         if (expectedBytes === null || expectedBytes.length !== 32 || !isValidEd25519PublicKeyStrict(expectedBytes)) {
@@ -2092,7 +3890,7 @@
           );
         } else {
           var expectedHex = bytesToHex(expectedBytes);
-          var actualHex = report.signature.public_key_hex.toLowerCase();
+          var actualHex = asciiToLowerCase(report.signature.public_key_hex);
           if (expectedHex === actualHex) {
             pinnedKeyMatch = true;
             addCheck(
@@ -2135,59 +3933,210 @@
         );
       }
 
-      // 8. Companion CSV SHA-256 verification
+      // 9. Companion CSV SHA-256 & semantic verification
+      reportProgress("Verifying companion CSV...", "Checking csv_sha256 digest and RFC 4180 CSV semantics...", 0, 1);
+      await yieldToEventLoop();
+      if (checkCancelled()) {
+        return makeCancelledResult();
+      }
+
+      var csvSelectedInJsonOnly = csvBytes instanceof Uint8Array;
       if (report.csv_sha256.length === 0) {
-        addCheck("Companion CSV SHA-256", "WARN", "Report does not contain a csv_sha256 digest.");
+        if (jsonOnly) {
+          csvSkipped = true;
+          if (csvSelectedInJsonOnly) {
+            addCheck(
+              "Companion CSV SHA-256 & Semantics",
+              "WARN",
+              "Report has empty csv_sha256 and JSON-only mode was enabled; the selected audit_report.csv (" + csvBytes.length + " raw bytes) was ignored and NOT verified."
+            );
+            warnings.push(
+              "JSON-only mode ignored the selected audit_report.csv (report csv_sha256 is empty). The selected CSV file was NOT verified. Do not treat this as a pinned or complete bundle verdict."
+            );
+          } else {
+            addCheck(
+              "Companion CSV SHA-256 & Semantics",
+              "SKIPPED",
+              "Report has empty csv_sha256; skipped because JSON-only mode was enabled. CSV integrity was NOT verified."
+            );
+            warnings.push(
+              "CSV verification was skipped (JSON-only mode) and report csv_sha256 is empty. Do not treat this as a pinned or complete bundle verdict."
+            );
+          }
+        } else {
+          addCheck(
+            "Companion CSV SHA-256 & Semantics",
+            "FAIL",
+            "Signed report has empty csv_sha256; cannot claim CSV integrity. Explicitly enable JSON-only mode to verify JSON without CSV integrity."
+          );
+        }
+      } else if (!isLowercaseSha256Hex(report.csv_sha256)) {
+        addCheck(
+          "Companion CSV SHA-256 & Semantics",
+          "FAIL",
+          "Invalid csv_sha256 digest in report (expected 64 lowercase hex characters)."
+        );
       } else if (jsonOnly) {
         csvSkipped = true;
-        addCheck(
-          "Companion CSV SHA-256",
-          "SKIPPED",
-          "Skipped because 'Skip CSV verification (JSON-only)' was enabled. audit_report.csv integrity was NOT verified."
-        );
-        warnings.push(
-          "CSV verification was skipped (JSON-only mode). Do not trust any companion audit_report.csv file unless verified."
-        );
+        var csvJsonOnlyFailed = false;
+        if (report.bundle_manifest !== null && !policy.allowPre020Omissions) {
+          try {
+            var regenBytesJsonOnly = await renderAuditReportCsvAsync(report.payments, report.metadata.memos_included, asyncOpts);
+            if (regenBytesJsonOnly === null || checkCancelled()) {
+              return makeCancelledResult();
+            }
+            if (BigInt(regenBytesJsonOnly.length) !== report.bundle_manifest.payload.csv_bytes) {
+              csvJsonOnlyFailed = true;
+              addCheck(
+                "Companion CSV SHA-256 & Semantics",
+                "FAIL",
+                "Regenerated CSV byte length (" + regenBytesJsonOnly.length + ") does not match bundle_manifest.payload.csv_bytes (" + report.bundle_manifest.payload.csv_bytes.toString() + ")."
+              );
+            } else if (csvSelectedInJsonOnly) {
+              addCheck(
+                "Companion CSV SHA-256 & Semantics",
+                "WARN",
+                "Skipped because JSON-only mode was enabled; the selected audit_report.csv (" + csvBytes.length + " raw bytes) was ignored and NOT verified and may be stale or tampered (regenerated CSV length matches bundle_manifest.payload.csv_bytes=" + regenBytesJsonOnly.length + ")."
+              );
+            } else {
+              addCheck(
+                "Companion CSV SHA-256 & Semantics",
+                "SKIPPED",
+                "Skipped file check because JSON-only mode was enabled (regenerated CSV length matches bundle_manifest.payload.csv_bytes=" + regenBytesJsonOnly.length + "). audit_report.csv integrity was NOT verified."
+              );
+            }
+          } catch (err) {
+            if (checkCancelled()) {
+              return makeCancelledResult();
+            }
+            csvJsonOnlyFailed = true;
+            addCheck("Companion CSV SHA-256 & Semantics", "FAIL", "CSV regeneration check failed: " + sanitizeDisplayText(err.message));
+          }
+        } else if (csvSelectedInJsonOnly) {
+          addCheck(
+            "Companion CSV SHA-256 & Semantics",
+            "WARN",
+            "Skipped because JSON-only mode was enabled; the selected audit_report.csv (" + csvBytes.length + " raw bytes) was ignored and NOT verified and may be stale or tampered."
+          );
+        } else {
+          addCheck(
+            "Companion CSV SHA-256 & Semantics",
+            "SKIPPED",
+            "Skipped because 'Skip CSV & PDF verification (JSON-only)' was enabled. audit_report.csv integrity was NOT verified."
+          );
+        }
+        if (!csvJsonOnlyFailed) {
+          if (csvSelectedInJsonOnly) {
+            warnings.push(
+              "JSON-only mode ignored the selected audit_report.csv; it was NOT checked against csv_sha256 or verified and may be stale or tampered."
+            );
+          } else {
+            warnings.push(
+              "CSV verification was skipped (JSON-only mode). Do not trust any companion audit_report.csv file unless verified."
+            );
+          }
+        }
       } else if (!(csvBytes instanceof Uint8Array)) {
         addCheck(
-          "Companion CSV SHA-256",
+          "Companion CSV SHA-256 & Semantics",
           "FAIL",
           "Signed report requires companion audit_report.csv (csv_sha256 is present), but no CSV file was provided. Upload audit_report.csv or explicitly enable JSON-only mode."
         );
       } else if (csvBytes.length > MAX_REPORT_CSV_BYTES) {
         addCheck(
-          "Companion CSV SHA-256",
+          "Companion CSV SHA-256 & Semantics",
           "FAIL",
           "audit_report.csv exceeds maximum allowed size of " + MAX_REPORT_CSV_BYTES + " bytes."
         );
       } else {
-        var csvHashRes = await sha256(csvBytes);
+        var csvHashRes = await sha256(csvBytes, asyncOpts);
+        if (csvHashRes.cancelled || checkCancelled()) {
+          return makeCancelledResult();
+        }
         var computedCsvSha256 = bytesToHex(csvHashRes.bytes);
-        if (computedCsvSha256 === report.csv_sha256) {
-          if (report.bundle_manifest !== null && BigInt(csvBytes.length) !== report.bundle_manifest.payload.csv_bytes) {
-            addCheck(
-              "Companion CSV SHA-256",
-              "FAIL",
-              "CSV byte length mismatch: expected " + report.bundle_manifest.payload.csv_bytes.toString() + ", got " + csvBytes.length + "."
-            );
-          } else {
-            addCheck(
-              "Companion CSV SHA-256",
-              "PASS",
-              computedCsvSha256 + " (" + csvBytes.length + " raw bytes, " + csvHashRes.backend + ")"
-            );
-          }
-        } else {
+        if (computedCsvSha256 !== report.csv_sha256) {
           addCheck(
-            "Companion CSV SHA-256",
+            "Companion CSV SHA-256 & Semantics",
             "FAIL",
             "CSV digest mismatch -- audit_report.csv was modified (including any byte or line-ending change). Expected " +
               report.csv_sha256 + ", computed " + computedCsvSha256 + "."
           );
+        } else if (report.bundle_manifest !== null && BigInt(csvBytes.length) !== report.bundle_manifest.payload.csv_bytes) {
+          addCheck(
+            "Companion CSV SHA-256 & Semantics",
+            "FAIL",
+            "CSV byte length mismatch: expected " + report.bundle_manifest.payload.csv_bytes.toString() + ", got " + csvBytes.length + "."
+          );
+        } else if (!policy.allowPre020Omissions) {
+          try {
+            var expectedCsvBytes = await renderAuditReportCsvAsync(report.payments, report.metadata.memos_included, asyncOpts);
+            if (expectedCsvBytes === null || checkCancelled()) {
+              return makeCancelledResult();
+            }
+            var expectedCsvHashRes = await sha256(expectedCsvBytes, asyncOpts);
+            if (expectedCsvHashRes.cancelled || checkCancelled()) {
+              return makeCancelledResult();
+            }
+            var expectedCsvSha256 = bytesToHex(expectedCsvHashRes.bytes);
+            if (computedCsvSha256 === expectedCsvSha256 && bytesEqual(csvBytes, expectedCsvBytes)) {
+              csvVerified = true;
+              addCheck(
+                "Companion CSV SHA-256 & Semantics",
+                "PASS",
+                computedCsvSha256 + " (" + csvBytes.length + " raw bytes, exact semantic match, " + csvHashRes.backend + ")"
+              );
+            } else {
+              var semCheck = await validateCsvHeaderAndRowsAsync(
+                csvBytes,
+                report.metadata.memos_included,
+                report.payments.length,
+                false,
+                asyncOpts
+              );
+              if (semCheck.cancelled || checkCancelled()) {
+                return makeCancelledResult();
+              }
+              addCheck(
+                "Companion CSV SHA-256 & Semantics",
+                "FAIL",
+                "CSV rows or cells do not match verified JSON payments and metadata."
+              );
+            }
+          } catch (err) {
+            if (checkCancelled()) {
+              return makeCancelledResult();
+            }
+            addCheck("Companion CSV SHA-256 & Semantics", "FAIL", "CSV semantic check failed: " + sanitizeDisplayText(err.message));
+          }
+        } else {
+          try {
+            var legacyCsvRes = await validateCsvHeaderAndRowsAsync(
+              csvBytes,
+              report.metadata.memos_included,
+              report.payments.length,
+              true,
+              asyncOpts
+            );
+            if (legacyCsvRes.cancelled || checkCancelled()) {
+              return makeCancelledResult();
+            }
+            legacyExemptions.push("legacy_csv_column_layout");
+            csvVerified = true;
+            addCheck(
+              "Companion CSV SHA-256 & Semantics",
+              "WARN",
+              computedCsvSha256 + " (" + csvBytes.length + " raw bytes, validated with legacy_csv_column_layout exemption, " + csvHashRes.backend + ")"
+            );
+          } catch (err) {
+            if (checkCancelled()) {
+              return makeCancelledResult();
+            }
+            addCheck("Companion CSV SHA-256 & Semantics", "FAIL", "Legacy CSV validation failed: " + sanitizeDisplayText(err.message));
+          }
         }
       }
 
-      // 9. Bundle manifest verification (required on schema 1.1.0)
+      // 10. Bundle manifest verification (required on schema 1.1.0)
       if (report.bundle_manifest !== null) {
         var bm = report.bundle_manifest;
         var bp = bm.payload;
@@ -2195,7 +4144,7 @@
         if (bm.signature.algorithm !== "Ed25519") {
           bmErrors.push("unsupported algorithm '" + sanitizeDisplayText(bm.signature.algorithm) + "'");
         }
-        if (bm.signature.public_key_hex.toLowerCase() !== report.signature.public_key_hex.toLowerCase()) {
+        if (asciiToLowerCase(bm.signature.public_key_hex) !== asciiToLowerCase(report.signature.public_key_hex)) {
           bmErrors.push("manifest public_key_hex does not match report public_key_hex");
         }
         if (bp.bundle_schema_version !== report.metadata.report_schema_version) {
@@ -2226,7 +4175,10 @@
           bmErrors.push("pdf_bytes out of valid range");
         }
         var bmBytes = buildCanonicalBundleManifestBytes(bp);
-        var bmHashRes = await sha256(bmBytes);
+        var bmHashRes = await sha256(bmBytes, asyncOpts);
+        if (bmHashRes.cancelled || checkCancelled()) {
+          return makeCancelledResult();
+        }
         var bmComputedHash = bytesToHex(bmHashRes.bytes);
         if (bmComputedHash !== bm.signature.payload_sha256) {
           bmErrors.push("bundle_manifest payload_sha256 mismatch");
@@ -2236,6 +4188,9 @@
           bmErrors.push("invalid bundle_manifest Ed25519 signature encoding");
         } else {
           var bmSigRes = await verifyEd25519(pkBytes, bmSigBytes, bmBytes);
+          if (checkCancelled()) {
+            return makeCancelledResult();
+          }
           if (!bmSigRes.valid) {
             bmErrors.push("bundle_manifest Ed25519 signature verification failed");
           }
@@ -2255,13 +4210,17 @@
         }
       }
 
-      // 10. Companion PDF SHA-256 verification (against bundle_manifest on schema 1.1.0)
+      // 11. Companion PDF SHA-256 verification (against bundle_manifest on schema 1.1.0)
       if (!jsonOnly && pdfBytes instanceof Uint8Array) {
         if (report.bundle_manifest === null) {
+          pdfNotCoveredBySchema = true;
           addCheck(
             "Companion PDF SHA-256",
-            "FAIL",
-            "Schema 1.0.0 reports do not contain a bundle_manifest binding audit_report.pdf."
+            "WARN",
+            "A companion audit_report.pdf was supplied (" + pdfBytes.length + " raw bytes), but schema 1.0.0 has no bundle_manifest, so the supplied PDF was NOT cryptographically verified."
+          );
+          warnings.push(
+            "PDF NOT COVERED: a companion audit_report.pdf was selected, but schema 1.0.0 reports do not contain a bundle_manifest; the supplied PDF was NOT cryptographically verified and is NOT bound to this signature."
           );
         } else if (pdfBytes.length > MAX_REPORT_PDF_BYTES) {
           addCheck(
@@ -2270,7 +4229,10 @@
             "audit_report.pdf exceeds maximum allowed size of " + MAX_REPORT_PDF_BYTES + " bytes."
           );
         } else {
-          var pdfHashRes = await sha256(pdfBytes);
+          var pdfHashRes = await sha256(pdfBytes, asyncOpts);
+          if (pdfHashRes.cancelled || checkCancelled()) {
+            return makeCancelledResult();
+          }
           var computedPdfSha256 = bytesToHex(pdfHashRes.bytes);
           var expectedPdfHash = report.bundle_manifest.payload.pdf_sha256;
           var expectedPdfBytes = report.bundle_manifest.payload.pdf_bytes;
@@ -2321,7 +4283,15 @@
         );
       }
 
-      // Coverage gap and missing_prev_hash_override advisory warnings
+      // Coverage gap, legacy exemption, and missing_prev_hash_override advisory warnings
+      var isLegacy = legacyExemptions.length > 0;
+      if (isLegacy) {
+        warnings.push(
+          "LEGACY v" + sanitizeDisplayText(report.metadata.tool_version) +
+            " COMPATIBILITY MODE: accepted using compatibility exemptions (" +
+            legacyExemptions.join(", ") + ")."
+        );
+      }
       if (report.metadata.missing_prev_hash_override !== null) {
         var ov = report.metadata.missing_prev_hash_override;
         var ovUnrec = ov.unrecorded_scan_runs !== null ? ov.unrecorded_scan_runs : 0n;
@@ -2350,7 +4320,10 @@
         );
       }
 
-      // Final verdict classification (distinct warning verdicts when PDF is not verified)
+      // Final verdict classification:
+      // - NEVER emit a pinned verdict when CSV integrity was NOT verified (jsonOnly / !csvVerified).
+      // - ALWAYS visually distinguish legacy v0.1.x compatibility acceptance (statusLevel "warn").
+      var legacySuffix = isLegacy ? (" [Legacy v" + sanitizeDisplayText(report.metadata.tool_version) + " Compatibility]") : "";
       var statusCode;
       var statusTitle;
       var statusLevel;
@@ -2360,48 +4333,50 @@
         statusCode = "INVALID";
         statusTitle = "INVALID";
         statusLevel = "fail";
-        summaryMessage = "One or more cryptographic, schema, CSV, PDF, or pinned-key checks failed. Do not trust this report.";
-      } else if (csvSkipped && pinnedKeyMatch) {
-        statusCode = "VALID_JSON_ONLY_PINNED";
-        statusTitle = "VALID (JSON-Only -- CSV & PDF Skipped | Pinned Key Match)";
+        summaryMessage = "One or more cryptographic, semantic, schema, CSV, PDF, or pinned-key checks failed. Do not trust this report.";
+      } else if (!csvVerified) {
         statusLevel = "warn";
-        summaryMessage = "JSON payload digest, Ed25519 signature, and pinned issuer key all match, but companion CSV and PDF verification were explicitly skipped.";
-      } else if (csvSkipped && !pinnedKeyMatch) {
-        statusCode = "VALID_JSON_ONLY_UNPINNED";
-        statusTitle = "VALID (JSON-Only -- CSV & PDF Skipped | Unpinned Key)";
-        statusLevel = "warn";
-        summaryMessage = "JSON signature matches its embedded key, but issuer key pinning, CSV verification, and PDF verification were omitted.";
+        if (pinnedKeyMatch) {
+          statusCode = "PARTIAL_JSON_ONLY_KEY_MATCH";
+          statusTitle = "PARTIAL VERIFICATION (JSON-Only -- CSV & PDF NOT Verified | Issuer Key Matched)" + legacySuffix;
+          summaryMessage = "JSON payload digest, semantics, Ed25519 signature, and expected issuer key matched, but companion CSV and PDF integrity were NOT checked. Do not treat this as a pinned full-bundle verdict.";
+        } else {
+          statusCode = "PARTIAL_JSON_ONLY_UNPINNED";
+          statusTitle = "PARTIAL VERIFICATION (JSON-Only -- CSV & PDF NOT Verified | Unpinned Key)" + legacySuffix;
+          summaryMessage = "JSON signature and semantics match its embedded key, but issuer key pinning, CSV verification, and PDF verification were omitted.";
+        }
       } else if (pinnedKeyMatch && pdfVerified) {
         statusCode = "VALID_PINNED";
-        statusTitle = "VALID (Pinned Key Match)";
-        statusLevel = "pass";
-        summaryMessage = "JSON payload digest, companion CSV raw bytes, companion PDF raw bytes, Ed25519 strict signatures, bundle_manifest, key fingerprint, and pinned issuer public key all verified cleanly.";
+        statusTitle = "VALID (Pinned Key Match)" + legacySuffix;
+        statusLevel = isLegacy ? "warn" : "pass";
+        summaryMessage = "JSON payload digest, semantic invariants, companion CSV raw bytes and semantics, companion PDF raw bytes, Ed25519 strict signatures, bundle_manifest, key fingerprint, and pinned issuer public key all verified cleanly.";
       } else if (pinnedKeyMatch) {
-        statusCode = "VALID_PINNED_PDF_UNVERIFIED";
-        statusTitle = pdfNotCoveredBySchema
+        statusCode = pdfNotCoveredBySchema ? "VALID_PINNED_PDF_NOT_COVERED" : "VALID_PINNED_PDF_UNVERIFIED";
+        statusTitle = (pdfNotCoveredBySchema
           ? "VALID (PINNED - PDF NOT COVERED BY SCHEMA 1.0.0)"
-          : "VALID (PINNED - PDF NOT VERIFIED)";
+          : "VALID (PINNED - PDF NOT VERIFIED)") + legacySuffix;
         statusLevel = "warn";
         summaryMessage = pdfNotCoveredBySchema
-          ? "JSON, CSV, Ed25519 signature, and pinned issuer key verified cleanly, but schema 1.0.0 does not cryptographically cover audit_report.pdf."
-          : "JSON, CSV, Ed25519 signatures, bundle_manifest, and pinned issuer key verified cleanly, but audit_report.pdf was NOT provided or verified.";
+          ? "JSON, semantics, CSV, Ed25519 signature, and pinned issuer key verified cleanly, but schema 1.0.0 does not cryptographically cover audit_report.pdf."
+          : "JSON, semantics, CSV, Ed25519 signatures, bundle_manifest, and pinned issuer key verified cleanly, but audit_report.pdf was NOT provided or verified.";
       } else if (pdfVerified) {
         statusCode = "VALID_UNPINNED";
-        statusTitle = "VALID SIGNATURE (Unpinned Key)";
+        statusTitle = "VALID SIGNATURE (Unpinned Key)" + legacySuffix;
         statusLevel = "warn";
-        summaryMessage = "JSON, CSV, and PDF digests and Ed25519 signatures are internally consistent with the embedded public key, but NO expected issuer public key was pinned.";
+        summaryMessage = "JSON, semantics, CSV, and PDF digests and Ed25519 signatures are internally consistent with the embedded public key, but NO expected issuer public key was pinned.";
       } else {
-        statusCode = "VALID_UNPINNED_PDF_UNVERIFIED";
-        statusTitle = pdfNotCoveredBySchema
+        statusCode = pdfNotCoveredBySchema ? "VALID_UNPINNED_PDF_NOT_COVERED" : "VALID_UNPINNED_PDF_UNVERIFIED";
+        statusTitle = (pdfNotCoveredBySchema
           ? "VALID_UNPINNED (PDF NOT COVERED BY SCHEMA 1.0.0)"
-          : "VALID_UNPINNED (PDF NOT VERIFIED)";
+          : "VALID_UNPINNED (PDF NOT VERIFIED)") + legacySuffix;
         statusLevel = "warn";
         summaryMessage = pdfNotCoveredBySchema
-          ? "JSON and CSV match the embedded public key, but NO issuer key was pinned and schema 1.0.0 does not cryptographically cover audit_report.pdf."
-          : "JSON and CSV match the embedded public key, but NO issuer key was pinned and audit_report.pdf was NOT provided or verified.";
+          ? "JSON, semantics, and CSV match the embedded public key, but NO issuer key was pinned and schema 1.0.0 does not cryptographically cover audit_report.pdf."
+          : "JSON, semantics, and CSV match the embedded public key, but NO issuer key was pinned and audit_report.pdf was NOT provided or verified.";
       }
 
       return {
+        cancelled: false,
         valid: allPassed,
         statusCode: statusCode,
         statusTitle: statusTitle,
@@ -2410,7 +4385,13 @@
         warnings: warnings,
         checks: checks,
         report: report,
-        derivedFingerprint: derivedFingerprint
+        derivedFingerprint: derivedFingerprint,
+        isLegacy: isLegacy,
+        legacyExemptions: legacyExemptions,
+        csvVerified: csvVerified,
+        csvSkipped: csvSkipped,
+        pdfVerified: pdfVerified,
+        pinnedKeyMatch: pinnedKeyMatch
       };
     }
 
@@ -2450,7 +4431,8 @@
       return pool;
     }
 
-    function renderResults(res) {
+    async function renderResults(res, opts) {
+      var isCancelled = opts && typeof opts.isCancelled === "function" ? opts.isCancelled : null;
       var root = document.getElementById("results-root");
       root.classList.remove("hidden");
 
@@ -2482,30 +4464,37 @@
         checksTbody.appendChild(tr);
       }
 
-      // Scope notice
+      // Scope notice (explicitly lists what is NOT checked here)
       var scopeBox = document.getElementById("scope-notice");
       clearElement(scopeBox);
-      var s1 = createEl("strong", null, "What VALID proves: ");
-      scopeBox.appendChild(s1);
+      scopeBox.appendChild(createEl("strong", null, "What VALID proves: "));
       scopeBox.appendChild(document.createTextNode(
-        "The exported JSON (and CSV when verified) have not been modified since the holder of the Ed25519 signing key signed them. "
+        "The exported JSON (and CSV/PDF when verified) match all cryptographic and semantic rules enforced by the CLI and have not been modified since signing. "
       ));
-      var s2 = createEl("strong", null, "What VALID does NOT prove: ");
-      scopeBox.appendChild(s2);
+      scopeBox.appendChild(createEl("strong", null, "What is NOT checked / NOT provable here: "));
       scopeBox.appendChild(document.createTextNode(
-        "It is not an independent on-chain attestation, does not by itself guarantee that scanning started from the wallet's true birthday height, and is not an AML/KYC compliance clearance. Always verify the issuer's Ed25519 public key through an independent channel."
+        "(1) metadata.excluded_unconfirmed_count cannot be independently verified from the report alone; " +
+        "(2) On-chain completeness, true wallet birthday height, indexer honesty, and AML/KYC compliance cannot be proved from a signature alone; " +
+        "(3) OS filesystem checks performed by the CLI (symlink rejection, file permissions, automatic sibling CSV/PDF discovery) are unavailable in a browser; " +
+        "(4) Cross-field pool/classification consistency is tracked for a future hardening pass and is not implied covered here. " +
+        "Browser input bounds (64 MiB JSON, 128 MiB CSV vs. 512 MiB CLI, 128 MiB PDF, 50,000 payments, 100,000 generic JSON array elements, max JSON depth 32, max 1,024 keys per JSON object, and max 64-character JSON numbers) are narrower than the CLI, so a size or bound rejection here does not mean the report is corrupt and zecaudit verify-report may still accept it. " +
+        "Always verify the issuer's Ed25519 public key through an independent channel."
       ));
 
       var secMeta = document.getElementById("section-metadata");
       var secSum = document.getElementById("section-summary");
       var secPay = document.getElementById("section-payments");
+      var payHeading = document.getElementById("payments-heading");
+      var payRoot = document.getElementById("payments-container");
       var secMeth = document.getElementById("section-methodology");
       var btnPrint = document.getElementById("btn-print");
 
-      if (!res.report) {
+      if (!res.valid || !res.report) {
         secMeta.classList.add("hidden");
         secSum.classList.add("hidden");
         secPay.classList.add("hidden");
+        payHeading.textContent = "";
+        clearElement(payRoot);
         secMeth.classList.add("hidden");
         btnPrint.classList.add("hidden");
         return;
@@ -2513,6 +4502,7 @@
 
       secMeta.classList.remove("hidden");
       secSum.classList.remove("hidden");
+      payHeading.textContent = "6. Verified Payment Entries";
       secPay.classList.remove("hidden");
       secMeth.classList.remove("hidden");
       btnPrint.classList.remove("hidden");
@@ -2530,6 +4520,7 @@
         ["Network", sanitizeDisplayText(m.network), true],
         ["Tool Version", sanitizeDisplayText(m.tool_name) + " v" + sanitizeDisplayText(m.tool_version), true],
         ["Report Schema Version", sanitizeDisplayText(m.report_schema_version), true],
+        ["Legacy Compatibility", res.isLegacy ? ("YES -- exemptions: " + res.legacyExemptions.join(", ")) : "No (strict modern rules)", false],
         ["Scanned Height Range", sanitizeDisplayText(m.scanned_height_range), true],
         ["Confirmation Snapshot Height", (m.end_height !== null && m.end_height !== undefined) ? (m.end_height.toString() + " (confirmations measured at end_height, not live chain tip)") : "unknown", true],
         ["Coverage Complete", m.coverage_complete === null ? "(not specified -- legacy v0.1.x)" : (m.coverage_complete ? "true (contiguous)" : "false (GAPS DETECTED)"), false],
@@ -2537,7 +4528,7 @@
         ["Missing prev_hash Override", m.missing_prev_hash_override === null ? (m.report_schema_version === "1.1.0" ? "Not recorded (absence does not mean unused)" : "(not applicable -- schema 1.0.0)") : ((m.missing_prev_hash_override.used ? ("USED (" + m.missing_prev_hash_override.affected_scan_runs.toString() + " run(s), " + m.missing_prev_hash_override.missing_prev_hash_blocks.toString() + " block(s) omitted prev_hash)") : "false (strict prev_hash continuity enforced across recorded runs)") + ((m.missing_prev_hash_override.unrecorded_scan_runs !== null && m.missing_prev_hash_override.unrecorded_scan_runs > 0n) ? ("; " + m.missing_prev_hash_override.unrecorded_scan_runs.toString() + " contributing run(s) unrecorded") : "")), false],
         ["Pool Coverage", m.pool_coverage === null ? "(not recorded)" : ("T:" + m.pool_coverage.transparent.status + " S:" + m.pool_coverage.sapling.status + " O:" + m.pool_coverage.orchard.status + " I:" + m.pool_coverage.ironwood.status), true],
         ["Min Confirmations Applied", m.min_confirmations_applied !== null ? m.min_confirmations_applied.toString() : "(not specified)", true],
-        ["Excluded Unconfirmed Count", m.excluded_unconfirmed_count !== null ? m.excluded_unconfirmed_count.toString() : "(not specified)", true],
+        ["Excluded Unconfirmed Count", m.excluded_unconfirmed_count !== null ? (m.excluded_unconfirmed_count.toString() + " (cannot be verified from report alone)") : "(not specified)", true],
         ["Memos Included", m.memos_included ? "true (opt-in disclosed)" : "false (redacted by default)", false],
         ["Latest Scan Run / Total Runs", "#" + m.latest_scan_run_id.toString() + " (" + m.total_scan_runs.toString() + " total) at " + sanitizeDisplayText(m.latest_scan_at_utc), true],
         ["Generated At (UTC)", sanitizeDisplayText(m.generated_at_utc), true],
@@ -2574,8 +4565,7 @@
         sumTbody.appendChild(trS);
       }
 
-      // Payments list
-      var payRoot = document.getElementById("payments-container");
+      // Payments list (chunked rendering with cancellation)
       clearElement(payRoot);
       if (r.payments.length === 0) {
         var excl = m.excluded_unconfirmed_count !== null ? m.excluded_unconfirmed_count : 0n;
@@ -2584,7 +4574,17 @@
           : "No confirmed payments were recorded in this report.";
         payRoot.appendChild(createEl("p", null, emptyText));
       } else {
+        var frag = document.createDocumentFragment();
         for (var p = 0; p < r.payments.length; p++) {
+          if (p > 0 && (p % RENDER_CHUNK_SIZE) === 0) {
+            payRoot.appendChild(frag);
+            frag = document.createDocumentFragment();
+            await yieldToEventLoop();
+            if (isCancelled && isCancelled()) {
+              clearElement(payRoot);
+              return;
+            }
+          }
           var pay = r.payments[p];
           var card = createEl("div", "payment-card");
 
@@ -2631,8 +4631,9 @@
             card.appendChild(details);
           }
 
-          payRoot.appendChild(card);
+          frag.appendChild(card);
         }
+        payRoot.appendChild(frag);
       }
 
       // Methodology & limitations
@@ -2663,7 +4664,7 @@
     }
 
     // =========================================================================
-    // 8. Browser UI Wiring (No Storage, Raw ArrayBuffer Reads, Clear/Reset)
+    // 8. Browser UI Wiring (No Storage, Raw ArrayBuffer Reads, Gen Token)
     // =========================================================================
 
     var state = {
@@ -2689,14 +4690,48 @@
       var statusCsv = document.getElementById("status-csv");
       var statusPdf = document.getElementById("status-pdf");
       var statusPubkey = document.getElementById("status-pubkey");
+      var progressBox = document.getElementById("progress-box");
+      var progressPhase = document.getElementById("progress-phase");
+      var progressDetail = document.getElementById("progress-detail");
       var btnVerify = document.getElementById("btn-verify");
       var btnPrint = document.getElementById("btn-print");
       var btnClear = document.getElementById("btn-clear");
 
+      var activeGeneration = 0;
+
+      function hideProgress() {
+        if (progressBox) {
+          progressBox.classList.add("hidden");
+        }
+      }
+
+      function showProgress(phase, detail) {
+        if (progressBox) {
+          progressBox.classList.remove("hidden");
+        }
+        if (progressPhase) {
+          progressPhase.textContent = sanitizeDisplayText(phase);
+        }
+        if (progressDetail) {
+          progressDetail.textContent = sanitizeDisplayText(detail);
+        }
+      }
+
       function clearResultsView() {
+        hideProgress();
         btnPrint.classList.add("hidden");
         var root = document.getElementById("results-root");
         root.classList.add("hidden");
+        var secMeta = document.getElementById("section-metadata");
+        var secSum = document.getElementById("section-summary");
+        var secPay = document.getElementById("section-payments");
+        var payHeading = document.getElementById("payments-heading");
+        var secMeth = document.getElementById("section-methodology");
+        secMeta.classList.add("hidden");
+        secSum.classList.add("hidden");
+        secPay.classList.add("hidden");
+        payHeading.textContent = "";
+        secMeth.classList.add("hidden");
         clearElement(document.getElementById("verdict-banner"));
         clearElement(document.getElementById("checks-tbody"));
         clearElement(document.getElementById("metadata-grid"));
@@ -2705,23 +4740,36 @@
         clearElement(document.getElementById("methodology-container"));
       }
 
+      function invalidateAndClear() {
+        activeGeneration++;
+        clearResultsView();
+        return activeGeneration;
+      }
+
       async function loadJsonFile(file) {
-        if (!file) return;
+        var loadGen = invalidateAndClear();
+        if (!file) {
+          state.jsonBytes = null;
+          state.jsonName = null;
+          statusJson.textContent = "No file selected";
+          return;
+        }
         try {
           if (file.size > MAX_REPORT_JSON_BYTES) {
             state.jsonBytes = null;
             state.jsonName = null;
             inputJson.value = "";
-            clearResultsView();
             statusJson.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_JSON_BYTES + " bytes).";
             return;
           }
           var buf = await file.arrayBuffer();
+          if (loadGen !== activeGeneration) {
+            return;
+          }
           if (buf.byteLength > MAX_REPORT_JSON_BYTES) {
             state.jsonBytes = null;
             state.jsonName = null;
             inputJson.value = "";
-            clearResultsView();
             statusJson.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_JSON_BYTES + " bytes).";
             return;
           }
@@ -2729,31 +4777,40 @@
           state.jsonName = file.name;
           statusJson.textContent = "Loaded: " + sanitizeDisplayText(file.name) + " (" + state.jsonBytes.length + " raw bytes)";
         } catch (err) {
+          if (loadGen !== activeGeneration) {
+            return;
+          }
           state.jsonBytes = null;
           state.jsonName = null;
           inputJson.value = "";
-          clearResultsView();
           statusJson.textContent = "Error reading JSON file: " + sanitizeDisplayText(err && err.message ? err.message : err);
         }
       }
 
       async function loadCsvFile(file) {
-        if (!file) return;
+        var loadGen = invalidateAndClear();
+        if (!file) {
+          state.csvBytes = null;
+          state.csvName = null;
+          statusCsv.textContent = "No file selected";
+          return;
+        }
         try {
           if (file.size > MAX_REPORT_CSV_BYTES) {
             state.csvBytes = null;
             state.csvName = null;
             inputCsv.value = "";
-            clearResultsView();
             statusCsv.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_CSV_BYTES + " bytes).";
             return;
           }
           var buf = await file.arrayBuffer();
+          if (loadGen !== activeGeneration) {
+            return;
+          }
           if (buf.byteLength > MAX_REPORT_CSV_BYTES) {
             state.csvBytes = null;
             state.csvName = null;
             inputCsv.value = "";
-            clearResultsView();
             statusCsv.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_CSV_BYTES + " bytes).";
             return;
           }
@@ -2761,29 +4818,35 @@
           state.csvName = file.name;
           statusCsv.textContent = "Loaded: " + sanitizeDisplayText(file.name) + " (" + state.csvBytes.length + " raw bytes)";
         } catch (err) {
+          if (loadGen !== activeGeneration) {
+            return;
+          }
           state.csvBytes = null;
           state.csvName = null;
           inputCsv.value = "";
-          clearResultsView();
           statusCsv.textContent = "Error reading CSV file: " + sanitizeDisplayText(err && err.message ? err.message : err);
         }
       }
 
       async function loadPubkeyFile(file) {
-        if (!file) return;
+        var loadGen = invalidateAndClear();
+        if (!file) {
+          return;
+        }
         try {
           if (file.size > MAX_PUBKEY_FILE_BYTES) {
             inputPubkeyText.value = "";
             inputPubkeyFile.value = "";
-            clearResultsView();
             statusPubkey.textContent = "Error: public key file exceeds maximum allowed size (" + MAX_PUBKEY_FILE_BYTES + " bytes).";
             return;
           }
           var buf = await file.arrayBuffer();
+          if (loadGen !== activeGeneration) {
+            return;
+          }
           if (buf.byteLength > MAX_PUBKEY_FILE_BYTES) {
             inputPubkeyText.value = "";
             inputPubkeyFile.value = "";
-            clearResultsView();
             statusPubkey.textContent = "Error: public key file exceeds maximum allowed size (" + MAX_PUBKEY_FILE_BYTES + " bytes).";
             return;
           }
@@ -2791,9 +4854,11 @@
           inputPubkeyText.value = text;
           statusPubkey.textContent = "Loaded from file: " + sanitizeDisplayText(file.name) + " (" + text.length + " chars)";
         } catch (err) {
+          if (loadGen !== activeGeneration) {
+            return;
+          }
           inputPubkeyText.value = "";
           inputPubkeyFile.value = "";
-          clearResultsView();
           statusPubkey.textContent = "Error reading public key file: " + sanitizeDisplayText(err && err.message ? err.message : err);
         }
       }
@@ -2817,22 +4882,29 @@
       }
 
       async function loadPdfFile(file) {
-        if (!file) return;
+        var loadGen = invalidateAndClear();
+        if (!file) {
+          state.pdfBytes = null;
+          state.pdfName = null;
+          statusPdf.textContent = "No file selected";
+          return;
+        }
         try {
           if (file.size > MAX_REPORT_PDF_BYTES) {
             state.pdfBytes = null;
             state.pdfName = null;
             inputPdf.value = "";
-            clearResultsView();
             statusPdf.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_PDF_BYTES + " bytes).";
             return;
           }
           var buf = await file.arrayBuffer();
+          if (loadGen !== activeGeneration) {
+            return;
+          }
           if (buf.byteLength > MAX_REPORT_PDF_BYTES) {
             state.pdfBytes = null;
             state.pdfName = null;
             inputPdf.value = "";
-            clearResultsView();
             statusPdf.textContent = "Error: file exceeds maximum allowed size (" + MAX_REPORT_PDF_BYTES + " bytes).";
             return;
           }
@@ -2840,10 +4912,12 @@
           state.pdfName = file.name;
           statusPdf.textContent = "Loaded: " + sanitizeDisplayText(file.name) + " (" + state.pdfBytes.length + " raw bytes)";
         } catch (err) {
+          if (loadGen !== activeGeneration) {
+            return;
+          }
           state.pdfBytes = null;
           state.pdfName = null;
           inputPdf.value = "";
-          clearResultsView();
           statusPdf.textContent = "Error reading PDF file: " + sanitizeDisplayText(err && err.message ? err.message : err);
         }
       }
@@ -2856,46 +4930,77 @@
       inputJson.addEventListener("change", function () {
         if (inputJson.files && inputJson.files.length > 0) {
           loadJsonFile(inputJson.files[0]);
+        } else {
+          loadJsonFile(null);
         }
       });
 
       inputCsv.addEventListener("change", function () {
         if (inputCsv.files && inputCsv.files.length > 0) {
           loadCsvFile(inputCsv.files[0]);
+        } else {
+          loadCsvFile(null);
         }
       });
 
       inputPdf.addEventListener("change", function () {
         if (inputPdf.files && inputPdf.files.length > 0) {
           loadPdfFile(inputPdf.files[0]);
+        } else {
+          loadPdfFile(null);
         }
       });
 
       inputPubkeyFile.addEventListener("change", function () {
         if (inputPubkeyFile.files && inputPubkeyFile.files.length > 0) {
           loadPubkeyFile(inputPubkeyFile.files[0]);
+        } else {
+          invalidateAndClear();
         }
       });
 
       inputPubkeyText.addEventListener("input", function () {
+        invalidateAndClear();
         var v = inputPubkeyText.value.trim();
         statusPubkey.textContent = v.length > 0
           ? ("Pinned key entered (" + v.length + " chars)")
           : "Not pinned (embedded report key only)";
       });
 
+      inputJsonOnly.addEventListener("change", function () {
+        invalidateAndClear();
+      });
+
       btnVerify.addEventListener("click", async function () {
+        var runGen = invalidateAndClear();
+        showProgress("Starting verification...", "Checking input bounds...");
         try {
           var res = await verifyAuditBundle({
             jsonBytes: state.jsonBytes,
             csvBytes: state.csvBytes,
             pdfBytes: state.pdfBytes,
             expectedPubkeyText: inputPubkeyText.value,
-            jsonOnly: inputJsonOnly.checked
+            jsonOnly: inputJsonOnly.checked,
+            isCancelled: function () { return runGen !== activeGeneration; },
+            onProgress: function (info) {
+              if (runGen === activeGeneration && info) {
+                showProgress(info.phase || "Verifying report...", info.detail || "");
+              }
+            }
           });
-          renderResults(res);
+          if (runGen !== activeGeneration || res.cancelled) {
+            return;
+          }
+          hideProgress();
+          await renderResults(res, {
+            isCancelled: function () { return runGen !== activeGeneration; }
+          });
         } catch (err) {
-          renderResults({
+          if (runGen !== activeGeneration) {
+            return;
+          }
+          hideProgress();
+          await renderResults({
             valid: false,
             statusCode: "INVALID",
             statusTitle: "INVALID",
@@ -2908,7 +5013,12 @@
               detail: sanitizeDisplayText(err && err.message ? err.message : err)
             }],
             report: null,
-            derivedFingerprint: null
+            derivedFingerprint: null,
+            isLegacy: false,
+            legacyExemptions: [],
+            csvVerified: false,
+            pdfVerified: false,
+            pinnedKeyMatch: false
           });
         }
       });
@@ -2918,6 +5028,7 @@
       });
 
       btnClear.addEventListener("click", function () {
+        invalidateAndClear();
         state.jsonBytes = null;
         state.jsonName = null;
         state.csvBytes = null;
@@ -2934,7 +5045,6 @@
         statusCsv.textContent = "No file selected";
         statusPdf.textContent = "No file selected";
         statusPubkey.textContent = "Not pinned (embedded report key only)";
-        clearResultsView();
       });
     }
 
@@ -2944,18 +5054,34 @@
         MAX_REPORT_JSON_BYTES: MAX_REPORT_JSON_BYTES,
         MAX_REPORT_CSV_BYTES: MAX_REPORT_CSV_BYTES,
         MAX_REPORT_PDF_BYTES: MAX_REPORT_PDF_BYTES,
+        MAX_JSON_DEPTH: MAX_JSON_DEPTH,
+        MAX_PAYMENT_COUNT: MAX_PAYMENT_COUNT,
+        MAX_JSON_ARRAY_ELEMENTS: MAX_JSON_ARRAY_ELEMENTS,
+        MAX_JSON_OBJECT_KEYS: MAX_JSON_OBJECT_KEYS,
+        MAX_JSON_NUMBER_CHARS: MAX_JSON_NUMBER_CHARS,
+        PARSE_CHAR_YIELD_INTERVAL: PARSE_CHAR_YIELD_INTERVAL,
+        MAX_ZCASH_SUPPLY_ZAT: MAX_ZCASH_SUPPLY_ZAT,
+        VERIFICATION_CHUNK_SIZE: VERIFICATION_CHUNK_SIZE,
+        RENDER_CHUNK_SIZE: RENDER_CHUNK_SIZE,
         SUPPORTED_REPORT_SCHEMA_VERSIONS: SUPPORTED_REPORT_SCHEMA_VERSIONS,
         sanitizeDisplayText: sanitizeDisplayText,
+        sanitizeCsvCell: sanitizeCsvCell,
+        formatZatAsZec: formatZatAsZec,
         verifyAuditBundle: verifyAuditBundle,
         parseStrictJson: parseStrictJson,
+        parseStrictJsonAsync: parseStrictJsonAsync,
         validateSignedReport: validateSignedReport,
+        validateSignedReportAsync: validateSignedReportAsync,
         buildCanonicalPayloadBytes: buildCanonicalPayloadBytes,
         buildCanonicalBundleManifestBytes: buildCanonicalBundleManifestBytes,
+        renderAuditReportCsvAsync: renderAuditReportCsvAsync,
+        validateCsvHeaderAndRowsAsync: validateCsvHeaderAndRowsAsync,
         sha256PureJs: sha256PureJs,
         sha512PureJs: sha512PureJs,
         verifyEd25519StrictPureJs: verifyEd25519StrictPureJs,
         verifyEd25519: verifyEd25519,
-        renderResults: renderResults
+        renderResults: renderResults,
+        bindUi: bindUi
       };
       if (document.readyState === "loading") {
         document.addEventListener("DOMContentLoaded", bindUi);
