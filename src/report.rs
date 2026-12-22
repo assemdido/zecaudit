@@ -196,6 +196,11 @@ pub enum ReportError {
         block_height: u64,
         end_height: u64,
     },
+    DonationOutsideCoverage {
+        txid: String,
+        block_height: u64,
+        scanned_ranges: String,
+    },
     AmountOverflow,
     SigningKeyNotFound(String),
     SymlinkNotAllowed(String),
@@ -291,6 +296,16 @@ impl fmt::Display for ReportError {
                 write!(
                     f,
                     "inconsistent database state: donation '{txid}' has block_height {block_height} above scanned end_height {end_height}"
+                )
+            }
+            ReportError::DonationOutsideCoverage {
+                txid,
+                block_height,
+                scanned_ranges,
+            } => {
+                write!(
+                    f,
+                    "inconsistent database state: donation '{txid}' has block_height {block_height} outside scanned coverage ranges ({scanned_ranges}); scan the missing block range to cover height {block_height} or inspect the database for stale or corrupted rows"
                 )
             }
             ReportError::AmountOverflow => {
@@ -587,10 +602,10 @@ pub fn format_unix_utc(secs: u64) -> String {
 
 fn default_methodology(unscanned_gaps: &[String]) -> MethodologyAndLimitations {
     let data_completeness = if unscanned_gaps.is_empty() {
-        "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches.".to_string()
+        "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height). Export fails closed if any stored donation falls outside metadata.scanned_ranges.".to_string()
     } else {
         format!(
-            "Data Completeness: WARNING -- INCOMPLETE COVERAGE DETECTED. This database contains disjoint scanned block ranges with unscanned gaps ({}). Any donations confirmed inside those unscanned block heights are NOT included in this report. Furthermore, completeness always depends on scanning from the true wallet creation (birthday) height through the target end height using a trustworthy, fully synced Zaino indexer.",
+            "Data Completeness: WARNING -- INCOMPLETE COVERAGE DETECTED. This database contains disjoint scanned block ranges with unscanned gaps ({}). Export fails closed if any stored donation falls outside metadata.scanned_ranges (before start_height, inside an unscanned gap, or above end_height), so donations confirmed inside those unscanned block heights are not included in this report. Furthermore, completeness always depends on scanning from the true wallet creation (birthday) height through the target end height using a trustworthy, fully synced Zaino indexer (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height).",
             unscanned_gaps.join(", ")
         )
     };
@@ -958,6 +973,11 @@ pub(crate) fn is_valid_block_hash_hex(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Returns `true` when `height` is positive and falls within at least one inclusive scanned range.
+fn height_in_scanned_ranges(height: u64, ranges: &[(u64, u64)]) -> bool {
+    height > 0 && ranges.iter().any(|&(s, e)| height >= s && height <= e)
+}
+
 /// Computes snapshot confirmations relative to `end_height`, returning an inconsistency error
 /// if a database row records `block_height > end_height`.
 pub(crate) fn compute_confirmations(
@@ -996,7 +1016,7 @@ pub fn build_signed_report(
 
     if let Some(rollback_height) = snapshot.network_state.pending_rollback_height {
         return Err(ReportError::PendingRollbackRecovery {
-            network: snapshot.latest_run.network,
+            network: snapshot.coverage_tip_run.network,
             rollback_height,
         });
     }
@@ -1006,30 +1026,26 @@ pub fn build_signed_report(
         .map_err(|_| ReportError::TimeError)?
         .as_secs();
 
-    let latest_run = snapshot.latest_run;
+    let coverage_tip_run = snapshot.coverage_tip_run;
+    let effective_transparent_gap_limit = snapshot.effective_transparent_gap_limit;
     let total_scan_runs = snapshot.total_scan_runs;
     let stored_donations = snapshot.donations;
     let cum_start = snapshot.coverage.min_start_height;
     let cum_end = snapshot.coverage.max_end_height;
+    let raw_scanned_ranges = snapshot.coverage.scanned_ranges;
     if cum_start == 0
         || cum_start > cum_end
-        || snapshot.coverage.scanned_ranges.is_empty()
-        || snapshot
-            .coverage
-            .scanned_ranges
-            .iter()
-            .any(|&(s, e)| s == 0 || s > e)
+        || raw_scanned_ranges.is_empty()
+        || raw_scanned_ranges.iter().any(|&(s, e)| s == 0 || s > e)
     {
         return Err(ReportError::CorruptCoverage {
             start_height: cum_start,
             end_height: cum_end,
         });
     }
-    let scanned_ranges: Vec<String> = snapshot
-        .coverage
-        .scanned_ranges
-        .into_iter()
-        .map(|(s, e)| format!("{s}..={e}"))
+    let scanned_ranges: Vec<String> = raw_scanned_ranges
+        .iter()
+        .map(|&(s, e)| format!("{s}..={e}"))
         .collect();
     let unscanned_gaps: Vec<String> = snapshot
         .coverage
@@ -1059,6 +1075,13 @@ pub fn build_signed_report(
     let mut excluded_unconfirmed_count = 0usize;
     for donation in stored_donations {
         let confirmations = compute_confirmations(&donation.txid, donation.block_height, cum_end)?;
+        if !height_in_scanned_ranges(donation.block_height, &raw_scanned_ranges) {
+            return Err(ReportError::DonationOutsideCoverage {
+                txid: donation.txid,
+                block_height: donation.block_height,
+                scanned_ranges: scanned_ranges.join(", "),
+            });
+        }
         if confirmations < effective_min_conf {
             excluded_unconfirmed_count += 1;
             continue;
@@ -1084,7 +1107,7 @@ pub fn build_signed_report(
         report_id: Some(report_id),
         signing_key_fingerprint: Some(fingerprint),
         issuer: normalize_issuer(issuer),
-        network: latest_run.network,
+        network: coverage_tip_run.network,
         start_height: cum_start,
         end_height: cum_end,
         scanned_height_range,
@@ -1094,9 +1117,9 @@ pub fn build_signed_report(
         min_confirmations_applied: Some(effective_min_conf),
         excluded_unconfirmed_count: Some(excluded_unconfirmed_count),
         end_block_hash: snapshot.end_block_hash,
-        transparent_gap_limit: latest_run.transparent_gap_limit,
-        latest_scan_run_id: latest_run.id,
-        latest_scan_at_utc: format_unix_utc(latest_run.scanned_at_unix),
+        transparent_gap_limit: effective_transparent_gap_limit,
+        latest_scan_run_id: coverage_tip_run.id,
+        latest_scan_at_utc: format_unix_utc(coverage_tip_run.scanned_at_unix),
         total_scan_runs,
         memos_included: include_memos,
         generated_at_utc: format_unix_utc(now_unix),
@@ -1818,13 +1841,13 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
     layout.add_labeled_value(
         "Transparent Gap Limit:",
         &format!(
-            "{} p2pkh indices per dynamic batch",
+            "{} p2pkh indices (min effective across covered heights)",
             report.metadata.transparent_gap_limit
         ),
         false,
     );
     layout.add_labeled_value(
-        "Latest Scan Run:",
+        "Tip Scan Run:",
         &format!(
             "Run #{} at {} ({} total runs)",
             report.metadata.latest_scan_run_id,
@@ -3036,6 +3059,646 @@ mod tests {
         ));
 
         drop(store2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue1_metadata_matches_cumulative_coverage_across_historical_rescan() {
+        let dir = make_isolated_temp_dir("issue1_meta_coverage");
+        let key_path = dir.join("signing.key");
+        let (sk, _) = load_or_generate_signing_key(&key_path).expect("generate key");
+        let hash_100 = "11".repeat(32);
+        let hash_200 = "22".repeat(32);
+
+        // Case 1: Historical rescan at HIGHER gap limit (1..=200 @ 20, then 1..=100 @ 50).
+        // Must report gap_limit = 20 (do not overclaim 50 for 101..=200) and tip run #1.
+        let db1 = dir.join("case1.db");
+        {
+            let mut store = AuditStore::open(&db1).expect("open case1 db");
+            store
+                .record_scan_run_with_state(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    200,
+                    &hash_200,
+                    20,
+                    &[],
+                    &[],
+                    None,
+                )
+                .expect("run 1");
+            store
+                .record_scan_run_with_state(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    100,
+                    &hash_100,
+                    50,
+                    &[],
+                    &[],
+                    None,
+                )
+                .expect("run 2");
+            drop(store);
+            let raw = rusqlite::Connection::open(&db1).expect("raw sqlite");
+            raw.execute(
+                "UPDATE scan_runs SET scanned_at_unix = 1700000100 WHERE id = 1",
+                [],
+            )
+            .expect("set run 1 timestamp");
+            raw.execute(
+                "UPDATE scan_runs SET scanned_at_unix = 1700000200 WHERE id = 2",
+                [],
+            )
+            .expect("set run 2 timestamp");
+        }
+        let s1 = AuditStore::open_read_only(&db1).expect("open case1 ro");
+        let (r1, _) = build_signed_report(&s1, &sk, false, None, 1, Some("regtest"))
+            .expect("export case1 report");
+        assert_eq!(r1.metadata.start_height, 1);
+        assert_eq!(r1.metadata.end_height, 200);
+        assert_eq!(r1.metadata.end_block_hash, hash_200);
+        assert_eq!(r1.metadata.transparent_gap_limit, 20);
+        assert_eq!(r1.metadata.latest_scan_run_id, 1);
+        assert_eq!(
+            r1.metadata.latest_scan_at_utc,
+            format_unix_utc(1_700_000_100)
+        );
+        assert_eq!(r1.metadata.total_scan_runs, 2);
+        let r1_json = serde_json::to_string(&r1).expect("serialize case1");
+        verify_report_json(&r1_json).expect("case1 report must verify VALID");
+        drop(s1);
+
+        // Case 2: Historical rescan at LOWER gap limit (1..=200 @ 50, then 1..=100 @ 20).
+        // Coverage across 1..=200 is guaranteed at 50 by run 1; tip run is still #1.
+        let mut s2 = AuditStore::open_in_memory().expect("open case2");
+        s2.record_scan_run_with_state(
+            "regtest",
+            "http://127.0.0.1:28137",
+            1,
+            200,
+            &hash_200,
+            50,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        s2.record_scan_run_with_state(
+            "regtest",
+            "http://127.0.0.1:28137",
+            1,
+            100,
+            &hash_100,
+            20,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        let (r2, _) = build_signed_report(&s2, &sk, false, None, 1, Some("regtest")).unwrap();
+        assert_eq!(r2.metadata.transparent_gap_limit, 50);
+        assert_eq!(r2.metadata.latest_scan_run_id, 1);
+
+        // Case 3: Contiguous forward split with higher gap limit on later range (1..=100 @ 20, 101..=200 @ 50).
+        // Effective minimum across 1..=200 is 20; tip run covering 200 is #2.
+        let mut s3 = AuditStore::open_in_memory().expect("open case3");
+        s3.record_scan_run_with_state(
+            "regtest",
+            "http://127.0.0.1:28137",
+            1,
+            100,
+            &hash_100,
+            20,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        s3.record_scan_run_with_state(
+            "regtest",
+            "http://127.0.0.1:28137",
+            101,
+            200,
+            &hash_200,
+            50,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        let (r3, _) = build_signed_report(&s3, &sk, false, None, 1, Some("regtest")).unwrap();
+        assert_eq!(r3.metadata.transparent_gap_limit, 20);
+        assert_eq!(r3.metadata.latest_scan_run_id, 2);
+
+        // Case 4: Full-range rescan upgrade (1..=100 @ 20, then 1..=100 @ 50).
+        // Every height is now covered at 50; tip run is #2.
+        let mut s4 = AuditStore::open_in_memory().expect("open case4");
+        s4.record_scan_run_with_state(
+            "regtest",
+            "http://127.0.0.1:28137",
+            1,
+            100,
+            &hash_100,
+            20,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        s4.record_scan_run_with_state(
+            "regtest",
+            "http://127.0.0.1:28137",
+            1,
+            100,
+            &hash_100,
+            50,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        let (r4, _) = build_signed_report(&s4, &sk, false, None, 1, Some("regtest")).unwrap();
+        assert_eq!(r4.metadata.transparent_gap_limit, 50);
+        assert_eq!(r4.metadata.latest_scan_run_id, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue1_export_racing_rollback_and_rescan_never_produces_mixed_report() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        use crate::scanner::DetectedPayment;
+
+        let dir = make_isolated_temp_dir("issue1_concurrency");
+        let db_path = dir.join("race.db");
+        let key_path = dir.join("signing.key");
+        let (sk, _) = load_or_generate_signing_key(&key_path).expect("generate key");
+
+        let hash_a = |h: u64| format!("aa{h:062x}");
+        let hash_b = |h: u64| format!("bb{h:062x}");
+        let tx_50 = "50".repeat(32);
+        let tx_105 = "a5".repeat(32);
+        let tx_108 = "b8".repeat(32);
+
+        let pay_50 = DetectedPayment {
+            network: "regtest",
+            txid: tx_50.clone(),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 50_000_000,
+            block_height: 50,
+            detected: true,
+            sender_identified: false,
+            classification: CLASSIFICATION_UNVERIFIABLE,
+            limitations: "Sapling shielded test payment.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+        let pay_105 = DetectedPayment {
+            network: "regtest",
+            txid: tx_105.clone(),
+            pool: DetectedPool::Orchard,
+            output_index: 0,
+            amount_zat: 105_000_000,
+            block_height: 105,
+            detected: true,
+            sender_identified: false,
+            classification: CLASSIFICATION_UNVERIFIABLE,
+            limitations: "Orchard shielded test payment.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+        let pay_108 = DetectedPayment {
+            network: "regtest",
+            txid: tx_108.clone(),
+            pool: DetectedPool::Ironwood,
+            output_index: 0,
+            amount_zat: 108_000_000,
+            block_height: 108,
+            detected: true,
+            sender_identified: false,
+            classification: CLASSIFICATION_UNVERIFIABLE,
+            limitations: "Ironwood shielded test payment.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+
+        let checkpoints_a_1_110: Vec<(u64, String)> =
+            (1u64..=110).map(|h| (h, hash_a(h))).collect();
+        let checkpoints_a_100_110: Vec<(u64, String)> =
+            (100u64..=110).map(|h| (h, hash_a(h))).collect();
+        let checkpoints_b_100_115: Vec<(u64, String)> =
+            (100u64..=115).map(|h| (h, hash_b(h))).collect();
+
+        let hash_a_110 = hash_a(110);
+        let hash_b_115 = hash_b(115);
+
+        // Seed State A: 1..=110, [tx_50, tx_105].
+        {
+            let mut store = AuditStore::open(&db_path).expect("seed race db");
+            store
+                .record_scan_run_with_state(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    110,
+                    &hash_a_110,
+                    20,
+                    &[pay_50, pay_105.clone()],
+                    &checkpoints_a_1_110,
+                    None,
+                )
+                .expect("seed state A");
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(4));
+        let total_reads = Arc::new(AtomicUsize::new(0));
+        let state_a_reads = Arc::new(AtomicUsize::new(0));
+        let state_c_reads = Arc::new(AtomicUsize::new(0));
+        let pending_err_reads = Arc::new(AtomicUsize::new(0));
+        let sqlite_err_reads = Arc::new(AtomicUsize::new(0));
+
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let writer_db = db_path.clone();
+        let writer_stop = Arc::clone(&stop);
+        let writer_barrier = Arc::clone(&barrier);
+        let writer_a = Arc::clone(&state_a_reads);
+        let writer_c = Arc::clone(&state_c_reads);
+        let writer_hash_a_110 = hash_a_110.clone();
+        let writer_hash_b_115 = hash_b_115.clone();
+        let writer = std::thread::spawn(move || {
+            let _stop_guard = StopOnDrop(writer_stop);
+            let mut store = AuditStore::open(&writer_db).expect("writer open db");
+            writer_barrier.wait();
+            let mut cycle = 0usize;
+            while cycle < 50
+                || (cycle < 400
+                    && (writer_a.load(Ordering::Acquire) == 0
+                        || writer_c.load(Ordering::Acquire) == 0))
+            {
+                // State B: rollback from 100 (pending_rollback_height = Some(100)).
+                store
+                    .rollback_from_height("regtest", 100)
+                    .expect("rollback to 100");
+                std::thread::yield_now();
+
+                // State C: 1..=115, [tx_50, tx_108].
+                store
+                    .record_scan_run_with_state(
+                        "regtest",
+                        "http://127.0.0.1:28137",
+                        100,
+                        115,
+                        &writer_hash_b_115,
+                        20,
+                        std::slice::from_ref(&pay_108),
+                        &checkpoints_b_100_115,
+                        None,
+                    )
+                    .expect("commit state C");
+                std::thread::sleep(std::time::Duration::from_micros(300));
+
+                // State B: rollback from 100.
+                store
+                    .rollback_from_height("regtest", 100)
+                    .expect("rollback to 100 again");
+                std::thread::yield_now();
+
+                // State A: 1..=110, [tx_50, tx_105].
+                store
+                    .record_scan_run_with_state(
+                        "regtest",
+                        "http://127.0.0.1:28137",
+                        100,
+                        110,
+                        &writer_hash_a_110,
+                        20,
+                        std::slice::from_ref(&pay_105),
+                        &checkpoints_a_100_110,
+                        None,
+                    )
+                    .expect("commit state A");
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                cycle += 1;
+            }
+        });
+
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let r_db = db_path.clone();
+            let r_stop = Arc::clone(&stop);
+            let r_barrier = Arc::clone(&barrier);
+            let r_total = Arc::clone(&total_reads);
+            let r_a = Arc::clone(&state_a_reads);
+            let r_c = Arc::clone(&state_c_reads);
+            let r_p = Arc::clone(&pending_err_reads);
+            let r_sq = Arc::clone(&sqlite_err_reads);
+            let r_sk_bytes = sk.to_bytes();
+            let r_hash_a_110 = hash_a_110.clone();
+            let r_hash_b_115 = hash_b_115.clone();
+            let r_tx_50 = tx_50.clone();
+            let r_tx_105 = tx_105.clone();
+            let r_tx_108 = tx_108.clone();
+
+            readers.push(std::thread::spawn(move || {
+                let r_sk = SigningKey::from_bytes(&r_sk_bytes);
+                let persistent = AuditStore::open_read_only(&r_db).expect("persistent ro open");
+                let mut expected_a = vec![r_tx_50.clone(), r_tx_105];
+                expected_a.sort();
+                let mut expected_c = vec![r_tx_50, r_tx_108];
+                expected_c.sort();
+
+                r_barrier.wait();
+                let mut iter = 0usize;
+                while !r_stop.load(Ordering::Acquire) {
+                    let result = if iter.is_multiple_of(2) {
+                        match AuditStore::open_read_only(&r_db) {
+                            Ok(fresh) => {
+                                build_signed_report(&fresh, &r_sk, false, None, 1, Some("regtest"))
+                            }
+                            Err(e) => Err(ReportError::Store(e)),
+                        }
+                    } else {
+                        build_signed_report(&persistent, &r_sk, false, None, 1, Some("regtest"))
+                    };
+                    iter += 1;
+                    r_total.fetch_add(1, Ordering::Relaxed);
+
+                    match result {
+                        Ok((report, _)) => {
+                            let serialized =
+                                serde_json::to_string(&report).expect("serialize raced report");
+                            verify_report_json(&serialized)
+                                .expect("raced report must verify VALID");
+                            let mut txids: Vec<String> =
+                                report.payments.into_iter().map(|p| p.txid).collect();
+                            txids.sort();
+                            if report.metadata.end_height == 110
+                                && report.metadata.end_block_hash == r_hash_a_110
+                                && txids == expected_a
+                            {
+                                r_a.fetch_add(1, Ordering::Relaxed);
+                            } else if report.metadata.end_height == 115
+                                && report.metadata.end_block_hash == r_hash_b_115
+                                && txids == expected_c
+                            {
+                                r_c.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                panic!(
+                                    "mixed snapshot observed! end_height={}, end_block_hash={}, txids={txids:?}",
+                                    report.metadata.end_height, report.metadata.end_block_hash
+                                );
+                            }
+                        }
+                        Err(ReportError::PendingRollbackRecovery {
+                            rollback_height: 100,
+                            ..
+                        }) => {
+                            r_p.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(ReportError::Store(StoreError::Sqlite(_))) => {
+                            r_sq.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(other) => {
+                            panic!("unexpected error during export-vs-rollback race: {other}");
+                        }
+                    }
+                }
+            }));
+        }
+
+        writer.join().expect("writer thread completed cleanly");
+        for reader in readers {
+            reader.join().expect("reader thread completed cleanly");
+        }
+        let total = total_reads.load(Ordering::Relaxed);
+        let a = state_a_reads.load(Ordering::Relaxed);
+        let c = state_c_reads.load(Ordering::Relaxed);
+        let pending = pending_err_reads.load(Ordering::Relaxed);
+        let sqlite_errs = sqlite_err_reads.load(Ordering::Relaxed);
+        let ok_reads = a + c;
+        assert!(
+            total > 0,
+            "readers must execute at least one snapshot export during race"
+        );
+        assert!(
+            a > 0 && c > 0,
+            "readers must observe BOTH legal states (state_a={a}, state_c={c}, pending={pending}, sqlite_errs={sqlite_errs}, total={total})"
+        );
+        assert!(
+            ok_reads * 10 >= total,
+            "successful snapshot reads must not be a tiny minority (ok={ok_reads}, total={total}, pending={pending}, sqlite_errs={sqlite_errs})"
+        );
+        assert!(
+            sqlite_errs * 2 <= total,
+            "transient SQLite errors must not dominate (sqlite_errs={sqlite_errs}, total={total})"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue4_20_25_in_gap_and_before_start_donations_fail_export_and_methodology_matches() {
+        use crate::scanner::DetectedPayment;
+
+        let dir = make_isolated_temp_dir("issue4_20_25_gap_donations");
+        let db_path = dir.join("gaps.db");
+        let key_path = dir.join("signing.key");
+        let (sk, _) = load_or_generate_signing_key(&key_path).expect("generate key");
+
+        let hash_200 = "aa".repeat(32);
+        let hash_600 = "bb".repeat(32);
+
+        let pay_150 = DetectedPayment {
+            network: "regtest",
+            txid: "15".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 10_000_000,
+            block_height: 150,
+            detected: true,
+            sender_identified: false,
+            classification: CLASSIFICATION_UNVERIFIABLE,
+            limitations: "Sapling shielded test payment.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+        let pay_550 = DetectedPayment {
+            network: "regtest",
+            txid: "55".repeat(32),
+            pool: DetectedPool::Ironwood,
+            output_index: 0,
+            amount_zat: 20_000_000,
+            block_height: 550,
+            detected: true,
+            sender_identified: false,
+            classification: CLASSIFICATION_UNVERIFIABLE,
+            limitations: "Ironwood shielded test payment.",
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+
+        // Seed disjoint scanned ranges 100..=200 and 500..=600 (gap: 201..=499).
+        {
+            let mut store = AuditStore::open(&db_path).expect("open db");
+            store
+                .record_scan_run_with_state(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    100,
+                    200,
+                    &hash_200,
+                    20,
+                    &[pay_150],
+                    &[],
+                    None,
+                )
+                .expect("seed run 1");
+            store
+                .record_scan_run_with_state(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    500,
+                    600,
+                    &hash_600,
+                    20,
+                    &[pay_550],
+                    &[],
+                    None,
+                )
+                .expect("seed run 2");
+        }
+
+        // Clean export succeeds and methodology accurately reflects fail-closed behavior.
+        let ro_clean = AuditStore::open_read_only(&db_path).expect("open clean ro");
+        let (clean_report, _) =
+            build_signed_report(&ro_clean, &sk, false, None, 1, Some("regtest"))
+                .expect("clean disjoint export must succeed");
+        assert_eq!(clean_report.metadata.coverage_complete, Some(false));
+        assert_eq!(
+            clean_report.metadata.unscanned_gaps,
+            Some(vec!["201..=499".to_string()])
+        );
+        assert!(
+            clean_report
+                .methodology_and_limitations
+                .data_completeness
+                .contains("Export fails closed if any stored donation falls outside metadata.scanned_ranges")
+        );
+        assert!(
+            clean_report
+                .methodology_and_limitations
+                .data_completeness
+                .contains("201..=499")
+        );
+        verify_report_json(&serde_json::to_string(&clean_report).unwrap())
+            .expect("clean gap report verifies VALID");
+        drop(ro_clean);
+
+        let inject_donation = |txid: &str, height: i64| {
+            let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            raw.execute(
+                "INSERT INTO donations (
+                    network, txid, pool, output_index, amount_zat, block_height,
+                    detected, sender_identified, classification, limitations,
+                    memo_status, memo_text, first_seen_run_id
+                ) VALUES ('regtest', ?1, 'sapling', 0, 1000, ?2, 1, 0, 'Insufficient information / Unverifiable', 'none', 'empty', NULL, 1)",
+                rusqlite::params![txid, height],
+            )
+            .expect("inject raw donation");
+        };
+        let delete_donation = |txid: &str| {
+            let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            raw.execute(
+                "DELETE FROM donations WHERE txid = ?1",
+                rusqlite::params![txid],
+            )
+            .expect("delete injected donation");
+        };
+
+        // 1. In-gap donation (height 350 inside 201..=499) fails closed even if min_confirmations would exclude it.
+        let tx_gap = "35".repeat(32);
+        inject_donation(&tx_gap, 350);
+        let ro_gap = AuditStore::open_read_only(&db_path).expect("open gap ro");
+        for min_conf in [1u64, 1_000u64] {
+            let err = build_signed_report(&ro_gap, &sk, false, None, min_conf, Some("regtest"))
+                .expect_err("in-gap donation must fail export regardless of min_confirmations");
+            assert!(matches!(
+                err,
+                ReportError::DonationOutsideCoverage {
+                    block_height: 350,
+                    ..
+                }
+            ));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scan the missing block range")
+                    && msg.contains("inspect the database"),
+                "DonationOutsideCoverage must include operator remedy: {msg}"
+            );
+        }
+        drop(ro_gap);
+        delete_donation(&tx_gap);
+
+        // 2. Before-start donation (height 50 < 100) fails closed.
+        let tx_before = "05".repeat(32);
+        inject_donation(&tx_before, 50);
+        let ro_before = AuditStore::open_read_only(&db_path).expect("open before ro");
+        let err_before = build_signed_report(&ro_before, &sk, false, None, 1, Some("regtest"))
+            .expect_err("before-start donation must fail export");
+        assert!(matches!(
+            err_before,
+            ReportError::DonationOutsideCoverage {
+                block_height: 50,
+                ..
+            }
+        ));
+        drop(ro_before);
+        delete_donation(&tx_before);
+
+        // 3. Height 0 donation fails closed with DonationOutsideCoverage.
+        let tx_zero = "00".repeat(32);
+        inject_donation(&tx_zero, 0);
+        let ro_zero = AuditStore::open_read_only(&db_path).expect("open zero ro");
+        let err_zero = build_signed_report(&ro_zero, &sk, false, None, 1, Some("regtest"))
+            .expect_err("height 0 donation must fail export");
+        assert!(matches!(
+            err_zero,
+            ReportError::DonationOutsideCoverage {
+                block_height: 0,
+                ..
+            }
+        ));
+        drop(ro_zero);
+        delete_donation(&tx_zero);
+
+        // 4. Above-end donation (height 650 > 600) fails closed with InconsistentDonationHeight.
+        let tx_above = "65".repeat(32);
+        inject_donation(&tx_above, 650);
+        let ro_above = AuditStore::open_read_only(&db_path).expect("open above ro");
+        let err_above = build_signed_report(&ro_above, &sk, false, None, 1, Some("regtest"))
+            .expect_err("above-end donation must fail export");
+        assert!(matches!(
+            err_above,
+            ReportError::InconsistentDonationHeight {
+                block_height: 650,
+                end_height: 600,
+                ..
+            }
+        ));
+        drop(ro_above);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

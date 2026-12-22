@@ -18,7 +18,8 @@ use crate::report::{
 };
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
-    connect_and_validate_zaino, scan_output_to_json, scan_zaino, validate_gap_limit,
+    connect_and_validate_zaino, scan_output_to_json, scan_zaino_with_prev_hash_override,
+    validate_gap_limit,
 };
 use crate::store::AuditStore;
 
@@ -88,6 +89,10 @@ enum Commands {
         /// Explicitly allow connecting over unencrypted http:// to a remote mainnet/testnet endpoint (rejected by default).
         #[arg(long, default_value_t = false)]
         allow_insecure_remote: bool,
+
+        /// Explicitly allow CompactBlock streams that omit prev_hash fields (rejected by default; weakens chain-continuity proof).
+        #[arg(long, default_value_t = false)]
+        allow_missing_prev_hash: bool,
 
         /// Path to the local SQLite database for persisting scan runs and donations.
         #[arg(long, default_value = "zecaudit.db")]
@@ -183,6 +188,7 @@ async fn main() -> ExitCode {
             fetch_memos,
             allow_gap,
             allow_insecure_remote,
+            allow_missing_prev_hash,
             db,
         } => {
             if let Err(err) = validate_gap_limit(gap_limit) {
@@ -221,7 +227,7 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let mut output = match scan_zaino(
+            let mut output = match scan_zaino_with_prev_hash_override(
                 &mut audit_store,
                 &mut client,
                 &uivk,
@@ -236,6 +242,7 @@ async fn main() -> ExitCode {
                 fetch_memos,
                 allow_gap,
                 initial_grpc_requests,
+                allow_missing_prev_hash,
             )
             .await
             {
@@ -3272,5 +3279,55 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue27_cli_scan_allow_missing_prev_hash_flag_defaults_false_and_accepts_opt_in() {
+        use super::Commands;
+
+        let default_cli = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "dummy.uivk",
+            "--network",
+            "mainnet",
+            "--endpoint",
+            "https://example.com:443",
+        ])
+        .expect("parse default scan CLI");
+        match default_cli.command {
+            Commands::Scan {
+                allow_missing_prev_hash,
+                ..
+            } => assert!(
+                !allow_missing_prev_hash,
+                "--allow-missing-prev-hash must default to false"
+            ),
+            _ => panic!("expected Scan subcommand"),
+        }
+
+        let opt_in_cli = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "dummy.uivk",
+            "--network",
+            "mainnet",
+            "--endpoint",
+            "https://example.com:443",
+            "--allow-missing-prev-hash",
+        ])
+        .expect("parse opt-in scan CLI");
+        match opt_in_cli.command {
+            Commands::Scan {
+                allow_missing_prev_hash,
+                ..
+            } => assert!(
+                allow_missing_prev_hash,
+                "--allow-missing-prev-hash flag must enable override"
+            ),
+            _ => panic!("expected Scan subcommand"),
+        }
     }
 }

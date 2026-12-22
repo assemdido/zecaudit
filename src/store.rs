@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, params};
 
@@ -108,9 +108,75 @@ pub struct StoredDonation {
     pub memo_text: Option<String>,
 }
 
+/// Computes the effective minimum transparent gap limit guaranteed across all covered heights
+/// using an O(N log N) sweep-line over widened `u128` coordinates (avoiding saturating height
+/// math). For each elementary covered height interval, the guaranteed gap limit is the maximum
+/// across all runs covering that interval; the returned value is the minimum of those per-interval
+/// maxima across the union of covered ranges. Fails closed with `CorruptScanRunCoverage` on any
+/// zero-height or inverted run.
+pub(crate) fn compute_effective_transparent_gap_limit(
+    network: &str,
+    runs: &[(i64, u64, u64, u32)],
+) -> Result<Option<u32>, StoreError> {
+    let cap = runs
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| StoreError::IntegerOverflow("gap_limit_events".to_string()))?;
+    let mut events: Vec<(u128, bool, u32)> = Vec::with_capacity(cap);
+    for &(run_id, start, end, gap_limit) in runs {
+        if start == 0 || end == 0 || start > end {
+            return Err(StoreError::CorruptScanRunCoverage {
+                network: network.to_string(),
+                run_id,
+                start_height: start,
+                end_height: end,
+            });
+        }
+        events.push((u128::from(start), true, gap_limit));
+        events.push((u128::from(end) + 1, false, gap_limit));
+    }
+    if events.is_empty() {
+        return Ok(None);
+    }
+    events.sort_unstable_by_key(|&(coord, _, _)| coord);
+
+    let mut active: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut effective_min: Option<u32> = None;
+    let mut prev_x: Option<u128> = None;
+
+    let mut idx = 0usize;
+    while idx < events.len() {
+        let x = events[idx].0;
+        if let Some(px) = prev_x
+            && x > px
+            && let Some(&seg_max) = active.keys().next_back()
+        {
+            effective_min = Some(effective_min.map_or(seg_max, |m| m.min(seg_max)));
+        }
+
+        while idx < events.len() && events[idx].0 == x {
+            let (_, is_start, gl) = events[idx];
+            if is_start {
+                *active.entry(gl).or_insert(0) += 1;
+            } else if let Some(count) = active.get_mut(&gl) {
+                if *count <= 1 {
+                    active.remove(&gl);
+                } else {
+                    *count -= 1;
+                }
+            }
+            idx += 1;
+        }
+        prev_x = Some(x);
+    }
+
+    Ok(effective_min)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportSnapshot {
-    pub latest_run: StoredScanRun,
+    pub coverage_tip_run: StoredScanRun,
+    pub effective_transparent_gap_limit: u32,
     pub total_scan_runs: usize,
     pub donations: Vec<StoredDonation>,
     pub coverage: ScanCoverage,
@@ -482,19 +548,37 @@ impl AuditStore {
             return Err(StoreError::DatabaseNotFound(path.display().to_string()));
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let is_busy_or_locked = |err: &rusqlite::Error| {
+            matches!(
+                err,
+                rusqlite::Error::SqliteFailure(f, _)
+                    if matches!(
+                        f.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    )
+            )
+        };
         let conn = match Connection::open_with_flags(path, flags) {
             Ok(c) => {
+                c.busy_timeout(Duration::from_millis(5000))?;
                 // Probe readability (a WAL-mode DB on a read-only filesystem may need immutable=1).
-                let probe = c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+                match c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
                     r.get::<_, i64>(0)
-                });
-                if probe.is_ok() {
-                    c
-                } else {
-                    check_uncheckpointed_wal_before_immutable(path)?;
-                    let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
-                    Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+                }) {
+                    Ok(_) => c,
+                    Err(err) if is_busy_or_locked(&err) => {
+                        return Err(StoreError::Sqlite(err));
+                    }
+                    Err(_) => {
+                        check_uncheckpointed_wal_before_immutable(path)?;
+                        let uri =
+                            format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
+                        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+                    }
                 }
+            }
+            Err(err) if is_busy_or_locked(&err) => {
+                return Err(StoreError::Sqlite(err));
             }
             Err(_) => {
                 check_uncheckpointed_wal_before_immutable(path)?;
@@ -502,7 +586,7 @@ impl AuditStore {
                 Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
             }
         };
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
         Ok(Self { conn })
     }
 
@@ -744,6 +828,34 @@ impl AuditStore {
                     payment.block_height, start_height, end_height, payment.txid
                 )));
             }
+            if payment.pool == DetectedPool::Transparent {
+                if payment.memo_status != MemoStatus::NotApplicable {
+                    return Err(StoreError::PaymentValidationFailed(format!(
+                        "transparent payment must have memo_status 'not_applicable' (got '{}') for txid '{}'",
+                        payment.memo_status.as_str(),
+                        payment.txid
+                    )));
+                }
+            } else if payment.memo_status == MemoStatus::NotApplicable {
+                return Err(StoreError::PaymentValidationFailed(format!(
+                    "shielded payment cannot have memo_status 'not_applicable' for txid '{}'",
+                    payment.txid
+                )));
+            }
+            if payment.memo_status == MemoStatus::Text {
+                if !payment.memo_text.as_deref().is_some_and(|s| !s.is_empty()) {
+                    return Err(StoreError::PaymentValidationFailed(format!(
+                        "payment with memo_status 'text' must carry non-empty memo_text for txid '{}'",
+                        payment.txid
+                    )));
+                }
+            } else if payment.memo_text.is_some() {
+                return Err(StoreError::PaymentValidationFailed(format!(
+                    "payment with memo_status '{}' must not carry memo_text for txid '{}'",
+                    payment.memo_status.as_str(),
+                    payment.txid
+                )));
+            }
         }
 
         let now_unix = u64_to_i64(
@@ -818,7 +930,8 @@ impl AuditStore {
             )?;
 
             let mut conflict_check_stmt = tx.prepare(
-                "SELECT amount_zat, block_height, detected, sender_identified, classification
+                "SELECT amount_zat, block_height, detected, sender_identified, classification,
+                        limitations, memo_status, memo_text
                  FROM donations
                  WHERE network = ?1
                    AND txid = ?2
@@ -854,7 +967,19 @@ impl AuditStore {
                         existing_detected_i64,
                         existing_sender_i64,
                         existing_classification,
-                    ): (i64, i64, i64, i64, String) = conflict_check_stmt.query_row(
+                        existing_limitations,
+                        existing_memo_status_str,
+                        existing_memo_text,
+                    ): (
+                        i64,
+                        i64,
+                        i64,
+                        i64,
+                        String,
+                        String,
+                        String,
+                        Option<String>,
+                    ) = conflict_check_stmt.query_row(
                         params![
                             payment.network,
                             payment.txid,
@@ -868,6 +993,9 @@ impl AuditStore {
                                 row.get(2)?,
                                 row.get(3)?,
                                 row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                                row.get(7)?,
                             ))
                         },
                     )?;
@@ -876,6 +1004,10 @@ impl AuditStore {
                     let existing_height = i64_to_u64(existing_height_i64, "block_height")?;
                     let existing_detected = existing_detected_i64 != 0;
                     let existing_sender = existing_sender_i64 != 0;
+                    let existing_memo_status =
+                        MemoStatus::from_str_label(&existing_memo_status_str).ok_or_else(|| {
+                            StoreError::InvalidStoredMemoStatus(existing_memo_status_str)
+                        })?;
 
                     let mut mismatches = Vec::new();
                     if existing_amount != payment.amount_zat {
@@ -909,19 +1041,75 @@ impl AuditStore {
                         ));
                     }
 
-                    if !mismatches.is_empty() {
-                        return Err(StoreError::ConflictingDonation {
-                            network: payment.network.to_string(),
-                            txid: payment.txid.clone(),
-                            pool: pool_str.to_string(),
-                            output_index: payment.output_index,
-                            detail: mismatches.join("; "),
-                        });
-                    }
+                    let is_not_fetched_upgrade = existing_memo_status == MemoStatus::NotFetched
+                        && payment.memo_status != MemoStatus::NotFetched;
 
-                    already_recorded += 1;
-                    if payment.memo_status != MemoStatus::NotFetched {
-                        upgrade_memo_stmt.execute(params![
+                    if is_not_fetched_upgrade {
+                        let is_shielded = matches!(
+                            payment.pool,
+                            DetectedPool::Sapling | DetectedPool::Orchard | DetectedPool::Ironwood
+                        );
+                        let valid_target_status = matches!(
+                            payment.memo_status,
+                            MemoStatus::Empty | MemoStatus::Text | MemoStatus::BinaryOrNonUtf8
+                        );
+                        if !is_shielded || !valid_target_status {
+                            mismatches.push(format!(
+                                "memo_status (invalid upgrade from 'not_fetched' to '{}')",
+                                payment.memo_status.as_str()
+                            ));
+                        }
+                        if existing_memo_text.is_some() {
+                            mismatches.push(
+                                "memo_text (stored row has unexpected text alongside memo_status 'not_fetched')"
+                                    .to_string(),
+                            );
+                        }
+                        if payment.memo_status == MemoStatus::Text
+                            && payment.memo_text.as_deref().is_none_or(str::is_empty)
+                        {
+                            mismatches.push(
+                                "memo_text (incoming memo_status 'text' missing or empty memo_text)"
+                                    .to_string(),
+                            );
+                        } else if matches!(
+                            payment.memo_status,
+                            MemoStatus::Empty | MemoStatus::BinaryOrNonUtf8
+                        ) && payment.memo_text.is_some()
+                        {
+                            mismatches.push(
+                                "memo_text (unexpected memo_text for incoming memo_status)"
+                                    .to_string(),
+                            );
+                        }
+
+                        let limitations_ok = if payment.memo_status == MemoStatus::Text {
+                            existing_limitations == payment.limitations
+                                || (existing_limitations
+                                    == crate::scanner::shielded_limitations(payment.pool, false)
+                                    && payment.limitations
+                                        == crate::scanner::shielded_limitations(payment.pool, true))
+                        } else {
+                            existing_limitations == payment.limitations
+                        };
+                        if !limitations_ok {
+                            mismatches.push(
+                                "limitations (stored differs from incoming on not_fetched upgrade)"
+                                    .to_string(),
+                            );
+                        }
+
+                        if !mismatches.is_empty() {
+                            return Err(StoreError::ConflictingDonation {
+                                network: payment.network.to_string(),
+                                txid: payment.txid.clone(),
+                                pool: pool_str.to_string(),
+                                output_index: payment.output_index,
+                                detail: mismatches.join("; "),
+                            });
+                        }
+
+                        let updated = upgrade_memo_stmt.execute(params![
                             payment.memo_status.as_str(),
                             payment.memo_text.as_deref(),
                             payment.limitations,
@@ -930,6 +1118,43 @@ impl AuditStore {
                             pool_str,
                             i64::from(payment.output_index),
                         ])?;
+                        if updated != 1 {
+                            return Err(StoreError::ConflictingDonation {
+                                network: payment.network.to_string(),
+                                txid: payment.txid.clone(),
+                                pool: pool_str.to_string(),
+                                output_index: payment.output_index,
+                                detail: "memo upgrade precondition failed".to_string(),
+                            });
+                        }
+                        already_recorded += 1;
+                    } else {
+                        if existing_memo_status != payment.memo_status {
+                            mismatches.push(format!(
+                                "memo_status (stored '{}', incoming '{}')",
+                                existing_memo_status.as_str(),
+                                payment.memo_status.as_str()
+                            ));
+                        }
+                        if existing_memo_text != payment.memo_text {
+                            mismatches.push("memo_text (stored differs from incoming)".to_string());
+                        }
+                        if existing_limitations != payment.limitations {
+                            mismatches
+                                .push("limitations (stored differs from incoming)".to_string());
+                        }
+
+                        if !mismatches.is_empty() {
+                            return Err(StoreError::ConflictingDonation {
+                                network: payment.network.to_string(),
+                                txid: payment.txid.clone(),
+                                pool: pool_str.to_string(),
+                                output_index: payment.output_index,
+                                detail: mismatches.join("; "),
+                            });
+                        }
+
+                        already_recorded += 1;
                     }
                 }
             }
@@ -1411,7 +1636,7 @@ impl AuditStore {
             }
         };
 
-        let latest_run = {
+        let coverage_tip_run = {
             let mut stmt = tx.prepare(
                 "SELECT
                     id,
@@ -1423,7 +1648,7 @@ impl AuditStore {
                     scanned_at_unix
                  FROM scan_runs
                  WHERE network = ?1
-                 ORDER BY id DESC
+                 ORDER BY end_height DESC, id DESC
                  LIMIT 1",
             )?;
             let mut rows = stmt.query(params![target_network])?;
@@ -1529,19 +1754,21 @@ impl AuditStore {
             list
         };
 
-        let coverage = {
+        let (coverage, effective_transparent_gap_limit) = {
             let mut stmt = tx.prepare(
-                "SELECT id, start_height, end_height
+                "SELECT id, start_height, end_height, transparent_gap_limit
                  FROM scan_runs
                  WHERE network = ?1
                  ORDER BY start_height ASC, end_height ASC",
             )?;
             let mut rows = stmt.query(params![target_network])?;
             let mut ranges = Vec::new();
+            let mut gap_runs = Vec::new();
             while let Some(row) = rows.next()? {
                 let run_id: i64 = row.get(0)?;
                 let start = i64_to_u64(row.get::<_, i64>(1)?, "start_height")?;
                 let end = i64_to_u64(row.get::<_, i64>(2)?, "end_height")?;
+                let gap_limit = i64_to_u32(row.get::<_, i64>(3)?, "transparent_gap_limit")?;
                 if start == 0 || end == 0 || start > end {
                     return Err(StoreError::CorruptScanRunCoverage {
                         network: target_network,
@@ -1551,13 +1778,25 @@ impl AuditStore {
                     });
                 }
                 ranges.push((start, end));
+                gap_runs.push((run_id, start, end, gap_limit));
             }
-            merge_scan_ranges(ranges).ok_or_else(|| StoreError::CorruptScanRunCoverage {
-                network: target_network.clone(),
-                run_id: latest_run.id,
-                start_height: latest_run.start_height,
-                end_height: latest_run.end_height,
-            })?
+            let coverage =
+                merge_scan_ranges(ranges).ok_or_else(|| StoreError::CorruptScanRunCoverage {
+                    network: target_network.clone(),
+                    run_id: coverage_tip_run.id,
+                    start_height: coverage_tip_run.start_height,
+                    end_height: coverage_tip_run.end_height,
+                })?;
+            let effective_gap =
+                compute_effective_transparent_gap_limit(&target_network, &gap_runs)?.ok_or_else(
+                    || StoreError::CorruptScanRunCoverage {
+                        network: target_network.clone(),
+                        run_id: coverage_tip_run.id,
+                        start_height: coverage_tip_run.start_height,
+                        end_height: coverage_tip_run.end_height,
+                    },
+                )?;
+            (coverage, effective_gap)
         };
 
         let cum_end = coverage.max_end_height;
@@ -1567,7 +1806,8 @@ impl AuditStore {
                 .unwrap_or_default();
 
         Ok(Some(ReportSnapshot {
-            latest_run,
+            coverage_tip_run,
+            effective_transparent_gap_limit,
             total_scan_runs,
             donations,
             coverage,
@@ -2662,5 +2902,498 @@ mod tests {
             err,
             StoreError::BlockHashConflict { height: 99, .. }
         ));
+    }
+
+    #[test]
+    fn issue4_memo_and_limitations_conflicts_roll_back_and_upgrade_validates() {
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let sapling_no_memo = crate::scanner::shielded_limitations(DetectedPool::Sapling, false);
+        let sapling_with_memo = crate::scanner::shielded_limitations(DetectedPool::Sapling, true);
+        let ironwood_no_memo = crate::scanner::shielded_limitations(DetectedPool::Ironwood, false);
+
+        let innocent_new = DetectedPayment {
+            network: "regtest",
+            txid: "fe".repeat(32),
+            pool: DetectedPool::Orchard,
+            output_index: 0,
+            amount_zat: 10_000_000,
+            block_height: 15,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: crate::scanner::shielded_limitations(DetectedPool::Orchard, false),
+            memo_status: MemoStatus::Empty,
+            memo_text: None,
+        };
+
+        // 1. Seed a shielded payment with memo text ALPHA.
+        let alpha_memo = "TOP-SECRET-MEMO-ALPHA";
+        let beta_memo = "TOP-SECRET-MEMO-BETA";
+        let tx_alpha = DetectedPayment {
+            network: "regtest",
+            txid: "aa".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 50_000_000,
+            block_height: 10,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: sapling_with_memo,
+            memo_status: MemoStatus::Text,
+            memo_text: Some(alpha_memo.to_string()),
+        };
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                std::slice::from_ref(&tx_alpha),
+            )
+            .expect("seed alpha memo payment");
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        assert_eq!(store.donation_count().unwrap(), 1);
+
+        // 1a. Conflicting memo_text (ALPHA vs BETA) rolls back and never leaks memo plaintext.
+        let mut conflict_beta = tx_alpha.clone();
+        conflict_beta.memo_text = Some(beta_memo.to_string());
+        let err_beta = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[innocent_new.clone(), conflict_beta],
+            )
+            .expect_err("conflicting memo_text must fail closed");
+        assert!(matches!(err_beta, StoreError::ConflictingDonation { .. }));
+        let msg_beta = err_beta.to_string();
+        assert!(msg_beta.contains("memo_text"), "error: {msg_beta}");
+        assert!(!msg_beta.contains(alpha_memo), "must not leak stored memo");
+        assert!(!msg_beta.contains(beta_memo), "must not leak incoming memo");
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        assert_eq!(store.donation_count().unwrap(), 1);
+
+        // 1b. Conflicting memo_status (Text vs Empty) rolls back without leaking memo plaintext.
+        let mut conflict_empty = tx_alpha.clone();
+        conflict_empty.memo_status = MemoStatus::Empty;
+        conflict_empty.memo_text = None;
+        conflict_empty.limitations = sapling_no_memo;
+        let err_empty = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[innocent_new.clone(), conflict_empty],
+            )
+            .expect_err("conflicting memo_status Text->Empty must fail closed");
+        assert!(matches!(err_empty, StoreError::ConflictingDonation { .. }));
+        assert!(!err_empty.to_string().contains(alpha_memo));
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        assert_eq!(store.donation_count().unwrap(), 1);
+
+        // 1c. Conflicting memo_status (Text vs NotFetched) rolls back without leaking memo plaintext.
+        let mut conflict_unfetched = tx_alpha.clone();
+        conflict_unfetched.memo_status = MemoStatus::NotFetched;
+        conflict_unfetched.memo_text = None;
+        conflict_unfetched.limitations = sapling_no_memo;
+        let err_unfetched = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[innocent_new.clone(), conflict_unfetched],
+            )
+            .expect_err("conflicting memo_status Text->NotFetched must fail closed");
+        assert!(matches!(
+            err_unfetched,
+            StoreError::ConflictingDonation { .. }
+        ));
+        assert!(!err_unfetched.to_string().contains(alpha_memo));
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        assert_eq!(store.donation_count().unwrap(), 1);
+
+        // 1d. Identical memo_text with altered limitations rolls back.
+        let mut conflict_lim = tx_alpha.clone();
+        conflict_lim.limitations = "Altered limitations text.";
+        let err_lim = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[innocent_new.clone(), conflict_lim],
+            )
+            .expect_err("conflicting limitations must fail closed");
+        assert!(matches!(err_lim, StoreError::ConflictingDonation { .. }));
+        assert!(err_lim.to_string().contains("limitations"));
+        assert!(!err_lim.to_string().contains(alpha_memo));
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+        assert_eq!(store.donation_count().unwrap(), 1);
+
+        // Stored row must remain untouched.
+        let stored_alpha = store
+            .list_donations("regtest")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.txid == tx_alpha.txid)
+            .unwrap();
+        assert_eq!(stored_alpha.memo_status, MemoStatus::Text);
+        assert_eq!(stored_alpha.memo_text.as_deref(), Some(alpha_memo));
+        assert_eq!(stored_alpha.limitations, sapling_with_memo);
+
+        // 2. Seed NotFetched Sapling and Ironwood rows to validate the upgrade path.
+        let tx_nf_sapling = DetectedPayment {
+            network: "regtest",
+            txid: "bb".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 25_000_000,
+            block_height: 11,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: sapling_no_memo,
+            memo_status: MemoStatus::NotFetched,
+            memo_text: None,
+        };
+        let tx_nf_ironwood = DetectedPayment {
+            network: "regtest",
+            txid: "cc".repeat(32),
+            pool: DetectedPool::Ironwood,
+            output_index: 0,
+            amount_zat: 35_000_000,
+            block_height: 12,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: ironwood_no_memo,
+            memo_status: MemoStatus::NotFetched,
+            memo_text: None,
+        };
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[tx_nf_sapling.clone(), tx_nf_ironwood.clone()],
+            )
+            .expect("seed not_fetched rows");
+        let runs_after_seed = store.scan_run_count().unwrap();
+        let donations_after_seed = store.donation_count().unwrap();
+
+        // 2a. Invalid upgrade NotFetched -> NotApplicable fails closed before write.
+        let mut bad_na = tx_nf_sapling.clone();
+        bad_na.memo_status = MemoStatus::NotApplicable;
+        let err_na = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[innocent_new.clone(), bad_na],
+            )
+            .expect_err("NotFetched -> NotApplicable must fail closed");
+        assert!(matches!(err_na, StoreError::PaymentValidationFailed(_)));
+        assert_eq!(store.scan_run_count().unwrap(), runs_after_seed);
+        assert_eq!(store.donation_count().unwrap(), donations_after_seed);
+
+        // 2b. Invalid upgrade NotFetched -> Empty with mismatched limitations fails closed.
+        let mut bad_empty_lim = tx_nf_sapling.clone();
+        bad_empty_lim.memo_status = MemoStatus::Empty;
+        bad_empty_lim.limitations = "Mismatched empty limitations.";
+        let err_el = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[innocent_new.clone(), bad_empty_lim],
+            )
+            .expect_err("NotFetched -> Empty with mismatched limitations must fail");
+        assert!(matches!(err_el, StoreError::ConflictingDonation { .. }));
+        assert_eq!(store.scan_run_count().unwrap(), runs_after_seed);
+
+        // 2c. Invalid upgrade NotFetched -> Text with mismatched limitations fails closed.
+        let mut bad_text_lim = tx_nf_sapling.clone();
+        bad_text_lim.memo_status = MemoStatus::Text;
+        bad_text_lim.memo_text = Some("grant-memo-1".to_string());
+        bad_text_lim.limitations = "Wrong text limitations.";
+        let err_tl = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[innocent_new.clone(), bad_text_lim],
+            )
+            .expect_err("NotFetched -> Text with mismatched limitations must fail");
+        assert!(matches!(err_tl, StoreError::ConflictingDonation { .. }));
+        assert_eq!(store.scan_run_count().unwrap(), runs_after_seed);
+
+        // 2d. Corrupt stored row with non-NULL memo_text alongside not_fetched refuses upgrade
+        // without leaking the corrupt text.
+        store
+            .conn
+            .execute(
+                "UPDATE donations SET memo_text = 'CORRUPT-LEAK-CHECK' WHERE txid = ?1",
+                params![tx_nf_sapling.txid],
+            )
+            .expect("inject corrupt memo_text on not_fetched row");
+        let mut empty_upgrade = tx_nf_sapling.clone();
+        empty_upgrade.memo_status = MemoStatus::Empty;
+        empty_upgrade.memo_text = None;
+        let err_corrupt = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[innocent_new, empty_upgrade],
+            )
+            .expect_err("corrupt non-NULL memo_text on not_fetched row must fail upgrade");
+        assert!(matches!(
+            err_corrupt,
+            StoreError::ConflictingDonation { .. }
+        ));
+        assert!(!err_corrupt.to_string().contains("CORRUPT-LEAK-CHECK"));
+        store
+            .conn
+            .execute(
+                "UPDATE donations SET memo_text = NULL WHERE txid = ?1",
+                params![tx_nf_sapling.txid],
+            )
+            .expect("reset corrupt memo_text to NULL");
+
+        // 2e. Valid upgrade NotFetched -> Text succeeds with canonical shielded_limitations(Sapling, true).
+        let mut valid_text_upgrade = tx_nf_sapling.clone();
+        valid_text_upgrade.memo_status = MemoStatus::Text;
+        valid_text_upgrade.memo_text = Some("grant-memo-1".to_string());
+        valid_text_upgrade.limitations = sapling_with_memo;
+        let counts_sap = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[valid_text_upgrade],
+            )
+            .expect("valid NotFetched -> Text upgrade must succeed");
+        assert_eq!(
+            counts_sap,
+            PersistCounts {
+                newly_inserted: 0,
+                already_recorded: 1,
+            }
+        );
+
+        let updated_sap = store
+            .list_donations("regtest")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.txid == tx_nf_sapling.txid)
+            .unwrap();
+        assert_eq!(updated_sap.memo_status, MemoStatus::Text);
+        assert_eq!(updated_sap.memo_text.as_deref(), Some("grant-memo-1"));
+        assert_eq!(updated_sap.limitations, sapling_with_memo);
+
+        // 2f. Valid upgrade NotFetched -> Empty succeeds with matching limitations.
+        let mut valid_empty_upgrade = tx_nf_ironwood.clone();
+        valid_empty_upgrade.memo_status = MemoStatus::Empty;
+        valid_empty_upgrade.memo_text = None;
+        let counts_iw = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[valid_empty_upgrade],
+            )
+            .expect("valid NotFetched -> Empty upgrade must succeed");
+        assert_eq!(
+            counts_iw,
+            PersistCounts {
+                newly_inserted: 0,
+                already_recorded: 1,
+            }
+        );
+        let updated_iw = store
+            .list_donations("regtest")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.txid == tx_nf_ironwood.txid)
+            .unwrap();
+        assert_eq!(updated_iw.memo_status, MemoStatus::Empty);
+        assert_eq!(updated_iw.memo_text, None);
+        assert_eq!(updated_iw.limitations, ironwood_no_memo);
+    }
+
+    #[test]
+    fn issue4_fresh_insert_enforces_memo_and_pool_consistency() {
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let secret = "SECRET-FRESH-MEMO-NO-LEAK";
+
+        let shielded_base =
+            |pool: DetectedPool, status: MemoStatus, text: Option<&str>| DetectedPayment {
+                network: "regtest",
+                txid: "aa".repeat(32),
+                pool,
+                output_index: 0,
+                amount_zat: 10_000_000,
+                block_height: 10,
+                detected: true,
+                sender_identified: false,
+                classification: "Insufficient information / Unverifiable",
+                limitations: crate::scanner::shielded_limitations(pool, status == MemoStatus::Text),
+                memo_status: status,
+                memo_text: text.map(ToString::to_string),
+            };
+        let transparent_base = |status: MemoStatus, text: Option<&str>| DetectedPayment {
+            network: "regtest",
+            txid: "bb".repeat(32),
+            pool: DetectedPool::Transparent,
+            output_index: 0,
+            amount_zat: 20_000_000,
+            block_height: 10,
+            detected: true,
+            sender_identified: false,
+            classification: "Insufficient information / Unverifiable",
+            limitations: crate::scanner::shielded_limitations(DetectedPool::Transparent, false),
+            memo_status: status,
+            memo_text: text.map(ToString::to_string),
+        };
+
+        let invalid_cases = vec![
+            // 1. Shielded Text with None
+            shielded_base(DetectedPool::Sapling, MemoStatus::Text, None),
+            // 2. Shielded Text with Some("")
+            shielded_base(DetectedPool::Ironwood, MemoStatus::Text, Some("")),
+            // 3. Shielded non-Text statuses carrying memo_text
+            shielded_base(DetectedPool::Sapling, MemoStatus::Empty, Some(secret)),
+            shielded_base(
+                DetectedPool::Orchard,
+                MemoStatus::BinaryOrNonUtf8,
+                Some(secret),
+            ),
+            shielded_base(DetectedPool::Ironwood, MemoStatus::NotFetched, Some(secret)),
+            // 4. Transparent NotApplicable carrying memo_text
+            transparent_base(MemoStatus::NotApplicable, Some(secret)),
+            // 5. Transparent carrying shielded memo statuses
+            transparent_base(MemoStatus::NotFetched, None),
+            transparent_base(MemoStatus::Empty, None),
+            transparent_base(MemoStatus::Text, Some(secret)),
+            transparent_base(MemoStatus::BinaryOrNonUtf8, None),
+            // 6. Shielded pools carrying NotApplicable
+            shielded_base(DetectedPool::Sapling, MemoStatus::NotApplicable, None),
+            shielded_base(DetectedPool::Orchard, MemoStatus::NotApplicable, None),
+            shielded_base(DetectedPool::Ironwood, MemoStatus::NotApplicable, None),
+        ];
+
+        for bad in invalid_cases {
+            let err = store
+                .record_scan_run(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    20,
+                    &"11".repeat(32),
+                    20,
+                    &[bad],
+                )
+                .expect_err("invalid fresh insert memo/pool combination must fail closed");
+            assert!(
+                matches!(err, StoreError::PaymentValidationFailed(_)),
+                "expected PaymentValidationFailed, got {err}"
+            );
+            assert!(
+                !err.to_string().contains(secret),
+                "error must not leak memo_text: {err}"
+            );
+            assert_eq!(store.scan_run_count().unwrap(), 0);
+            assert_eq!(store.donation_count().unwrap(), 0);
+        }
+
+        // Valid fresh inserts across transparent and shielded statuses succeed.
+        let mut p_text = shielded_base(DetectedPool::Sapling, MemoStatus::Text, Some("valid-memo"));
+        p_text.txid = "01".repeat(32);
+        let mut p_empty = shielded_base(DetectedPool::Orchard, MemoStatus::Empty, None);
+        p_empty.txid = "02".repeat(32);
+        let mut p_bin = shielded_base(DetectedPool::Ironwood, MemoStatus::BinaryOrNonUtf8, None);
+        p_bin.txid = "03".repeat(32);
+        let mut p_nf = shielded_base(DetectedPool::Sapling, MemoStatus::NotFetched, None);
+        p_nf.txid = "04".repeat(32);
+        let p_t = transparent_base(MemoStatus::NotApplicable, None);
+
+        let counts = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"11".repeat(32),
+                20,
+                &[p_text, p_empty, p_bin, p_nf, p_t],
+            )
+            .expect("valid fresh inserts must succeed");
+        assert_eq!(
+            counts,
+            PersistCounts {
+                newly_inserted: 5,
+                already_recorded: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn issue1_effective_gap_limit_rejects_corrupt_run_and_handles_u64_max() {
+        for corrupt in [(1, 200, 100, 20), (2, 0, 10, 20), (3, 10, 0, 20)] {
+            let err = compute_effective_transparent_gap_limit("regtest", &[corrupt])
+                .expect_err("corrupt run must fail closed instead of being skipped");
+            assert!(matches!(err, StoreError::CorruptScanRunCoverage { .. }));
+        }
+
+        // Widened u128 sweep handles u64::MAX without saturating overflow.
+        let two_runs = [(1, 1, u64::MAX - 2, 20), (2, u64::MAX - 1, u64::MAX, 40)];
+        assert_eq!(
+            compute_effective_transparent_gap_limit("regtest", &two_runs).unwrap(),
+            Some(20)
+        );
+        let single_max = [(1, u64::MAX - 1, u64::MAX, 40)];
+        assert_eq!(
+            compute_effective_transparent_gap_limit("regtest", &single_max).unwrap(),
+            Some(40)
+        );
+        assert_eq!(
+            compute_effective_transparent_gap_limit("regtest", &[]).unwrap(),
+            None
+        );
     }
 }

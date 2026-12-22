@@ -53,6 +53,8 @@ pub const MAX_TADDR_STREAM_BYTES_PER_ADDRESS: usize = 512 * 1024 * 1024;
 pub const MAX_TADDR_SCAN_TOTAL_TXS: usize = 500_000;
 pub const MAX_TADDR_SCAN_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_TRANSPARENT_DERIVED_ADDRESSES: u32 = MAX_GAP_LIMIT;
+pub const MAX_ANCESTOR_WALK_RPCS: usize = 128;
+pub const ANCESTOR_WALK_TIMEOUT_SECS: u64 = 120;
 const GRPC_MAX_ATTEMPTS: usize = 3;
 
 pub const CLASSIFICATION_UNVERIFIABLE: &str = "Insufficient information / Unverifiable";
@@ -202,7 +204,7 @@ fn sanitize_memo_text(input: &str) -> String {
     out.trim().to_string()
 }
 
-fn shielded_limitations(pool: DetectedPool, has_text_memo: bool) -> &'static str {
+pub(crate) fn shielded_limitations(pool: DetectedPool, has_text_memo: bool) -> &'static str {
     match (pool, has_text_memo) {
         (DetectedPool::Sapling, false) => {
             "Sapling shielded transaction: sender address and funding origin are cryptographically hidden on-chain and cannot be verified from a viewing key."
@@ -310,6 +312,11 @@ pub enum ScanError {
     NoCommonAncestor {
         network: String,
         search_start_height: u64,
+    },
+    AncestorWalkBudgetExceeded {
+        network: String,
+        search_start_height: u64,
+        detail: String,
     },
     BlockHashMismatch {
         height: u64,
@@ -432,6 +439,16 @@ impl fmt::Display for ScanError {
                 write!(
                     f,
                     "cannot roll back {network} from height {search_start_height}: no matching common ancestor checkpoint could be proven"
+                )
+            }
+            ScanError::AncestorWalkBudgetExceeded {
+                network,
+                search_start_height,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "common-ancestor walk aborted on {network} from height {search_start_height}: {detail}; raise --reorg-window to enlarge the walk step, or rescan into a fresh database after a full reset"
                 )
             }
             ScanError::BlockHashMismatch {
@@ -647,13 +664,44 @@ pub fn compute_reorg_rollback_height(prior_end_height: u64, reorg_window: u64) -
 ///
 /// When a rollback is needed, walks backwards verifying stored ancestor block checkpoints until a
 /// matching common ancestor is cryptographically proven, failing closed with
-/// `ScanError::NoCommonAncestor` if no common ancestor can be proven.
+/// `ScanError::NoCommonAncestor` if no common ancestor can be proven or
+/// `ScanError::AncestorWalkBudgetExceeded` if the RPC count or total walk deadline is exceeded.
 pub async fn resolve_reorg_and_recovery<F, Fut>(
     store: &mut AuditStore,
     network: &str,
     requested_end_height: u64,
     chain_tip: u64,
     reorg_window: u64,
+    fetch_chain_hash: F,
+) -> Result<Option<(u64, RollbackCounts)>, ScanError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<Option<String>, ScanError>>,
+{
+    resolve_reorg_and_recovery_with_budget(
+        store,
+        network,
+        requested_end_height,
+        chain_tip,
+        reorg_window,
+        MAX_ANCESTOR_WALK_RPCS,
+        Duration::from_secs(ANCESTOR_WALK_TIMEOUT_SECS),
+        fetch_chain_hash,
+    )
+    .await
+}
+
+/// Same as `resolve_reorg_and_recovery` with explicit ancestor-walk RPC count and total deadline
+/// budgets so deep or adversarial reorgs cannot issue unbounded `GetBlock` queries.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_reorg_and_recovery_with_budget<F, Fut>(
+    store: &mut AuditStore,
+    network: &str,
+    requested_end_height: u64,
+    chain_tip: u64,
+    reorg_window: u64,
+    max_walk_rpcs: usize,
+    walk_timeout: Duration,
     mut fetch_chain_hash: F,
 ) -> Result<Option<(u64, RollbackCounts)>, ScanError>
 where
@@ -736,11 +784,42 @@ where
     };
     let step = reorg_window.max(1);
     let mut proven_ancestor: Option<u64> = None;
+    let walk_deadline = tokio::time::Instant::now() + walk_timeout;
+    let timeout_label = if walk_timeout.as_secs() > 0 {
+        format!("{}s", walk_timeout.as_secs())
+    } else {
+        format!("{}ms", walk_timeout.as_millis())
+    };
+    let mut walk_rpcs = 0usize;
 
     while rollback_height > 1 {
         let anchor = rollback_height - 1;
         if let Some(stored_anchor_hash) = store.stored_block_hash_at(network, anchor)? {
-            let chain_anchor_hash = fetch_chain_hash(anchor).await?;
+            if walk_rpcs >= max_walk_rpcs {
+                return Err(ScanError::AncestorWalkBudgetExceeded {
+                    network: network.to_string(),
+                    search_start_height: initial_rollback,
+                    detail: format!(
+                        "exceeded maximum of {max_walk_rpcs} ancestor-walk RPCs (excluding the initial watermark check)"
+                    ),
+                });
+            }
+            let remaining = walk_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ScanError::AncestorWalkBudgetExceeded {
+                    network: network.to_string(),
+                    search_start_height: initial_rollback,
+                    detail: format!("exceeded total ancestor walk deadline of {timeout_label}"),
+                });
+            }
+            walk_rpcs += 1;
+            let chain_anchor_hash = tokio::time::timeout(remaining, fetch_chain_hash(anchor))
+                .await
+                .map_err(|_| ScanError::AncestorWalkBudgetExceeded {
+                    network: network.to_string(),
+                    search_start_height: initial_rollback,
+                    detail: format!("exceeded total ancestor walk deadline of {timeout_label}"),
+                })??;
             if chain_anchor_hash.as_deref() == Some(stored_anchor_hash.as_str()) {
                 proven_ancestor = Some(anchor);
                 break;
@@ -761,7 +840,31 @@ where
         } else if let Some((cp_height, cp_hash)) =
             store.latest_block_checkpoint_at_or_below(network, anchor)?
         {
-            let chain_cp_hash = fetch_chain_hash(cp_height).await?;
+            if walk_rpcs >= max_walk_rpcs {
+                return Err(ScanError::AncestorWalkBudgetExceeded {
+                    network: network.to_string(),
+                    search_start_height: initial_rollback,
+                    detail: format!(
+                        "exceeded maximum of {max_walk_rpcs} ancestor-walk RPCs (excluding the initial watermark check)"
+                    ),
+                });
+            }
+            let remaining = walk_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ScanError::AncestorWalkBudgetExceeded {
+                    network: network.to_string(),
+                    search_start_height: initial_rollback,
+                    detail: format!("exceeded total ancestor walk deadline of {timeout_label}"),
+                });
+            }
+            walk_rpcs += 1;
+            let chain_cp_hash = tokio::time::timeout(remaining, fetch_chain_hash(cp_height))
+                .await
+                .map_err(|_| ScanError::AncestorWalkBudgetExceeded {
+                    network: network.to_string(),
+                    search_start_height: initial_rollback,
+                    detail: format!("exceeded total ancestor walk deadline of {timeout_label}"),
+                })??;
             if chain_cp_hash.as_deref() == Some(cp_hash.as_str()) {
                 proven_ancestor = Some(cp_height);
                 break;
@@ -1499,14 +1602,33 @@ pub(crate) struct CompactChunkStreamValidator {
     max_bytes: usize,
     expected_prev_hash: Option<String>,
     last_block_hash: Option<String>,
+    allow_missing_prev_hash: bool,
+    missing_prev_hash_blocks: u64,
 }
 
 impl CompactChunkStreamValidator {
+    #[cfg(test)]
     pub(crate) fn new(
         chunk_start: u64,
         chunk_end: u64,
         max_bytes: usize,
         expected_prev_hash: Option<String>,
+    ) -> Result<Self, ScanError> {
+        Self::with_allow_missing_prev_hash(
+            chunk_start,
+            chunk_end,
+            max_bytes,
+            expected_prev_hash,
+            false,
+        )
+    }
+
+    pub(crate) fn with_allow_missing_prev_hash(
+        chunk_start: u64,
+        chunk_end: u64,
+        max_bytes: usize,
+        expected_prev_hash: Option<String>,
+        allow_missing_prev_hash: bool,
     ) -> Result<Self, ScanError> {
         let Some(expected_count) = chunk_end
             .checked_sub(chunk_start)
@@ -1529,7 +1651,13 @@ impl CompactChunkStreamValidator {
             max_bytes,
             expected_prev_hash,
             last_block_hash: None,
+            allow_missing_prev_hash,
+            missing_prev_hash_blocks: 0,
         })
+    }
+
+    pub(crate) fn missing_prev_hash_blocks(&self) -> u64 {
+        self.missing_prev_hash_blocks
     }
 
     pub(crate) fn validate_block(&mut self, block: &CompactBlock) -> Result<usize, ScanError> {
@@ -1558,27 +1686,43 @@ impl CompactChunkStreamValidator {
         let block_hash_hex = extract_compact_block_hash_hex(block)?;
         let prev_hash_hex =
             extract_compact_block_prev_hash_hex(block, self.chunk_start, self.chunk_end)?;
-        if let Some(expected_prev) = &self.expected_prev_hash {
-            match prev_hash_hex {
-                Some(actual_prev) if actual_prev == *expected_prev => {}
-                Some(actual_prev) => {
-                    return Err(ScanError::StreamProtocolViolation {
-                        chunk_start: self.chunk_start,
-                        chunk_end: self.chunk_end,
-                        detail: format!(
-                            "broken prev_hash chain at height {}: expected '{expected_prev}', got '{actual_prev}'",
-                            block.height
-                        ),
-                    });
-                }
-                None => {
-                    return Err(ScanError::StreamProtocolViolation {
-                        chunk_start: self.chunk_start,
-                        chunk_end: self.chunk_end,
-                        detail: format!(
+        match (self.expected_prev_hash.as_deref(), prev_hash_hex) {
+            (Some(expected_prev), Some(actual_prev)) if actual_prev != expected_prev => {
+                return Err(ScanError::StreamProtocolViolation {
+                    chunk_start: self.chunk_start,
+                    chunk_end: self.chunk_end,
+                    detail: format!(
+                        "broken prev_hash chain at height {}: expected '{expected_prev}', got '{actual_prev}'",
+                        block.height
+                    ),
+                });
+            }
+            (_, Some(_)) => {}
+            (expected_opt, None) => {
+                if self.allow_missing_prev_hash {
+                    self.missing_prev_hash_blocks = self
+                        .missing_prev_hash_blocks
+                        .checked_add(1)
+                        .ok_or_else(|| ScanError::StreamProtocolViolation {
+                            chunk_start: self.chunk_start,
+                            chunk_end: self.chunk_end,
+                            detail: "missing_prev_hash_blocks counter overflow".to_string(),
+                        })?;
+                } else {
+                    let detail = match expected_opt {
+                        Some(expected_prev) => format!(
                             "missing prev_hash at height {} (expected '{expected_prev}')",
                             block.height
                         ),
+                        None => format!(
+                            "missing prev_hash at height {} (pass --allow-missing-prev-hash to override)",
+                            block.height
+                        ),
+                    };
+                    return Err(ScanError::StreamProtocolViolation {
+                        chunk_start: self.chunk_start,
+                        chunk_end: self.chunk_end,
+                        detail,
                     });
                 }
             }
@@ -2042,6 +2186,7 @@ async fn stream_and_process_compact_chunk_with_retry(
     fetch_memos: bool,
     prior_seen_outputs: &HashSet<(String, DetectedPool, u32)>,
     grpc_counter: &AtomicU64,
+    allow_missing_prev_hash: bool,
 ) -> Result<CompactChunkOutcome, ScanError> {
     let expected_count = chunk_end
         .checked_sub(chunk_start)
@@ -2080,11 +2225,12 @@ async fn stream_and_process_compact_chunk_with_retry(
         match tokio::time::timeout(req_timeout, compact_client.get_block_range(range_req)).await {
             Ok(Ok(resp)) => {
                 let mut stream = resp.into_inner();
-                let mut validator = CompactChunkStreamValidator::new(
+                let mut validator = CompactChunkStreamValidator::with_allow_missing_prev_hash(
                     chunk_start,
                     chunk_end,
                     max_bytes,
                     expected_prev_hash.map(ToString::to_string),
+                    allow_missing_prev_hash,
                 )?;
                 let mut outcome = CompactChunkOutcome::default();
                 let chunk_deadline = tokio::time::Instant::now() + chunk_total_timeout;
@@ -2118,6 +2264,12 @@ async fn stream_and_process_compact_chunk_with_retry(
                         }
                         Ok(Ok(None)) => {
                             validator.finish()?;
+                            let missing = validator.missing_prev_hash_blocks();
+                            if missing > 0 {
+                                eprintln!(
+                                    "warning: --allow-missing-prev-hash accepted {missing} block(s) without prev_hash in chunk {chunk_start}..={chunk_end}; chain-continuity proof across those blocks is weakened"
+                                );
+                            }
                             return Ok(outcome);
                         }
                         Ok(Err(status)) => {
@@ -2331,6 +2483,7 @@ pub fn validate_gap_limit(gap_limit: u32) -> Result<(), ScanError> {
 /// `requested_end_height` and `chain_tip` are distinct parameters so historical rescans never
 /// trigger destructive rollbacks.
 /// The UIVK never leaves local memory and is never logged or transmitted.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_zaino(
     store: &mut AuditStore,
@@ -2348,6 +2501,53 @@ pub async fn scan_zaino(
     allow_gap: bool,
     initial_grpc_requests: u64,
 ) -> Result<ScanOutput, ScanError> {
+    scan_zaino_with_prev_hash_override(
+        store,
+        client,
+        uivk,
+        network,
+        endpoint,
+        start_height,
+        requested_end_height,
+        chain_tip,
+        gap_limit,
+        reorg_window,
+        chunk_size,
+        fetch_memos,
+        allow_gap,
+        initial_grpc_requests,
+        false,
+    )
+    .await
+}
+
+/// Same as `scan_zaino` with an explicit loudly-warned `allow_missing_prev_hash` override.
+/// When `false` (the default), any omitted `prev_hash` field fails closed with
+/// `ScanError::StreamProtocolViolation`. Even when `true`, malformed or mismatched `prev_hash`
+/// values still fail closed.
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_zaino_with_prev_hash_override(
+    store: &mut AuditStore,
+    client: &mut CompactTxStreamerClient<Channel>,
+    uivk: &UnifiedIncomingViewingKey,
+    network: CliNetwork,
+    endpoint: &str,
+    start_height: u64,
+    requested_end_height: u64,
+    chain_tip: u64,
+    gap_limit: u32,
+    reorg_window: u64,
+    chunk_size: u64,
+    fetch_memos: bool,
+    allow_gap: bool,
+    initial_grpc_requests: u64,
+    allow_missing_prev_hash: bool,
+) -> Result<ScanOutput, ScanError> {
+    if allow_missing_prev_hash {
+        eprintln!(
+            "warning: --allow-missing-prev-hash is enabled; omitted prev_hash fields in CompactBlock streams will be accepted, weakening chain-continuity proof (malformed or mismatched prev_hash values still fail closed)"
+        );
+    }
     validate_gap_limit(gap_limit)?;
     if chunk_size == 0 {
         return Err(ScanError::InvalidChunkSize);
@@ -2396,10 +2596,6 @@ pub async fn scan_zaino(
     let mut reorg_rollback_height = None;
     let mut effective_start_height = start_height;
 
-    let prior_end_before_reorg = store
-        .highest_scan_run_for_network(network.as_str())?
-        .map(|r| r.end_height);
-
     let reorg_outcome = {
         let rpc_client = client.clone();
         let rpc_counter = Arc::clone(&grpc_counter);
@@ -2429,9 +2625,12 @@ pub async fn scan_zaino(
         reorg_detected = true;
         reorg_rollback_height = Some(rollback_height);
         effective_start_height = effective_start_height.min(rollback_height);
-    } else {
-        validate_no_scan_gap(prior_end_before_reorg, effective_start_height, allow_gap)?;
     }
+
+    let prior_end_after_reorg = store
+        .highest_scan_run_for_network(network.as_str())?
+        .map(|r| r.end_height);
+    validate_no_scan_gap(prior_end_after_reorg, effective_start_height, allow_gap)?;
 
     let prior_max_used_tidx = store
         .get_network_state(network.as_str())?
@@ -2762,6 +2961,7 @@ pub async fn scan_zaino(
                 fetch_memos,
                 &seen_outputs,
                 &grpc_counter,
+                allow_missing_prev_hash,
             )
             .await?;
 
@@ -2967,6 +3167,7 @@ mod tests {
         mock_get_tx_height: Arc<AtomicU64>,
         corrupt_prev_hash_at_height: Arc<AtomicU64>,
         corrupt_stream_hash_at_height: Arc<AtomicU64>,
+        omit_prev_hash_at_height: Arc<AtomicU64>,
     }
 
     impl Default for MockStreamerState {
@@ -2989,6 +3190,7 @@ mod tests {
                 mock_get_tx_height: Arc::new(AtomicU64::new(0)),
                 corrupt_prev_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
                 corrupt_stream_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
+                omit_prev_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
             }
         }
     }
@@ -3139,17 +3341,20 @@ mod tests {
                 let anomaly = state.stream_anomaly_mode.load(Ordering::Relaxed);
                 let corrupt_prev = state.corrupt_prev_hash_at_height.load(Ordering::Relaxed);
                 let corrupt_hash = state.corrupt_stream_hash_at_height.load(Ordering::Relaxed);
+                let omit_prev = state.omit_prev_hash_at_height.load(Ordering::Relaxed);
                 let make_block = |h: u64| {
                     let mut hash = state.block_hash_for_height(h);
                     if h == corrupt_hash {
                         hash[30] ^= 0x55;
                     }
-                    let mut prev_hash = if h > 0 {
+                    let mut prev_hash = if h == omit_prev {
+                        Vec::new()
+                    } else if h > 0 {
                         state.block_hash_for_height(h - 1)
                     } else {
                         vec![0u8; 32]
                     };
-                    if h == corrupt_prev {
+                    if h == corrupt_prev && !prev_hash.is_empty() {
                         prev_hash[30] ^= 0xAA;
                     }
                     CompactBlock {
@@ -5507,6 +5712,679 @@ mod tests {
                 .pending_rollback_height,
             None
         );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn issue27_ancestor_walk_enforces_rpc_count_and_deadline_budgets() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+        let cps: Vec<(u64, String)> = (1u64..=50).map(|h| (h, format!("{h:064x}"))).collect();
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                50,
+                &cps.last().unwrap().1,
+                20,
+                &[],
+                &cps,
+                None,
+            )
+            .expect("seed checkpoints 1..=50");
+
+        // 1. RPC count budget (1 initial tip check + 3 walk RPCs = 4 total).
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let err_rpc = super::resolve_reorg_and_recovery_with_budget(
+            &mut store,
+            "regtest",
+            50,
+            50,
+            1,
+            3,
+            Duration::from_secs(10),
+            {
+                let counter = Arc::clone(&rpc_calls);
+                move |h| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    async move { Ok(Some(format!("{:064x}", h + 10_000))) }
+                }
+            },
+        )
+        .await
+        .expect_err("exceeding RPC walk budget must fail closed");
+        assert!(matches!(
+            err_rpc,
+            ScanError::AncestorWalkBudgetExceeded {
+                search_start_height: 49,
+                ref detail,
+                ..
+            } if detail.contains("maximum of 3 ancestor-walk RPCs")
+        ));
+        let err_rpc_msg = err_rpc.to_string();
+        assert!(
+            err_rpc_msg.contains("--reorg-window") && err_rpc_msg.contains("fresh database"),
+            "AncestorWalkBudgetExceeded must explain recovery options: {err_rpc_msg}"
+        );
+        assert_eq!(rpc_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+
+        // 2. Total deadline budget.
+        let err_deadline = super::resolve_reorg_and_recovery_with_budget(
+            &mut store,
+            "regtest",
+            50,
+            50,
+            1,
+            100,
+            Duration::from_millis(30),
+            |h| async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(Some(format!("{:064x}", h + 10_000)))
+            },
+        )
+        .await
+        .expect_err("exceeding total walk deadline must fail closed");
+        assert!(matches!(
+            err_deadline,
+            ScanError::AncestorWalkBudgetExceeded { ref detail, .. } if detail.contains("deadline")
+        ));
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+        assert_eq!(store.scan_run_count().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn issue27_post_rollback_gap_validation_rejects_unallowed_gap() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            fork_from_height: Arc::new(AtomicU64::new(81)),
+            ..Default::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock port");
+        let addr = listener.local_addr().expect("local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open in-memory db");
+
+        // Pre-fork chain hashes (matching mock at <= 80, diverging at >= 81).
+        let canonical_hash = |h: u64| {
+            let mut raw = [0u8; 32];
+            raw[0..8].copy_from_slice(&h.to_le_bytes());
+            super::block_hash_bytes_to_hex(&raw)
+        };
+        let cps_1_50: Vec<(u64, String)> = (1u64..=50).map(|h| (h, canonical_hash(h))).collect();
+        let cps_80_100: Vec<(u64, String)> =
+            (80u64..=100).map(|h| (h, canonical_hash(h))).collect();
+
+        // Run 1: 1..=50. Run 2: 81..=100 (disjoint run recorded previously with --allow-gap),
+        // with proven common ancestor checkpoint at 80.
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                &endpoint,
+                1,
+                50,
+                &canonical_hash(50),
+                20,
+                &[],
+                &cps_1_50,
+                None,
+            )
+            .expect("seed run 1");
+        store
+            .record_scan_run_with_state(
+                "regtest",
+                &endpoint,
+                81,
+                100,
+                &canonical_hash(100),
+                20,
+                &[],
+                &cps_80_100,
+                None,
+            )
+            .expect("seed run 2");
+
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 85, false)
+                .await
+                .expect("connect");
+
+        // Rollback with reorg_window = 1 proves ancestor at 80 and deletes run 2 (81..=100),
+        // leaving run 1 (1..=50) as highest surviving run.
+        // Post-rollback gap validation must reject effective_start_height=81 > 51 when allow_gap=false!
+        let err = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            85,
+            tip,
+            tip,
+            20,
+            1,
+            25,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect_err("post-rollback gap must be rejected when allow_gap is false");
+        assert!(matches!(
+            err,
+            ScanError::ScanRangeGap {
+                prior_end_height: 50,
+                requested_start_height: 81,
+            }
+        ));
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            Some(81)
+        );
+
+        // Rescanning from height 51 closes the gap and clears pending_rollback_height cleanly.
+        let recovered = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            51,
+            tip,
+            tip,
+            20,
+            1,
+            25,
+            false,
+            false,
+            0,
+        )
+        .await
+        .expect("closing gap from 51 must succeed");
+        assert_eq!(recovered.start_height, 51);
+        assert_eq!(recovered.end_height, tip);
+        assert_eq!(
+            store
+                .get_network_state("regtest")
+                .unwrap()
+                .pending_rollback_height,
+            None
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn issue27_first_block_and_transparent_only_chain_proof_limits() {
+        use zcash_address::unified::{
+            Container, Encoding as UnifiedEncoding, Ivk as UnifiedIvk, Revision, Uitem, Uivk,
+        };
+        use zcash_protocol::consensus::NetworkType;
+
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+
+        // Part A: First-block limit.
+        // Without a stored checkpoint at height 9, block 10's prev_hash cannot be verified.
+        let state_a = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(11)),
+            corrupt_prev_hash_at_height: Arc::new(AtomicU64::new(10)),
+            ..Default::default()
+        };
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind mock A");
+        let addr_a = listener_a.local_addr().unwrap();
+        let incoming_a = tokio_stream::wrappers::TcpListenerStream::new(listener_a);
+        let server_state_a = state_a.clone();
+        let server_a = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state_a)
+                .serve_with_incoming(incoming_a)
+                .await;
+        });
+
+        let endpoint_a = format!("http://{addr_a}");
+        let mut store_a = AuditStore::open_in_memory().expect("open store A");
+        let (mut client_a, tip_a, init_rpcs_a) =
+            connect_and_validate_zaino(&endpoint_a, CliNetwork::Regtest, 10, false)
+                .await
+                .expect("connect A");
+
+        scan_zaino(
+            &mut store_a,
+            &mut client_a,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint_a,
+            10,
+            tip_a,
+            tip_a,
+            20,
+            10,
+            10,
+            false,
+            false,
+            init_rpcs_a,
+        )
+        .await
+        .expect(
+            "first block 10 without prior checkpoint at 9 succeeds even with arbitrary prev_hash",
+        );
+
+        // Once checkpoint 11 IS stored, corrupting block 12's prev_hash fails closed immediately.
+        state_a.tip_height.store(12, Ordering::Relaxed);
+        state_a
+            .corrupt_prev_hash_at_height
+            .store(12, Ordering::Relaxed);
+        let err_12 = scan_zaino(
+            &mut store_a,
+            &mut client_a,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint_a,
+            12,
+            12,
+            12,
+            20,
+            10,
+            10,
+            false,
+            false,
+            0,
+        )
+        .await
+        .expect_err("corrupt prev_hash after stored checkpoint 11 must fail closed");
+        assert!(matches!(
+            err_12,
+            ScanError::StreamProtocolViolation {
+                chunk_start: 12,
+                chunk_end: 12,
+                ref detail,
+            } if detail.contains("broken prev_hash chain at height 12")
+        ));
+        server_a.abort();
+
+        // Part B: Transparent-only UIVK skips GetBlockRange entirely (no compact-block chain proof).
+        let (_, _, parsed_uivk) =
+            Uivk::decode(EXAMPLE_MAINNET_UIVK).expect("decode example UIVK container");
+        let p2pkh_only: Vec<Uitem<UnifiedIvk>> = parsed_uivk
+            .items_as_parsed()
+            .iter()
+            .filter(|item| matches!(item, Uitem::Data(UnifiedIvk::P2pkh(_))))
+            .cloned()
+            .collect();
+        assert_eq!(p2pkh_only.len(), 1, "example UIVK must contain P2PKH item");
+        let t_only_container =
+            Uivk::try_from_items(Revision::R2, p2pkh_only).expect("build R2 transparent-only Uivk");
+        let t_only_encoded = t_only_container.encode(&NetworkType::Regtest);
+        let t_only_uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Regtest, &t_only_encoded)
+            .expect("decode transparent-only UIVK");
+        assert!(t_only_uivk.has_transparent());
+        assert!(t_only_uivk.sapling().is_none());
+        assert!(t_only_uivk.orchard().is_none());
+
+        let derived = derive_transparent_address_batch(&t_only_uivk, CliNetwork::Regtest, 0, 1)
+            .expect("derive transparent address");
+        let mut active_addresses = HashSet::new();
+        active_addresses.insert(derived[0].encoded.clone());
+
+        let state_b = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(60)),
+            active_addresses: Arc::new(active_addresses),
+            // Would fail if GetBlockRange were called.
+            corrupt_prev_hash_at_height: Arc::new(AtomicU64::new(3)),
+            ..Default::default()
+        };
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind mock B");
+        let addr_b = listener_b.local_addr().unwrap();
+        let incoming_b = tokio_stream::wrappers::TcpListenerStream::new(listener_b);
+        let server_state_b = state_b.clone();
+        let server_b = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state_b)
+                .serve_with_incoming(incoming_b)
+                .await;
+        });
+
+        let endpoint_b = format!("http://{addr_b}");
+        let mut store_b = AuditStore::open_in_memory().expect("open store B");
+        let (mut client_b, tip_b, init_rpcs_b) =
+            connect_and_validate_zaino(&endpoint_b, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect B");
+        let out_b = scan_zaino(
+            &mut store_b,
+            &mut client_b,
+            &t_only_uivk,
+            CliNetwork::Regtest,
+            &endpoint_b,
+            1,
+            tip_b,
+            tip_b,
+            20,
+            10,
+            60,
+            false,
+            false,
+            init_rpcs_b,
+        )
+        .await
+        .expect("transparent-only scan succeeds without GetBlockRange");
+        assert_eq!(state_b.block_range_calls.load(Ordering::Relaxed), 0);
+        assert!(out_b.block_checkpoints.is_empty());
+        assert_eq!(out_b.payments.len(), 1);
+        assert!(
+            store_b
+                .stored_block_hash_at("regtest", tip_b)
+                .unwrap()
+                .is_some(),
+            "tip hash from GetBlock must still be stored"
+        );
+        server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn issue27_prev_hash_wire_shape_and_allow_missing_override() {
+        use tonic_prost::prost::Message;
+        use zcash_client_backend::proto::compact_formats::ChainMetadata;
+        use zcash_primitives::block::{BlockHash, BlockHeaderData};
+
+        // 1. Round-trip realistic Zaino/lightwalletd CompactBlock protobuf wire bytes.
+        let mut prev_raw = synthetic_compact_hash(99);
+        let mut wire_blocks = Vec::new();
+        for h in 100u64..=102 {
+            let hash_raw = synthetic_compact_hash(h);
+            let cb = CompactBlock {
+                height: h,
+                hash: hash_raw.clone(),
+                prev_hash: prev_raw.clone(),
+                time: 1_700_000_000 + (h as u32),
+                header: Vec::new(),
+                vtx: Vec::new(),
+                chain_metadata: Some(ChainMetadata {
+                    sapling_commitment_tree_size: 10 + (h as u32),
+                    orchard_commitment_tree_size: 20 + (h as u32),
+                    ironwood_commitment_tree_size: 30 + (h as u32),
+                }),
+            };
+            let encoded = cb.encode_to_vec();
+            let decoded = CompactBlock::decode(encoded.as_slice()).expect("decode wire block");
+            wire_blocks.push(decoded);
+            prev_raw = hash_raw;
+        }
+        let mut wire_validator = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None)
+            .expect("init wire validator");
+        for blk in &wire_blocks {
+            wire_validator
+                .validate_block(blk)
+                .expect("wire-decoded CompactBlock must pass prev_hash check");
+        }
+        wire_validator.finish().expect("wire chunk complete");
+
+        // Flipping one byte of decoded prev_hash must fail closed.
+        let mut bad_wire_validator = CompactChunkStreamValidator::new(100, 102, 1024 * 1024, None)
+            .expect("init bad wire validator");
+        bad_wire_validator.validate_block(&wire_blocks[0]).unwrap();
+        let mut flipped = wire_blocks[1].clone();
+        flipped.prev_hash[0] ^= 0x01;
+        assert!(matches!(
+            bad_wire_validator.validate_block(&flipped),
+            Err(ScanError::StreamProtocolViolation { ref detail, .. })
+                if detail.contains("broken prev_hash chain at height 101")
+        ));
+
+        // 2. Full header parity check (matching header + hash + prev_hash accepted; tampered rejected).
+        let prev_block_hash = BlockHash([0x33; 32]);
+        let header = BlockHeaderData {
+            version: 4,
+            prev_block: prev_block_hash,
+            merkle_root: [0x11; 32],
+            final_sapling_root: [0x22; 32],
+            time: 1_700_000_500,
+            bits: 0x1f07_ffff,
+            nonce: [0x44; 32],
+            solution: vec![0x55; 4],
+        }
+        .freeze()
+        .expect("freeze block header");
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).expect("write block header");
+        let header_hash_bytes = header.hash().0.to_vec();
+        let cb_with_header = CompactBlock {
+            height: 200,
+            hash: header_hash_bytes.clone(),
+            prev_hash: prev_block_hash.0.to_vec(),
+            header: header_bytes,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::extract_compact_block_hash_hex(&cb_with_header).unwrap(),
+            header.hash().to_string()
+        );
+        assert_eq!(
+            super::extract_compact_block_prev_hash_hex(&cb_with_header, 200, 200).unwrap(),
+            Some(prev_block_hash.to_string())
+        );
+
+        let mut cb_bad_hash = cb_with_header.clone();
+        cb_bad_hash.hash[0] ^= 0xFF;
+        assert!(matches!(
+            super::extract_compact_block_hash_hex(&cb_bad_hash),
+            Err(ScanError::BlockHashMismatch { height: 200, .. })
+        ));
+        let mut cb_bad_prev = cb_with_header;
+        cb_bad_prev.prev_hash[0] ^= 0xFF;
+        assert!(matches!(
+            super::extract_compact_block_prev_hash_hex(&cb_bad_prev, 200, 200),
+            Err(ScanError::StreamProtocolViolation { ref detail, .. })
+                if detail.contains("header prev_hash mismatch at height 200")
+        ));
+
+        // 3. Explicit --allow-missing-prev-hash override behavior.
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+        let state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(5)),
+            omit_prev_hash_at_height: Arc::new(AtomicU64::new(3)),
+            ..Default::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock port");
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_state = state.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(server_state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut store = AuditStore::open_in_memory().expect("open store");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect");
+
+        // Default (false) fails closed on omitted prev_hash at height 3.
+        let err_default = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            10,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect_err("omitted prev_hash must fail closed by default");
+        assert!(matches!(
+            err_default,
+            ScanError::StreamProtocolViolation { ref detail, .. }
+                if detail.contains("missing prev_hash at height 3")
+        ));
+
+        // Explicit override (true) succeeds.
+        let ok_override = super::scan_zaino_with_prev_hash_override(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            10,
+            false,
+            false,
+            0,
+            true,
+        )
+        .await
+        .expect("explicit allow_missing_prev_hash override must succeed");
+        assert_eq!(ok_override.end_height, tip);
+
+        // Override STILL fails closed on malformed prev_hash and present-but-mismatched prev_hash.
+        let mut v_override = CompactChunkStreamValidator::with_allow_missing_prev_hash(
+            100,
+            102,
+            1024 * 1024,
+            None,
+            true,
+        )
+        .unwrap();
+        v_override
+            .validate_block(&synthetic_compact_block(100, 0))
+            .unwrap();
+        let mut bad_len = synthetic_compact_block(101, 0);
+        bad_len.prev_hash = vec![0xAA; 16];
+        assert!(matches!(
+            v_override.validate_block(&bad_len),
+            Err(ScanError::StreamProtocolViolation { ref detail, .. })
+                if detail.contains("malformed prev_hash length 16")
+        ));
+        let mut bad_mismatch = synthetic_compact_block(101, 0);
+        bad_mismatch.prev_hash = synthetic_compact_hash(999);
+        assert!(matches!(
+            v_override.validate_block(&bad_mismatch),
+            Err(ScanError::StreamProtocolViolation { ref detail, .. })
+                if detail.contains("broken prev_hash chain at height 101")
+        ));
+
+        // 4. First-block missing prev_hash fails closed by default and is counted with override.
+        let mut first_missing = synthetic_compact_block(100, 0);
+        first_missing.prev_hash.clear();
+        let mut v_first_default = CompactChunkStreamValidator::new(100, 100, 1024 * 1024, None)
+            .expect("init first-block default validator");
+        assert!(matches!(
+            v_first_default.validate_block(&first_missing),
+            Err(ScanError::StreamProtocolViolation { ref detail, .. })
+                if detail.contains("missing prev_hash at height 100")
+        ));
+        let mut v_first_override = CompactChunkStreamValidator::with_allow_missing_prev_hash(
+            100,
+            100,
+            1024 * 1024,
+            None,
+            true,
+        )
+        .expect("init first-block override validator");
+        v_first_override
+            .validate_block(&first_missing)
+            .expect("first block without prev_hash allowed under override");
+        assert_eq!(v_first_override.missing_prev_hash_blocks(), 1);
+
+        // End-to-end fresh scan with omitted prev_hash on block 1 fails closed by default
+        // and succeeds with allow_missing_prev_hash = true.
+        state.omit_prev_hash_at_height.store(1, Ordering::Relaxed);
+        let mut fresh_store = AuditStore::open_in_memory().expect("open fresh store");
+        let err_first_e2e = scan_zaino(
+            &mut fresh_store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            10,
+            false,
+            false,
+            0,
+        )
+        .await
+        .expect_err("first block missing prev_hash must fail closed by default");
+        assert!(matches!(
+            err_first_e2e,
+            ScanError::StreamProtocolViolation { ref detail, .. }
+                if detail.contains("missing prev_hash at height 1")
+        ));
+        let ok_first_override = super::scan_zaino_with_prev_hash_override(
+            &mut fresh_store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            10,
+            false,
+            false,
+            0,
+            true,
+        )
+        .await
+        .expect("first block missing prev_hash must succeed under explicit override");
+        assert_eq!(ok_first_override.end_height, tip);
 
         server_handle.abort();
     }
