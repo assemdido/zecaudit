@@ -5291,7 +5291,8 @@ pub fn verify_report_json(json_text: &str) -> Result<SignedAuditReport, ReportEr
 }
 
 /// Opens a regular file for reading without blocking on FIFOs/devices (`O_NONBLOCK | O_CLOEXEC`
-/// on Linux/macOS) and verifies `is_file()` both before open and via `fstat` on the opened handle.
+/// is set on Linux and macOS; other Unix targets rely on the pre-open `is_file()` check and
+/// post-open `fstat`, so the swap-to-FIFO-after-check no-hang guarantee is Linux/macOS only).
 pub(crate) fn open_regular_file_read_nonblocking_with_hook<F, E>(
     path: &Path,
     map_io_err: E,

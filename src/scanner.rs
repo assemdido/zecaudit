@@ -132,6 +132,10 @@ pub struct ScanRuntimeOptions {
     #[cfg(test)]
     pub max_taddr_total_bytes_override: Option<u64>,
     #[cfg(test)]
+    pub compact_stream_timeout_override: Option<Duration>,
+    #[cfg(test)]
+    pub taddr_stream_timeout_override: Option<Duration>,
+    #[cfg(test)]
     pub max_taddr_total_payments_override: Option<usize>,
     #[cfg(test)]
     pub retry_backoff_base_ms_override: Option<u64>,
@@ -765,7 +769,7 @@ pub fn format_zat_as_zec(zat: u64) -> String {
     format!("{whole}.{frac:08}")
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct ScanSummaryAccumulator {
     transparent: (usize, u64),
     sapling: (usize, u64),
@@ -2122,6 +2126,13 @@ pub(crate) struct TransparentScanAggregateValidator {
     timeout_secs: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TransparentScanAggregateSnapshot {
+    txs_seen: usize,
+    payments_seen: usize,
+    cumulative_bytes: u64,
+}
+
 impl TransparentScanAggregateValidator {
     #[cfg(test)]
     pub(crate) fn new(max_total_txs: usize, max_total_bytes: u64, timeout_secs: u64) -> Self {
@@ -2183,12 +2194,18 @@ impl TransparentScanAggregateValidator {
         }
     }
 
-    pub(crate) fn payments_seen(&self) -> usize {
-        self.payments_seen
+    pub(crate) fn snapshot(&self) -> TransparentScanAggregateSnapshot {
+        TransparentScanAggregateSnapshot {
+            txs_seen: self.txs_seen,
+            payments_seen: self.payments_seen,
+            cumulative_bytes: self.cumulative_bytes,
+        }
     }
 
-    pub(crate) fn restore_payments_seen(&mut self, saved: usize) {
-        self.payments_seen = saved;
+    pub(crate) fn restore(&mut self, snapshot: TransparentScanAggregateSnapshot) {
+        self.txs_seen = snapshot.txs_seen;
+        self.payments_seen = snapshot.payments_seen;
+        self.cumulative_bytes = snapshot.cumulative_bytes;
     }
 
     pub(crate) fn remaining_time(&self) -> Result<Duration, ScanError> {
@@ -2602,6 +2619,7 @@ async fn stream_and_process_compact_chunk_with_retry(
     grpc_counter: &AtomicU64,
     allow_missing_prev_hash: bool,
     compact_stream_timeout_secs: u64,
+    compact_stream_timeout: Duration,
     max_bytes_override: Option<usize>,
     backoff_base_ms: u64,
 ) -> Result<CompactChunkOutcome, ScanError> {
@@ -2623,10 +2641,19 @@ async fn stream_and_process_compact_chunk_with_retry(
 
     let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
     let msg_timeout = Duration::from_secs(GRPC_STREAM_MESSAGE_TIMEOUT_SECS);
-    let chunk_total_timeout = Duration::from_secs(compact_stream_timeout_secs);
+    // Pin the chunk deadline across all retry attempts so retries cannot multiply total wall time.
+    let chunk_deadline = tokio::time::Instant::now() + compact_stream_timeout;
     let mut backoff_ms = backoff_base_ms;
 
     for attempt in 1..=GRPC_MAX_ATTEMPTS {
+        let remaining_before_open =
+            chunk_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_before_open.is_zero() {
+            return Err(ScanError::GrpcFailed(format!(
+                "GetBlockRange stream: exceeded compact chunk stream deadline of {compact_stream_timeout_secs}s (raise --compact-stream-timeout-secs or lower --chunk-size)"
+            )));
+        }
+        let open_timeout = req_timeout.min(remaining_before_open);
         let range_req = BlockRange {
             start: Some(BlockId {
                 height: chunk_start,
@@ -2639,7 +2666,7 @@ async fn stream_and_process_compact_chunk_with_retry(
             pool_types: Vec::new(),
         };
         grpc_counter.fetch_add(1, Ordering::Relaxed);
-        match tokio::time::timeout(req_timeout, compact_client.get_block_range(range_req)).await {
+        match tokio::time::timeout(open_timeout, compact_client.get_block_range(range_req)).await {
             Ok(Ok(resp)) => {
                 let mut stream = resp.into_inner();
                 let mut validator = CompactChunkStreamValidator::with_allow_missing_prev_hash(
@@ -2650,7 +2677,6 @@ async fn stream_and_process_compact_chunk_with_retry(
                     allow_missing_prev_hash,
                 )?;
                 let mut outcome = CompactChunkOutcome::default();
-                let chunk_deadline = tokio::time::Instant::now() + chunk_total_timeout;
 
                 loop {
                     let remaining =
@@ -2717,13 +2743,27 @@ async fn stream_and_process_compact_chunk_with_retry(
                 }
 
                 // Partial `outcome` is dropped cleanly before retrying the chunk.
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                let remaining =
+                    chunk_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ScanError::GrpcFailed(format!(
+                        "GetBlockRange stream: exceeded compact chunk stream deadline of {compact_stream_timeout_secs}s (raise --compact-stream-timeout-secs or lower --chunk-size)"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms).min(remaining)).await;
                 backoff_ms = backoff_ms.saturating_mul(3);
             }
             Ok(Err(status))
                 if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) =>
             {
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                let remaining =
+                    chunk_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ScanError::GrpcFailed(format!(
+                        "GetBlockRange stream: exceeded compact chunk stream deadline of {compact_stream_timeout_secs}s (raise --compact-stream-timeout-secs or lower --chunk-size)"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms).min(remaining)).await;
                 backoff_ms = backoff_ms.saturating_mul(3);
             }
             Ok(Err(status)) => {
@@ -2732,8 +2772,20 @@ async fn stream_and_process_compact_chunk_with_retry(
                     status.message()
                 )));
             }
+            Err(_) if open_timeout == remaining_before_open => {
+                return Err(ScanError::GrpcFailed(format!(
+                    "GetBlockRange stream: exceeded compact chunk stream deadline of {compact_stream_timeout_secs}s (raise --compact-stream-timeout-secs or lower --chunk-size)"
+                )));
+            }
             Err(_) if attempt < GRPC_MAX_ATTEMPTS => {
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                let remaining =
+                    chunk_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ScanError::GrpcFailed(format!(
+                        "GetBlockRange stream: exceeded compact chunk stream deadline of {compact_stream_timeout_secs}s (raise --compact-stream-timeout-secs or lower --chunk-size)"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms).min(remaining)).await;
                 backoff_ms = backoff_ms.saturating_mul(3);
             }
             Err(_) => {
@@ -2788,12 +2840,22 @@ fn apply_full_transaction_memos(
         u32::try_from(first_height).map_err(|_| ScanError::InvalidBlockHeight(first_height))?;
     let consensus_height = BlockHeight::from_u32(height_u32);
     let branch_id = BranchId::for_height(&network, consensus_height);
-    let full_tx = Transaction::read(&raw_tx.data[..], branch_id).map_err(|err| {
-        ScanError::MalformedRawTransaction {
+    let mut cursor = &raw_tx.data[..];
+    let full_tx = Transaction::read(&mut cursor, branch_id)
+        .and_then(|tx| {
+            if cursor.is_empty() {
+                Ok(tx)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "trailing bytes after raw transaction",
+                ))
+            }
+        })
+        .map_err(|err| ScanError::MalformedRawTransaction {
             block_height: first_height,
             detail: sanitize_decode_error_detail(&err),
-        }
-    })?;
+        })?;
 
     let actual_txid = full_tx.txid();
     if actual_txid != expected_txid {
@@ -2966,6 +3028,10 @@ pub(crate) fn try_prove_malformed_tx_non_payment(
         return false;
     };
     match version {
+        // `TxVersion::read` already consumes both the 4-byte header and, for overwintered
+        // V3/V4/V5/V6 transactions, the 4-byte `nVersionGroupId`. Thus for Sprout/V3/V4
+        // `cursor` already points directly at `LegacyTransparentBundleBytes`, while V5/V6
+        // carry 12 additional header bytes (`nConsensusBranchId`, `nLockTime`, `nExpiryHeight`).
         TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => {}
         TxVersion::V5 | TxVersion::V6 => {
             if cursor.len() < 12 {
@@ -3004,13 +3070,15 @@ async fn stream_and_process_taddr_with_retry(
     use_txids_fallback: &mut bool,
     grpc_counter: &AtomicU64,
     taddr_stream_timeout_secs: u64,
+    taddr_stream_timeout: Duration,
     backoff_base_ms: u64,
 ) -> Result<TaddrAddressScanOutcome, ScanError> {
     let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
     let taddr_msg_timeout = Duration::from_secs(GRPC_STREAM_MESSAGE_TIMEOUT_SECS);
-    let taddr_total_timeout = Duration::from_secs(taddr_stream_timeout_secs);
+    // Pin the per-address deadline across all retry attempts so retries cannot multiply total wall time.
+    let taddr_deadline = tokio::time::Instant::now() + taddr_stream_timeout;
     let mut backoff_ms = backoff_base_ms;
-    let saved_payments_seen = aggregate_validator.payments_seen();
+    let saved_agg = aggregate_validator.snapshot();
 
     let filter = TransparentAddressBlockFilter {
         address: encoded_addr.to_string(),
@@ -3028,14 +3096,23 @@ async fn stream_and_process_taddr_with_retry(
     };
 
     for attempt in 1..=GRPC_MAX_ATTEMPTS {
-        aggregate_validator.restore_payments_seen(saved_payments_seen);
+        aggregate_validator.restore(saved_agg);
         let mut rpc_name = if *use_txids_fallback {
             "GetTaddressTxids"
         } else {
             "GetTaddressTransactions"
         };
 
-        let open_timeout = req_timeout.min(aggregate_validator.remaining_time()?);
+        let addr_remaining_before_open =
+            taddr_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if addr_remaining_before_open.is_zero() {
+            return Err(ScanError::GrpcFailed(format!(
+                "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+            )));
+        }
+        let open_timeout = req_timeout
+            .min(addr_remaining_before_open)
+            .min(aggregate_validator.remaining_time()?);
         grpc_counter.fetch_add(1, Ordering::Relaxed);
         let open_res = if *use_txids_fallback {
             tokio::time::timeout(open_timeout, client.get_taddress_txids(filter.clone())).await
@@ -3052,7 +3129,16 @@ async fn stream_and_process_taddr_with_retry(
             Ok(Err(status)) if !*use_txids_fallback && status.code() == Code::Unimplemented => {
                 *use_txids_fallback = true;
                 rpc_name = "GetTaddressTxids";
-                let fallback_timeout = req_timeout.min(aggregate_validator.remaining_time()?);
+                let fb_addr_remaining =
+                    taddr_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if fb_addr_remaining.is_zero() {
+                    return Err(ScanError::GrpcFailed(format!(
+                        "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+                    )));
+                }
+                let fallback_timeout = req_timeout
+                    .min(fb_addr_remaining)
+                    .min(aggregate_validator.remaining_time()?);
                 grpc_counter.fetch_add(1, Ordering::Relaxed);
                 match tokio::time::timeout(
                     fallback_timeout,
@@ -3065,7 +3151,15 @@ async fn stream_and_process_taddr_with_retry(
                         if attempt < GRPC_MAX_ATTEMPTS
                             && is_transient_grpc_code(fb_status.code()) =>
                     {
+                        let rem =
+                            taddr_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            return Err(ScanError::GrpcFailed(format!(
+                                "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+                            )));
+                        }
                         let wait = Duration::from_millis(backoff_ms)
+                            .min(rem)
                             .min(aggregate_validator.remaining_time()?);
                         tokio::time::sleep(wait).await;
                         backoff_ms = backoff_ms.saturating_mul(3);
@@ -3079,8 +3173,21 @@ async fn stream_and_process_taddr_with_retry(
                     }
                     Err(_) => {
                         aggregate_validator.remaining_time()?;
+                        if fallback_timeout == fb_addr_remaining {
+                            return Err(ScanError::GrpcFailed(format!(
+                                "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+                            )));
+                        }
                         if attempt < GRPC_MAX_ATTEMPTS {
+                            let rem = taddr_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                return Err(ScanError::GrpcFailed(format!(
+                                    "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+                                )));
+                            }
                             let wait = Duration::from_millis(backoff_ms)
+                                .min(rem)
                                 .min(aggregate_validator.remaining_time()?);
                             tokio::time::sleep(wait).await;
                             backoff_ms = backoff_ms.saturating_mul(3);
@@ -3095,8 +3202,15 @@ async fn stream_and_process_taddr_with_retry(
             Ok(Err(status))
                 if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) =>
             {
-                let wait =
-                    Duration::from_millis(backoff_ms).min(aggregate_validator.remaining_time()?);
+                let rem = taddr_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(ScanError::GrpcFailed(format!(
+                        "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+                    )));
+                }
+                let wait = Duration::from_millis(backoff_ms)
+                    .min(rem)
+                    .min(aggregate_validator.remaining_time()?);
                 tokio::time::sleep(wait).await;
                 backoff_ms = backoff_ms.saturating_mul(3);
                 continue;
@@ -3109,8 +3223,20 @@ async fn stream_and_process_taddr_with_retry(
             }
             Err(_) => {
                 aggregate_validator.remaining_time()?;
+                if open_timeout == addr_remaining_before_open {
+                    return Err(ScanError::GrpcFailed(format!(
+                        "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+                    )));
+                }
                 if attempt < GRPC_MAX_ATTEMPTS {
+                    let rem = taddr_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(ScanError::GrpcFailed(format!(
+                            "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+                        )));
+                    }
                     let wait = Duration::from_millis(backoff_ms)
+                        .min(rem)
                         .min(aggregate_validator.remaining_time()?);
                     tokio::time::sleep(wait).await;
                     backoff_ms = backoff_ms.saturating_mul(3);
@@ -3126,14 +3252,21 @@ async fn stream_and_process_taddr_with_retry(
             MAX_TADDR_STREAM_TXS_PER_ADDRESS,
             MAX_TADDR_STREAM_BYTES_PER_ADDRESS,
         );
-        let taddr_deadline = tokio::time::Instant::now() + taddr_total_timeout;
         let mut outcome = TaddrAddressScanOutcome::default();
+        let mut first_invalid_height: Option<u64> = None;
         let mut invalid_height_count = 0u64;
         let retry_stream;
 
         loop {
             let remaining = taddr_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                if let Some(first_h) = first_invalid_height {
+                    return Err(ScanError::InvalidTransparentHeight {
+                        height: first_h,
+                        end_height: chunk_end,
+                        invalid_height_count,
+                    });
+                }
                 return Err(ScanError::GrpcFailed(format!(
                     "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
                 )));
@@ -3143,6 +3276,13 @@ async fn stream_and_process_taddr_with_retry(
             let next_msg = match tokio::time::timeout(step_timeout, tx_stream.message()).await {
                 Ok(Ok(msg)) => msg,
                 Ok(Err(status)) => {
+                    if let Some(first_h) = first_invalid_height {
+                        return Err(ScanError::InvalidTransparentHeight {
+                            height: first_h,
+                            end_height: chunk_end,
+                            invalid_height_count,
+                        });
+                    }
                     if attempt < GRPC_MAX_ATTEMPTS && is_transient_grpc_code(status.code()) {
                         retry_stream = true;
                         break;
@@ -3153,6 +3293,13 @@ async fn stream_and_process_taddr_with_retry(
                     )));
                 }
                 Err(_) => {
+                    if let Some(first_h) = first_invalid_height {
+                        return Err(ScanError::InvalidTransparentHeight {
+                            height: first_h,
+                            end_height: chunk_end,
+                            invalid_height_count,
+                        });
+                    }
                     aggregate_validator.remaining_time()?;
                     if step_timeout == remaining {
                         return Err(ScanError::GrpcFailed(format!(
@@ -3169,6 +3316,13 @@ async fn stream_and_process_taddr_with_retry(
                 }
             };
             let Some(raw_tx) = next_msg else {
+                if let Some(first_h) = first_invalid_height {
+                    return Err(ScanError::InvalidTransparentHeight {
+                        height: first_h,
+                        end_height: chunk_end,
+                        invalid_height_count,
+                    });
+                }
                 return Ok(outcome);
             };
 
@@ -3177,14 +3331,19 @@ async fn stream_and_process_taddr_with_retry(
             aggregate_validator.validate_tx(&raw_tx)?;
 
             if raw_tx.height == 0 || raw_tx.height == u64::MAX || raw_tx.height > chunk_end {
+                if first_invalid_height.is_none() {
+                    first_invalid_height = Some(raw_tx.height);
+                }
                 invalid_height_count = invalid_height_count
                     .checked_add(1)
                     .ok_or(ScanError::AmountOverflow)?;
-                return Err(ScanError::InvalidTransparentHeight {
-                    height: raw_tx.height,
-                    end_height: chunk_end,
-                    invalid_height_count,
-                });
+                continue;
+            }
+
+            if first_invalid_height.is_some() {
+                // Once an invalid height has been seen, keep draining only to count further
+                // invalid heights under the bounded stream limits without decoding or recording.
+                continue;
             }
 
             // Decode and verify that this transaction actually pays to the queried address
@@ -3299,7 +3458,15 @@ async fn stream_and_process_taddr_with_retry(
         }
 
         if retry_stream {
-            let wait = Duration::from_millis(backoff_ms).min(aggregate_validator.remaining_time()?);
+            let rem = taddr_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(ScanError::GrpcFailed(format!(
+                    "{rpc_name} stream: exceeded per-address transparent stream deadline of {taddr_stream_timeout_secs}s (raise --taddr-stream-timeout-secs)"
+                )));
+            }
+            let wait = Duration::from_millis(backoff_ms)
+                .min(rem)
+                .min(aggregate_validator.remaining_time()?);
             tokio::time::sleep(wait).await;
             backoff_ms = backoff_ms.saturating_mul(3);
             continue;
@@ -3549,8 +3716,22 @@ pub async fn scan_zaino_with_options(
     let mut use_txids_fallback = false;
     let mut max_transparent_addresses_scanned = 0u32;
 
+    #[cfg(test)]
+    let compact_stream_timeout = options
+        .compact_stream_timeout_override
+        .unwrap_or_else(|| Duration::from_secs(options.deadlines.compact_stream_timeout_secs));
+    #[cfg(not(test))]
+    let compact_stream_timeout = Duration::from_secs(options.deadlines.compact_stream_timeout_secs);
+
+    #[cfg(test)]
+    let taddr_stream_timeout = options
+        .taddr_stream_timeout_override
+        .unwrap_or_else(|| Duration::from_secs(options.deadlines.taddr_stream_timeout_secs));
+    #[cfg(not(test))]
+    let taddr_stream_timeout = Duration::from_secs(options.deadlines.taddr_stream_timeout_secs);
+
     let mut summary_acc = ScanSummaryAccumulator::default();
-    let mut all_checkpoints: Vec<(u64, String)> = Vec::new();
+    let mut last_checkpoint: Option<(u64, String)> = None;
     let mut total_newly_inserted = 0usize;
     let mut total_already_recorded = 0usize;
     let mut total_missing_prev_hash_blocks = 0u64;
@@ -3594,6 +3775,7 @@ pub async fn scan_zaino_with_options(
                     &grpc_counter,
                     options.allow_missing_prev_hash,
                     options.deadlines.compact_stream_timeout_secs,
+                    compact_stream_timeout,
                     compact_byte_budget_override,
                     backoff_base_ms,
                 )
@@ -3706,6 +3888,7 @@ pub async fn scan_zaino_with_options(
                         &mut use_txids_fallback,
                         &grpc_counter,
                         options.deadlines.taddr_stream_timeout_secs,
+                        taddr_stream_timeout,
                         backoff_base_ms,
                     )
                     .await?;
@@ -3742,14 +3925,13 @@ pub async fn scan_zaino_with_options(
                 max_transparent_addresses_scanned.max(chunk_taddrs_scanned);
         }
 
-        if chunk_quarantined_txs > 0 {
-            total_quarantined_transparent_txs = total_quarantined_transparent_txs
+        let next_total_quarantined_transparent_txs = if chunk_quarantined_txs > 0 {
+            total_quarantined_transparent_txs
                 .checked_add(chunk_quarantined_txs)
-                .ok_or(ScanError::AmountOverflow)?;
-            eprintln!(
-                "warning: quarantined {chunk_quarantined_txs} malformed non-paying transparent transaction(s) in chunk {chunk_start}..={chunk_end}; transparent scan is marked incomplete and quarantined entries did not count as gap-limit activity"
-            );
-        }
+                .ok_or(ScanError::AmountOverflow)?
+        } else {
+            total_quarantined_transparent_txs
+        };
 
         let is_final_chunk = chunk_end == end_height;
         let expected_chunk_end_hash = if is_final_chunk {
@@ -3780,6 +3962,27 @@ pub async fn scan_zaino_with_options(
             is_final_chunk,
         );
 
+        // Pre-validate summary and aggregate counter arithmetic BEFORE committing this chunk
+        // so an overflow fails closed without leaving an uncommitted-failure over committed state.
+        let mut next_summary_acc = summary_acc.clone();
+        for payment in &chunk_payments {
+            next_summary_acc.record_payment(payment)?;
+        }
+        let _ = next_summary_acc.clone().finish()?;
+        let next_total_missing_prev_hash_blocks = total_missing_prev_hash_blocks
+            .checked_add(chunk_missing_prev_hash_blocks)
+            .ok_or_else(|| ScanError::StreamProtocolViolation {
+                chunk_start,
+                chunk_end,
+                detail: "missing_prev_hash_blocks counter overflow".to_string(),
+            })?;
+
+        if chunk_quarantined_txs > 0 {
+            eprintln!(
+                "warning: quarantined {chunk_quarantined_txs} malformed non-paying transparent transaction(s) in chunk {chunk_start}..={chunk_end}; transparent scan is marked incomplete and quarantined entries did not count as gap-limit activity (note: SQLite records full height coverage for this chunk and signed audit reports do not record transparent incompleteness)"
+            );
+        }
+
         // Atomically commit this chunk's payments, checkpoints, and high-water mark to SQLite.
         // Only advances `max_used_transparent_index` for activity inside committed chunks.
         let chunk_counts = store.record_scan_run_with_prev_hash_state(
@@ -3804,19 +4007,15 @@ pub async fn scan_zaino_with_options(
         total_already_recorded = total_already_recorded
             .checked_add(chunk_counts.already_recorded)
             .ok_or(ScanError::AmountOverflow)?;
-        total_missing_prev_hash_blocks = total_missing_prev_hash_blocks
-            .checked_add(chunk_missing_prev_hash_blocks)
-            .ok_or_else(|| ScanError::StreamProtocolViolation {
-                chunk_start,
-                chunk_end,
-                detail: "missing_prev_hash_blocks counter overflow".to_string(),
-            })?;
+        total_missing_prev_hash_blocks = next_total_missing_prev_hash_blocks;
+        total_quarantined_transparent_txs = next_total_quarantined_transparent_txs;
+        summary_acc = next_summary_acc;
 
-        for payment in &chunk_payments {
-            summary_acc.record_payment(payment)?;
-        }
         // `chunk_payments` and `chunk_seen_outputs` drop immediately after commit.
-        all_checkpoints.extend(chunk_checkpoints);
+        // Retain only the last committed checkpoint in memory (O(1)).
+        if let Some(last) = chunk_checkpoints.into_iter().last() {
+            last_checkpoint = Some(last);
+        }
         committed_max_used_tidx = chunk_max_used_tidx;
 
         active_pending_rollback_height = next_pending_rollback_height;
@@ -3853,7 +4052,7 @@ pub async fn scan_zaino_with_options(
         reorg_detected,
         reorg_rollback_height,
         summary,
-        block_checkpoints: all_checkpoints,
+        block_checkpoints: last_checkpoint.into_iter().collect(),
         max_used_transparent_index: committed_max_used_tidx,
     })
 }
@@ -5046,10 +5245,17 @@ mod tests {
 
         assert_eq!(state.block_range_calls.load(Ordering::Relaxed), 2);
         assert_eq!(store.scan_run_count().unwrap(), 1);
-        // Checkpoints must contain each height 1..=5 exactly once (no leftovers from aborted attempt 1).
+        // Checkpoints must all be persisted in SQLite for heights 1..=5, while ScanOutput
+        // retains only the last committed checkpoint in memory (O(1)).
+        for h in 1..=5 {
+            assert!(
+                store.stored_block_hash_at("regtest", h).unwrap().is_some(),
+                "expected persisted checkpoint in SQLite at height {h}"
+            );
+        }
         let checkpoint_heights: Vec<u64> =
             output.block_checkpoints.iter().map(|(h, _)| *h).collect();
-        assert_eq!(checkpoint_heights, vec![1, 2, 3, 4, 5]);
+        assert_eq!(checkpoint_heights, vec![5]);
 
         // Now verify a non-transient protocol violation (Mode 2: excess block) fails on attempt 1 with ZERO retries.
         state.block_range_calls.store(0, Ordering::Relaxed);
@@ -7475,6 +7681,8 @@ mod tests {
         attempt_counters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
         corrupt_chunk_block_bytes: usize,
         fork_from_height: u64,
+        block_range_delay_ms: u64,
+        taddr_delay_ms: u64,
     }
 
     impl ScriptedTaddrMock {
@@ -7488,6 +7696,8 @@ mod tests {
                 attempt_counters: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 corrupt_chunk_block_bytes: 0,
                 fork_from_height: u64::MAX,
+                block_range_delay_ms: 0,
+                taddr_delay_ms: 0,
             }
         }
 
@@ -7582,6 +7792,12 @@ mod tests {
             let start = range.start.map_or(1, |b| b.height);
             let end = range.end.map_or(start, |b| b.height);
             Box::pin(async move {
+                if state.block_range_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        state.block_range_delay_ms,
+                    ))
+                    .await;
+                }
                 let mut blocks = Vec::new();
                 for h in start..=end {
                     let mut b = CompactBlock {
@@ -7635,6 +7851,10 @@ mod tests {
                 .map_or(u64::MAX, |b| b.height);
             Box::pin(async move {
                 state.get_taddr_txs_calls.fetch_add(1, Ordering::Relaxed);
+                if state.taddr_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(state.taddr_delay_ms))
+                        .await;
+                }
                 if state.use_txids_fallback {
                     return Err(Status::unimplemented(
                         "GetTaddressTransactions unimplemented",
@@ -7994,6 +8214,37 @@ mod tests {
         assert!(!err_oob.to_string().contains("Valid grant memo"));
         assert!(!err_bad.to_string().contains("Valid grant memo"));
 
+        // 6d. Trailing unconsumed bytes after a valid full transaction fail closed.
+        let mut trailing_bytes = tx_bytes.clone();
+        trailing_bytes.extend_from_slice(&[0xDE, 0xAD]);
+        let mut trailing_payments = vec![make_payment(123_456, txid_str.clone(), 0)];
+        let raw_trailing = RawTransaction {
+            data: trailing_bytes,
+            height: 50,
+        };
+        let err_trailing = apply_full_transaction_memos(
+            raw_txid,
+            &raw_trailing,
+            CliNetwork::Regtest,
+            prepared_sapling.as_ref(),
+            None,
+            &[super::MemoTarget {
+                payment_idx: 0,
+                expected_recipient_bytes: Some(recipient0),
+            }],
+            &mut trailing_payments,
+        )
+        .expect_err("trailing bytes after full tx in memo path must fail closed");
+        assert!(matches!(
+            err_trailing,
+            ScanError::MalformedRawTransaction {
+                block_height: 50,
+                ..
+            }
+        ));
+        assert_eq!(trailing_payments[0].memo_status, MemoStatus::NotFetched);
+        assert!(!err_trailing.to_string().contains("Valid grant memo"));
+
         // 7. MemoStatus set remains frozen (5 variants).
         assert_eq!(
             [
@@ -8085,6 +8336,71 @@ mod tests {
             assert_eq!(store.donation_count().unwrap(), 0);
             server.abort();
         }
+
+        // Multiple invalid heights in a single stream are all counted before failing closed.
+        let mut multi_scripts = HashMap::new();
+        multi_scripts.insert(
+            addr0,
+            vec![vec![
+                Ok(RawTransaction {
+                    data: valid_tx.clone(),
+                    height: 10,
+                }),
+                Ok(RawTransaction {
+                    data: valid_tx.clone(),
+                    height: 0,
+                }),
+                Ok(RawTransaction {
+                    data: valid_tx.clone(),
+                    height: u64::MAX,
+                }),
+                Ok(RawTransaction {
+                    data: valid_tx,
+                    height: 41,
+                }),
+            ]],
+        );
+        let mut mock = ScriptedTaddrMock::new(40);
+        mock.scripts = Arc::new(multi_scripts);
+        let (endpoint, server) = spawn_scripted_mock(mock).await;
+        let mut store = AuditStore::open_in_memory().expect("open store");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect");
+        let err = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            20,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect_err("multiple invalid heights must fail closed with total count");
+        assert!(
+            matches!(
+                err,
+                ScanError::InvalidTransparentHeight {
+                    height: 0,
+                    invalid_height_count: 3,
+                    ..
+                }
+            ),
+            "expected invalid_height_count=3, got {err}"
+        );
+        assert!(err.to_string().contains("invalid_transparent_heights=3"));
+        assert_eq!(store.scan_run_count().unwrap(), 0);
+        assert_eq!(store.donation_count().unwrap(), 0);
+        server.abort();
     }
 
     #[tokio::test]
@@ -8708,5 +9024,304 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn issue8_issue19_retry_does_not_double_count_aggregate_tx_byte_budget() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode example UIVK");
+        let derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 5)
+            .expect("derive transparent batch");
+        let addr0 = derived[0].encoded.clone();
+        let tx_bytes = build_taddr_payment_tx_bytes(&addr0, 50_000, 10);
+        let tx_len = tx_bytes.len() as u64;
+
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            addr0,
+            vec![
+                vec![
+                    Ok(RawTransaction {
+                        data: tx_bytes.clone(),
+                        height: 10,
+                    }),
+                    Err(Status::unavailable("transient mid-stream drop")),
+                ],
+                vec![Ok(RawTransaction {
+                    data: tx_bytes,
+                    height: 10,
+                })],
+            ],
+        );
+        let mut mock = ScriptedTaddrMock::new(20);
+        mock.scripts = Arc::new(scripts);
+        let (endpoint, server) = spawn_scripted_mock(mock).await;
+        let mut store = AuditStore::open_in_memory().expect("open store");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect");
+
+        // Tight aggregate budget equal to EXACTLY 1 tx and its exact byte length:
+        // attempt 1 consumes the budget and fails transiently; attempt 2 must succeed
+        // because all three counters are restored on retry.
+        let out = super::scan_zaino_with_options(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            20,
+            false,
+            false,
+            init_rpcs,
+            super::ScanRuntimeOptions {
+                max_taddr_total_txs_override: Some(1),
+                max_taddr_total_bytes_override: Some(tx_len),
+                max_taddr_total_payments_override: Some(1),
+                retry_backoff_base_ms_override: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("retry must restore txs/bytes/payments counters and succeed");
+        assert_eq!(out.summary.transparent.count, 1);
+        assert_eq!(store.donation_count().unwrap(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn issue8_malformed_v4_tx_quarantine_and_fail_closed() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode example UIVK");
+        let derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 25)
+            .expect("derive transparent batch");
+        let addr0 = derived[0].encoded.clone();
+        let other_addr = derived[24].encoded.clone();
+
+        // Build a malformed overwintered V4 Sapling transaction with a valid transparent vout
+        // and truncated trailing Sapling section so both Transaction::read and TransactionBytes::read
+        // fail and try_prove_malformed_tx_non_payment exercises its V4 fallback branch.
+        let build_malformed_v4 = |encoded_recipient: &str| -> Vec<u8> {
+            let v5 = build_taddr_payment_tx_bytes(encoded_recipient, 50_000, 10);
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&0x8000_0004u32.to_le_bytes()); // header (V4 overwintered)
+            raw.extend_from_slice(&0x892F_2085u32.to_le_bytes()); // Sapling nVersionGroupId
+            // Strip the 20-byte V5 header and 3 trailing empty shielded bundle count bytes.
+            raw.extend_from_slice(&v5[20..v5.len() - 3]); // vin + vout
+            raw.extend_from_slice(&0u32.to_le_bytes()); // lock_time
+            raw.extend_from_slice(&0u32.to_le_bytes()); // expiry_height
+            raw.extend_from_slice(&0i64.to_le_bytes()); // valueBalance
+            raw.push(0xFF); // invalid/truncated Sapling spend count
+            raw
+        };
+
+        // 1. Non-paying malformed V4 tx must be quarantined without advancing gap state.
+        let non_paying_v4 = build_malformed_v4(&other_addr);
+        let mut scripts_ok = HashMap::new();
+        scripts_ok.insert(
+            addr0.clone(),
+            vec![vec![Ok(RawTransaction {
+                data: non_paying_v4,
+                height: 10,
+            })]],
+        );
+        let mut mock_ok = ScriptedTaddrMock::new(20);
+        mock_ok.scripts = Arc::new(scripts_ok);
+        let (ep1, s1) = spawn_scripted_mock(mock_ok).await;
+        let mut store1 = AuditStore::open_in_memory().expect("open store1");
+        let (mut c1, tip1, init1) = connect_and_validate_zaino(&ep1, CliNetwork::Regtest, 1, false)
+            .await
+            .expect("connect1");
+        let out = scan_zaino(
+            &mut store1,
+            &mut c1,
+            &uivk,
+            CliNetwork::Regtest,
+            &ep1,
+            1,
+            tip1,
+            tip1,
+            20,
+            10,
+            20,
+            false,
+            false,
+            init1,
+        )
+        .await
+        .expect("non-paying malformed V4 tx must be quarantined");
+        assert_eq!(out.summary.quarantined_transparent_txs, 1);
+        assert!(out.summary.transparent_stream_incomplete);
+        assert_eq!(out.max_used_transparent_index, None);
+        s1.abort();
+
+        // 2. Paying malformed V4 tx must fail closed.
+        let paying_v4 = build_malformed_v4(&addr0);
+        let mut scripts_bad = HashMap::new();
+        scripts_bad.insert(
+            addr0,
+            vec![vec![Ok(RawTransaction {
+                data: paying_v4,
+                height: 10,
+            })]],
+        );
+        let mut mock_bad = ScriptedTaddrMock::new(20);
+        mock_bad.scripts = Arc::new(scripts_bad);
+        let (ep2, s2) = spawn_scripted_mock(mock_bad).await;
+        let mut store2 = AuditStore::open_in_memory().expect("open store2");
+        let (mut c2, tip2, init2) = connect_and_validate_zaino(&ep2, CliNetwork::Regtest, 1, false)
+            .await
+            .expect("connect2");
+        let err = scan_zaino(
+            &mut store2,
+            &mut c2,
+            &uivk,
+            CliNetwork::Regtest,
+            &ep2,
+            1,
+            tip2,
+            tip2,
+            20,
+            10,
+            20,
+            false,
+            false,
+            init2,
+        )
+        .await
+        .expect_err("paying malformed V4 tx must fail closed");
+        assert!(matches!(
+            err,
+            ScanError::MalformedRawTransaction {
+                block_height: 10,
+                ..
+            }
+        ));
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn issue22_compact_and_taddr_stream_deadlines_fire_and_name_flags() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode example UIVK");
+
+        // 1. Compact chunk stream deadline fires and names --compact-stream-timeout-secs.
+        let mut mock_compact = ScriptedTaddrMock::new(5);
+        mock_compact.block_range_delay_ms = 200;
+        let (ep1, s1) = spawn_scripted_mock(mock_compact).await;
+        let mut store1 = AuditStore::open_in_memory().expect("open store1");
+        let (mut c1, tip1, init1) = connect_and_validate_zaino(&ep1, CliNetwork::Regtest, 1, false)
+            .await
+            .expect("connect1");
+        let t0 = Instant::now();
+        let err1 = super::scan_zaino_with_options(
+            &mut store1,
+            &mut c1,
+            &uivk,
+            CliNetwork::Regtest,
+            &ep1,
+            1,
+            tip1,
+            tip1,
+            20,
+            10,
+            5,
+            false,
+            false,
+            init1,
+            super::ScanRuntimeOptions {
+                compact_stream_timeout_override: Some(std::time::Duration::from_millis(40)),
+                retry_backoff_base_ms_override: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("compact stream deadline must fire");
+        assert!(
+            err1.to_string().contains("--compact-stream-timeout-secs"),
+            "unexpected compact deadline error: {err1}"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(180),
+            "compact deadline must not retry 3x: elapsed={:?}",
+            t0.elapsed()
+        );
+        s1.abort();
+
+        // 2. Per-address transparent stream deadline fires and names --taddr-stream-timeout-secs.
+        let mut mock_taddr = ScriptedTaddrMock::new(5);
+        mock_taddr.taddr_delay_ms = 200;
+        let (ep2, s2) = spawn_scripted_mock(mock_taddr).await;
+        let mut store2 = AuditStore::open_in_memory().expect("open store2");
+        let (mut c2, tip2, init2) = connect_and_validate_zaino(&ep2, CliNetwork::Regtest, 1, false)
+            .await
+            .expect("connect2");
+        let t1 = Instant::now();
+        let err2 = super::scan_zaino_with_options(
+            &mut store2,
+            &mut c2,
+            &uivk,
+            CliNetwork::Regtest,
+            &ep2,
+            1,
+            tip2,
+            tip2,
+            20,
+            10,
+            5,
+            false,
+            false,
+            init2,
+            super::ScanRuntimeOptions {
+                taddr_stream_timeout_override: Some(std::time::Duration::from_millis(40)),
+                retry_backoff_base_ms_override: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("taddr stream deadline must fire");
+        assert!(
+            err2.to_string().contains("--taddr-stream-timeout-secs"),
+            "unexpected taddr deadline error: {err2}"
+        );
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(180),
+            "taddr deadline must not retry 3x: elapsed={:?}",
+            t1.elapsed()
+        );
+        s2.abort();
+    }
+
+    #[test]
+    fn issue26_summary_overflow_fails_closed() {
+        let mut acc = super::ScanSummaryAccumulator::default();
+        let p1 = DetectedPayment {
+            network: "regtest",
+            txid: "aa".repeat(32),
+            pool: DetectedPool::Transparent,
+            output_index: 0,
+            amount_zat: u64::MAX,
+            block_height: 10,
+            detected: true,
+            sender_identified: false,
+            classification: super::CLASSIFICATION_UNVERIFIABLE,
+            limitations: "synthetic",
+            memo_status: MemoStatus::NotApplicable,
+            memo_text: None,
+        };
+        let p2 = DetectedPayment {
+            amount_zat: 1,
+            pool: DetectedPool::Sapling,
+            ..p1.clone()
+        };
+        acc.record_payment(&p1).expect("first fits in bucket");
+        acc.record_payment(&p2).expect("second fits in its bucket");
+        assert!(matches!(acc.finish(), Err(ScanError::AmountOverflow)));
     }
 }

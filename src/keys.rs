@@ -161,8 +161,9 @@ pub fn decode_uivk_str(
         .map_err(|_| KeyError::InvalidKeyMaterial)
 }
 
-/// Opens `path` for reading without blocking on FIFOs/devices (`O_NONBLOCK | O_CLOEXEC` on
-/// Linux/macOS) and validates `is_file()` both before open and via `fstat` on the opened handle.
+/// Opens `path` for reading without blocking on FIFOs/devices (`O_NONBLOCK | O_CLOEXEC` is set on
+/// Linux and macOS; other Unix targets rely on the pre-open `is_file()` check and post-open
+/// `fstat`, so the swap-to-FIFO-after-check no-hang guarantee is Linux/macOS only).
 pub(crate) fn open_regular_file_read_nonblocking_with_hook<F>(
     path: &Path,
     before_open: F,
