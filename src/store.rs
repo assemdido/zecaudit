@@ -9,8 +9,38 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus, PaymentClassification};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 5;
+pub const CURRENT_SCHEMA_VERSION: i32 = 6;
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScannedPools {
+    pub transparent: bool,
+    pub sapling: bool,
+    pub orchard: bool,
+    pub ironwood: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredPoolCoverageStatus {
+    Scanned,
+    Partial,
+    NotScanned,
+    NotRecorded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPoolCoverageEntry {
+    pub status: StoredPoolCoverageStatus,
+    pub scanned_ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPoolCoverage {
+    pub transparent: StoredPoolCoverageEntry,
+    pub sapling: StoredPoolCoverageEntry,
+    pub orchard: StoredPoolCoverageEntry,
+    pub ironwood: StoredPoolCoverageEntry,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistCounts {
@@ -198,6 +228,7 @@ pub struct ReportSnapshot {
     pub network_state: NetworkState,
     pub end_block_hash: String,
     pub missing_prev_hash_override: Option<StoredPrevHashOverrideSummary>,
+    pub pool_coverage: StoredPoolCoverage,
 }
 
 #[derive(Debug)]
@@ -1082,7 +1113,7 @@ impl AuditStore {
     /// (`SQLITE_OPEN_READ_ONLY`) without automatic `immutable=1` fallback.
     #[cfg(test)]
     pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
-        Self::open_read_only_inner(path, false, DEFAULT_BUSY_TIMEOUT_MS)
+        Self::open_read_only_inner(path, false, DEFAULT_BUSY_TIMEOUT_MS, None)
     }
 
     /// Opens an existing local SQLite audit database in read-only mode (`SQLITE_OPEN_READ_ONLY`),
@@ -1093,7 +1124,13 @@ impl AuditStore {
         path: &Path,
         allow_immutable_fallback: bool,
     ) -> Result<Self, StoreError> {
-        Self::open_read_only_inner(path, allow_immutable_fallback, DEFAULT_BUSY_TIMEOUT_MS)
+        Self::open_read_only_inner(
+            path,
+            allow_immutable_fallback,
+            DEFAULT_BUSY_TIMEOUT_MS,
+            #[cfg(test)]
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -1102,13 +1139,28 @@ impl AuditStore {
         allow_immutable_fallback: bool,
         busy_timeout_ms: u64,
     ) -> Result<Self, StoreError> {
-        Self::open_read_only_inner(path, allow_immutable_fallback, busy_timeout_ms)
+        Self::open_read_only_inner(path, allow_immutable_fallback, busy_timeout_ms, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_read_only_with_injected_probe_error(
+        path: &Path,
+        allow_immutable_fallback: bool,
+        forced_probe_error: Option<rusqlite::Error>,
+    ) -> Result<Self, StoreError> {
+        Self::open_read_only_inner(
+            path,
+            allow_immutable_fallback,
+            DEFAULT_BUSY_TIMEOUT_MS,
+            forced_probe_error,
+        )
     }
 
     fn open_read_only_inner(
         path: &Path,
         allow_immutable_fallback: bool,
         busy_timeout_ms: u64,
+        #[cfg(test)] forced_probe_error: Option<rusqlite::Error>,
     ) -> Result<Self, StoreError> {
         reject_db_and_sidecar_symlinks(path)?;
 
@@ -1149,9 +1201,24 @@ impl AuditStore {
         let conn = match Connection::open_with_flags(path, flags) {
             Ok(c) => {
                 c.busy_timeout(timeout)?;
-                match c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
-                    r.get::<_, i64>(0)
-                }) {
+                let probe_res = {
+                    #[cfg(test)]
+                    {
+                        match forced_probe_error {
+                            Some(err) => Err(err),
+                            None => c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+                                r.get::<_, i64>(0)
+                            }),
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                    }
+                };
+                match probe_res {
                     Ok(_) => c,
                     Err(err) if is_busy_or_locked(&err) => {
                         return Err(StoreError::Sqlite(err));
@@ -1335,9 +1402,7 @@ impl AuditStore {
         )
     }
 
-    /// Persists a scan chunk atomically along with its anchor checkpoints, optional transparent
-    /// high-water index, `next_pending_rollback_height`, and optional `--allow-missing-prev-hash`
-    /// override state (`None` stores SQL `NULL` meaning "not recorded", e.g., legacy simulation).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_scan_run_with_prev_hash_state(
         &mut self,
@@ -1353,6 +1418,51 @@ impl AuditStore {
         next_pending_rollback_height: Option<u64>,
         prev_hash_override: Option<(bool, u64)>,
     ) -> Result<PersistCounts, StoreError> {
+        self.record_scan_run_full(
+            network,
+            endpoint,
+            start_height,
+            end_height,
+            end_block_hash,
+            transparent_gap_limit,
+            payments,
+            block_checkpoints,
+            max_used_transparent_index,
+            next_pending_rollback_height,
+            prev_hash_override,
+            None,
+        )
+    }
+
+    /// Persists a scan chunk atomically along with its anchor checkpoints, optional transparent
+    /// high-water index, `next_pending_rollback_height`, optional `--allow-missing-prev-hash`
+    /// override state, and optional per-pool scan presence (`None` stores SQL `NULL` meaning
+    /// "not recorded", e.g., legacy simulation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scan_run_full(
+        &mut self,
+        network: &str,
+        endpoint: &str,
+        start_height: u64,
+        end_height: u64,
+        end_block_hash: &str,
+        transparent_gap_limit: u32,
+        payments: &[DetectedPayment],
+        block_checkpoints: &[(u64, String)],
+        max_used_transparent_index: Option<u32>,
+        next_pending_rollback_height: Option<u64>,
+        prev_hash_override: Option<(bool, u64)>,
+        scanned_pools: Option<ScannedPools>,
+    ) -> Result<PersistCounts, StoreError> {
+        let (st_col, ss_col, so_col, si_col) = match scanned_pools {
+            Some(p) => (
+                Some(i64::from(p.transparent)),
+                Some(i64::from(p.sapling)),
+                Some(i64::from(p.orchard)),
+                Some(i64::from(p.ironwood)),
+            ),
+            None => (None, None, None, None),
+        };
         let (allow_missing_col, missing_blocks_col) = match prev_hash_override {
             Some((used, missing_blocks)) => {
                 if !used && missing_blocks > 0 {
@@ -1458,8 +1568,12 @@ impl AuditStore {
                 already_recorded,
                 scanned_at_unix,
                 allow_missing_prev_hash,
-                missing_prev_hash_blocks
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9, ?10)",
+                missing_prev_hash_blocks,
+                scanned_transparent,
+                scanned_sapling,
+                scanned_orchard,
+                scanned_ironwood
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 network,
                 endpoint,
@@ -1471,6 +1585,10 @@ impl AuditStore {
                 now_unix,
                 allow_missing_col,
                 missing_blocks_col,
+                st_col,
+                ss_col,
+                so_col,
+                si_col,
             ],
         )?;
         let run_id = tx.last_insert_rowid();
@@ -2416,20 +2534,25 @@ impl AuditStore {
             resolve_unique_block_hash_in_tx(&tx, &target_network, cum_end, has_checkpoints)?
                 .unwrap_or_default();
 
-        let (has_allow_col, has_blocks_col) = {
+        let (has_allow_col, has_blocks_col, pool_cols_count) = {
             let mut stmt = tx.prepare("PRAGMA table_info(scan_runs)")?;
             let mut rows = stmt.query([])?;
             let mut allow_col = false;
             let mut blocks_col = false;
+            let mut p_count = 0usize;
             while let Some(row) = rows.next()? {
                 let col_name: String = row.get(1)?;
-                if col_name == "allow_missing_prev_hash" {
-                    allow_col = true;
-                } else if col_name == "missing_prev_hash_blocks" {
-                    blocks_col = true;
+                match col_name.as_str() {
+                    "allow_missing_prev_hash" => allow_col = true,
+                    "missing_prev_hash_blocks" => blocks_col = true,
+                    "scanned_transparent"
+                    | "scanned_sapling"
+                    | "scanned_orchard"
+                    | "scanned_ironwood" => p_count += 1,
+                    _ => {}
                 }
             }
-            (allow_col, blocks_col)
+            (allow_col, blocks_col, p_count)
         };
 
         let missing_prev_hash_override = if !has_allow_col && !has_blocks_col {
@@ -2523,6 +2646,123 @@ impl AuditStore {
             }
         };
 
+        let pool_coverage = if pool_cols_count == 0 {
+            let nr = StoredPoolCoverageEntry {
+                status: StoredPoolCoverageStatus::NotRecorded,
+                scanned_ranges: Vec::new(),
+            };
+            StoredPoolCoverage {
+                transparent: nr.clone(),
+                sapling: nr.clone(),
+                orchard: nr.clone(),
+                ironwood: nr,
+            }
+        } else if pool_cols_count != 4 {
+            return Err(StoreError::CorruptScanRunMetadata {
+                network: target_network,
+                run_id: 0,
+                detail: "scan_runs has only a subset of scanned_* pool coverage columns (partially migrated schema)".to_string(),
+            });
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT id, start_height, end_height,
+                        scanned_transparent, scanned_sapling, scanned_orchard, scanned_ironwood
+                 FROM scan_runs
+                 WHERE network = ?1",
+            )?;
+            let mut rows = stmt.query(params![target_network])?;
+            let mut t_ranges = Vec::new();
+            let mut s_ranges = Vec::new();
+            let mut o_ranges = Vec::new();
+            let mut i_ranges = Vec::new();
+            let mut any_unrecorded = false;
+            while let Some(row) = rows.next()? {
+                let run_id: i64 = row.get(0)?;
+                let start = i64_to_u64(row.get::<_, i64>(1)?, "start_height")?;
+                let end = i64_to_u64(row.get::<_, i64>(2)?, "end_height")?;
+                if !run_overlaps_ranges(start, end, &coverage.scanned_ranges) {
+                    continue;
+                }
+                let st: Option<i64> = row.get(3)?;
+                let ss: Option<i64> = row.get(4)?;
+                let so: Option<i64> = row.get(5)?;
+                let si: Option<i64> = row.get(6)?;
+                match (st, ss, so, si) {
+                    (None, None, None, None) => {
+                        any_unrecorded = true;
+                    }
+                    (Some(vt), Some(vs), Some(vo), Some(vi)) => {
+                        for (col_name, v) in [
+                            ("scanned_transparent", vt),
+                            ("scanned_sapling", vs),
+                            ("scanned_orchard", vo),
+                            ("scanned_ironwood", vi),
+                        ] {
+                            if v != 0 && v != 1 {
+                                return Err(StoreError::CorruptScanRunMetadata {
+                                    network: target_network,
+                                    run_id,
+                                    detail: format!(
+                                        "invalid {col_name} flag {v} (expected 0, 1, or NULL)"
+                                    ),
+                                });
+                            }
+                        }
+                        if vt == 1 {
+                            t_ranges.push((start, end));
+                        }
+                        if vs == 1 {
+                            s_ranges.push((start, end));
+                        }
+                        if vo == 1 {
+                            o_ranges.push((start, end));
+                        }
+                        if vi == 1 {
+                            i_ranges.push((start, end));
+                        }
+                    }
+                    _ => {
+                        return Err(StoreError::CorruptScanRunMetadata {
+                            network: target_network,
+                            run_id,
+                            detail: "scanned_transparent, scanned_sapling, scanned_orchard, and scanned_ironwood must all be NULL or all be non-NULL".to_string(),
+                        });
+                    }
+                }
+            }
+            let build_entry = |ranges: Vec<(u64, u64)>| -> StoredPoolCoverageEntry {
+                if let Some(merged) = merge_scan_ranges(ranges) {
+                    if merged.scanned_ranges == coverage.scanned_ranges {
+                        StoredPoolCoverageEntry {
+                            status: StoredPoolCoverageStatus::Scanned,
+                            scanned_ranges: merged.scanned_ranges,
+                        }
+                    } else {
+                        StoredPoolCoverageEntry {
+                            status: StoredPoolCoverageStatus::Partial,
+                            scanned_ranges: merged.scanned_ranges,
+                        }
+                    }
+                } else if any_unrecorded {
+                    StoredPoolCoverageEntry {
+                        status: StoredPoolCoverageStatus::NotRecorded,
+                        scanned_ranges: Vec::new(),
+                    }
+                } else {
+                    StoredPoolCoverageEntry {
+                        status: StoredPoolCoverageStatus::NotScanned,
+                        scanned_ranges: Vec::new(),
+                    }
+                }
+            };
+            StoredPoolCoverage {
+                transparent: build_entry(t_ranges),
+                sapling: build_entry(s_ranges),
+                orchard: build_entry(o_ranges),
+                ironwood: build_entry(i_ranges),
+            }
+        };
+
         Ok(Some(ReportSnapshot {
             coverage_tip_run,
             effective_transparent_gap_limit,
@@ -2532,6 +2772,7 @@ impl AuditStore {
             network_state,
             end_block_hash,
             missing_prev_hash_override,
+            pool_coverage,
         }))
     }
 
@@ -2838,7 +3079,11 @@ fn create_current_schema(conn: &Connection) -> Result<(), StoreError> {
             already_recorded INTEGER NOT NULL,
             scanned_at_unix INTEGER NOT NULL,
             allow_missing_prev_hash INTEGER,
-            missing_prev_hash_blocks INTEGER
+            missing_prev_hash_blocks INTEGER,
+            scanned_transparent INTEGER,
+            scanned_sapling INTEGER,
+            scanned_orchard INTEGER,
+            scanned_ironwood INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS donations (
@@ -2891,6 +3136,10 @@ const SCAN_RUNS_SPECS: &[(&str, &str, bool)] = &[
     ("scanned_at_unix", "INTEGER", true),
     ("allow_missing_prev_hash", "INTEGER", false),
     ("missing_prev_hash_blocks", "INTEGER", false),
+    ("scanned_transparent", "INTEGER", false),
+    ("scanned_sapling", "INTEGER", false),
+    ("scanned_orchard", "INTEGER", false),
+    ("scanned_ironwood", "INTEGER", false),
 ];
 
 const DONATIONS_SPECS: &[(&str, &str, bool)] = &[
@@ -3164,6 +3413,22 @@ fn validate_common_constraints(
         ));
     }
 
+    let pool_cols_present = [
+        "scanned_transparent",
+        "scanned_sapling",
+        "scanned_orchard",
+        "scanned_ironwood",
+    ]
+    .iter()
+    .filter(|col| scan_info.columns.contains_key(**col))
+    .count();
+    if pool_cols_present != 0 && pool_cols_present != 4 {
+        return Err(StoreError::InvalidSchema(
+            "table 'scan_runs' has only a subset of scanned_* pool coverage columns (partially migrated schema)"
+                .to_string(),
+        ));
+    }
+
     let don_info = table_info(conn, "donations")?;
     ensure_column_specs("donations", &don_info.columns, DONATIONS_SPECS)?;
     ensure_required_columns("donations", &don_info.columns, DONATIONS_V1_COLS)?;
@@ -3254,6 +3519,19 @@ fn validate_claimed_user_version(
             &["allow_missing_prev_hash", "missing_prev_hash_blocks"],
         )?;
     }
+    if user_version >= 6 {
+        let scan_info = table_info(conn, "scan_runs")?;
+        ensure_required_columns(
+            "scan_runs",
+            &scan_info.columns,
+            &[
+                "scanned_transparent",
+                "scanned_sapling",
+                "scanned_orchard",
+                "scanned_ironwood",
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -3334,6 +3612,26 @@ fn run_numbered_migrations(
                 "ALTER TABLE scan_runs ADD COLUMN missing_prev_hash_blocks INTEGER",
                 [],
             )?;
+        }
+        set_user_version(conn, 5)?;
+    }
+
+    // Migration 6: add per-run pool coverage columns to scan_runs.
+    // Existing rows remain NULL ("not recorded").
+    let pool_cols = [
+        "scanned_transparent",
+        "scanned_sapling",
+        "scanned_orchard",
+        "scanned_ironwood",
+    ];
+    let missing_pool_cols: Vec<&str> = pool_cols
+        .into_iter()
+        .filter(|col| !scan_info.columns.contains_key(*col))
+        .collect();
+    if !missing_pool_cols.is_empty() || user_version < 6 {
+        for col in missing_pool_cols {
+            let sql = format!("ALTER TABLE scan_runs ADD COLUMN {col} INTEGER");
+            conn.execute(&sql, [])?;
         }
         set_user_version(conn, CURRENT_SCHEMA_VERSION)?;
     }
@@ -3440,11 +3738,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn issue21_open_read_only_rejects_uncheckpointed_wal_before_immutable_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = temp_store_test_dir("wal_guard");
         let sub = dir.join("ro_dir");
         fs::create_dir_all(&sub).expect("create subdir");
@@ -3453,26 +3748,87 @@ mod tests {
         let store = AuditStore::open(&db_path).expect("create db");
         drop(store);
 
+        let readonly_probe_err = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some("simulated read-only probe failure".to_string()),
+            )
+        };
+        let busy_probe_err = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("simulated busy probe failure".to_string()),
+            )
+        };
+
+        // 1. Clean DB with injected SQLITE_READONLY probe: default refuses fallback, opt-in succeeds.
+        let err_default_clean = AuditStore::open_read_only_with_injected_probe_error(
+            &db_path,
+            false,
+            Some(readonly_probe_err()),
+        )
+        .err()
+        .expect("open_read_only without opt-in must refuse automatic immutable=1 fallback");
+        assert!(matches!(
+            err_default_clean,
+            StoreError::ImmutableFallbackDisabled { .. }
+        ));
+        let ok_imm = AuditStore::open_read_only_with_injected_probe_error(
+            &db_path,
+            true,
+            Some(readonly_probe_err()),
+        )
+        .expect("explicit opt-in must permit immutable=1 fallback when sidecars are clean");
+        assert_eq!(ok_imm.scan_run_count().unwrap(), 0);
+        drop(ok_imm);
+
+        // 2. SQLITE_BUSY probe error must propagate instead of falling back even with opt-in.
+        let err_busy = AuditStore::open_read_only_with_injected_probe_error(
+            &db_path,
+            true,
+            Some(busy_probe_err()),
+        )
+        .err()
+        .expect("DatabaseBusy must never fall back to immutable=1");
+        assert!(matches!(err_busy, StoreError::Sqlite(_)));
+
+        // 3. Non-empty -wal blocks immutable=1 fallback even with explicit opt-in (root-safe).
         let wal_path = sqlite_sidecar_path(&db_path, "-wal");
         fs::write(&wal_path, b"non-empty-wal-bytes").expect("seed non-empty wal file");
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).expect("chmod db 0444");
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).expect("chmod dir 0555");
-
-        let err_default = AuditStore::open_read_only(&db_path)
-            .err()
-            .expect("open_read_only without opt-in must refuse automatic immutable=1 fallback");
+        let err_default = AuditStore::open_read_only_with_injected_probe_error(
+            &db_path,
+            false,
+            Some(readonly_probe_err()),
+        )
+        .err()
+        .expect("open_read_only without opt-in must refuse automatic immutable=1 fallback");
         assert!(matches!(
             err_default,
             StoreError::ImmutableFallbackDisabled { .. }
         ));
 
-        let err = AuditStore::open_read_only_with_options(&db_path, true)
-            .err()
-            .expect("non-empty -wal must block immutable=1 fallback even with explicit opt-in");
+        let err = AuditStore::open_read_only_with_injected_probe_error(
+            &db_path,
+            true,
+            Some(readonly_probe_err()),
+        )
+        .err()
+        .expect("non-empty -wal must block immutable=1 fallback even with explicit opt-in");
         assert!(matches!(err, StoreError::UncheckpointedWalReadOnly(_)));
 
-        // Restore permissions so temp directory cleanup succeeds.
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).expect("restore dir 0755");
+        // 4. Hot rollback -journal blocks immutable=1 fallback even with explicit opt-in.
+        let _ = fs::remove_file(&wal_path);
+        let journal_path = sqlite_sidecar_path(&db_path, "-journal");
+        fs::write(&journal_path, b"hot-rollback-journal-bytes").expect("seed hot journal");
+        let err_journal = AuditStore::open_read_only_with_injected_probe_error(
+            &db_path,
+            true,
+            Some(readonly_probe_err()),
+        )
+        .err()
+        .expect("hot -journal must block immutable=1 fallback even with explicit opt-in");
+        assert!(matches!(err_journal, StoreError::HotJournalReadOnly(_)));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4891,11 +5247,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn issue2_requires_explicit_opt_in_for_immutable_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = temp_store_test_dir("ro_opt_in");
         let sub = dir.join("static_ro");
         fs::create_dir_all(&sub).expect("create subdir");
@@ -4903,29 +5256,30 @@ mod tests {
         let store = AuditStore::open(&db_path).expect("create db");
         drop(store);
 
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_err = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some("simulated read-only probe failure".to_string()),
+            )
+        };
 
-        let err = AuditStore::open_read_only(&db_path)
-            .err()
-            .expect("default open_read_only must refuse immutable=1 fallback");
+        let err =
+            AuditStore::open_read_only_with_injected_probe_error(&db_path, false, Some(ro_err()))
+                .err()
+                .expect("default open_read_only must refuse immutable=1 fallback");
         assert!(matches!(err, StoreError::ImmutableFallbackDisabled { .. }));
 
-        let ro = AuditStore::open_read_only_with_options(&db_path, true)
-            .expect("explicit opt-in must permit immutable=1 fallback on static read-only dir");
+        let ro =
+            AuditStore::open_read_only_with_injected_probe_error(&db_path, true, Some(ro_err()))
+                .expect("explicit opt-in must permit immutable=1 fallback on static read-only dir");
         assert_eq!(ro.scan_run_count().unwrap(), 0);
         drop(ro);
 
-        let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o755));
-        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn issue2_refuses_immutable_fallback_on_hot_journal_and_wal() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = temp_store_test_dir("ro_hot_journal");
         let sub = dir.join("static_ro");
         fs::create_dir_all(&sub).expect("create subdir");
@@ -4933,38 +5287,42 @@ mod tests {
         let store = AuditStore::open(&db_path).expect("create db");
         drop(store);
 
+        let ro_err = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some("simulated read-only probe failure".to_string()),
+            )
+        };
+
         let journal_path = sqlite_sidecar_path(&db_path, "-journal");
         fs::write(&journal_path, b"hot-rollback-journal-bytes").expect("seed hot journal");
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
 
-        let err_default = AuditStore::open_read_only(&db_path)
-            .err()
-            .expect("default open_read_only must refuse immutable fallback");
+        let err_default =
+            AuditStore::open_read_only_with_injected_probe_error(&db_path, false, Some(ro_err()))
+                .err()
+                .expect("default open_read_only must refuse immutable fallback");
         assert!(matches!(
             err_default,
             StoreError::ImmutableFallbackDisabled { .. }
         ));
 
-        let err_journal = AuditStore::open_read_only_with_options(&db_path, true)
-            .err()
-            .expect("hot -journal must block immutable=1 fallback even with explicit opt-in");
+        let err_journal =
+            AuditStore::open_read_only_with_injected_probe_error(&db_path, true, Some(ro_err()))
+                .err()
+                .expect("hot -journal must block immutable=1 fallback even with explicit opt-in");
         assert!(matches!(err_journal, StoreError::HotJournalReadOnly(_)));
 
         // Replace hot journal with non-empty WAL and confirm refusal persists.
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_file(&journal_path);
         let wal_path = sqlite_sidecar_path(&db_path, "-wal");
         fs::write(&wal_path, b"uncheckpointed-wal-bytes").expect("seed wal");
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
 
-        let err_wal = AuditStore::open_read_only_with_options(&db_path, true)
-            .err()
-            .expect("non-empty -wal must block immutable=1 fallback even with explicit opt-in");
+        let err_wal =
+            AuditStore::open_read_only_with_injected_probe_error(&db_path, true, Some(ro_err()))
+                .err()
+                .expect("non-empty -wal must block immutable=1 fallback even with explicit opt-in");
         assert!(matches!(err_wal, StoreError::UncheckpointedWalReadOnly(_)));
 
-        let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o755));
-        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6050,5 +6408,165 @@ mod tests {
                 Err(StoreError::InvalidStoredClassification(ref v)) if v == bad_label
             ));
         }
+    }
+
+    #[test]
+    fn issue15_migration_v5_to_v6_and_pool_coverage_aggregation() {
+        let dir = temp_store_test_dir("issue15_v5_to_v6");
+        let db_path = dir.join("v5.db");
+        {
+            let conn = Connection::open(&db_path).expect("seed v5 db");
+            conn.execute_batch(
+                "CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    end_block_hash TEXT NOT NULL DEFAULT '',
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL,
+                    allow_missing_prev_hash INTEGER,
+                    missing_prev_hash_blocks INTEGER
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+                    memo_text TEXT,
+                    first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                    UNIQUE(network, txid, pool, output_index)
+                );
+                CREATE TABLE network_state (
+                    network TEXT PRIMARY KEY,
+                    pending_rollback_height INTEGER,
+                    max_used_transparent_index INTEGER
+                );
+                CREATE TABLE block_checkpoints (
+                    network TEXT NOT NULL,
+                    height INTEGER NOT NULL,
+                    block_hash TEXT NOT NULL,
+                    PRIMARY KEY (network, height)
+                );
+                PRAGMA user_version = 5;",
+            )
+            .expect("create v5 schema");
+            conn.execute(
+                "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks)
+                 VALUES ('regtest', 'http://127.0.0.1:28137', 1, 50, ?1, 20, 0, 0, 0, 1700000000, 0, 0)",
+                params!["aa".repeat(32)],
+            )
+            .expect("insert v5 run");
+        }
+
+        // Opening read-only refuses unmigrated v5 DB without disk writes.
+        assert!(matches!(
+            AuditStore::open_read_only(&db_path),
+            Err(StoreError::InvalidSchema(_))
+        ));
+
+        // Opening read-write migrates v5 -> v6 while keeping legacy pool flags NULL (not_recorded).
+        let store = AuditStore::open(&db_path).expect("migrate v5 to v6");
+        let uv: i32 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, CURRENT_SCHEMA_VERSION);
+        let snap_legacy = store
+            .load_report_snapshot(Some("regtest"))
+            .unwrap()
+            .expect("snapshot exists");
+        assert_eq!(
+            snap_legacy.pool_coverage.transparent.status,
+            StoredPoolCoverageStatus::NotRecorded
+        );
+        assert_eq!(
+            snap_legacy.pool_coverage.sapling.status,
+            StoredPoolCoverageStatus::NotRecorded
+        );
+
+        // Recording a run with explicit pool flags produces partial / scanned / not_scanned.
+        let mut store2 = AuditStore::open_in_memory().expect("open mem db");
+        store2
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                50,
+                &"bb".repeat(32),
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                Some(ScannedPools {
+                    transparent: true,
+                    sapling: true,
+                    orchard: false,
+                    ironwood: false,
+                }),
+            )
+            .expect("record run 1");
+        store2
+            .record_scan_run_full(
+                "regtest",
+                "http://127.0.0.1:28137",
+                51,
+                100,
+                &"cc".repeat(32),
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                Some(ScannedPools {
+                    transparent: true,
+                    sapling: false,
+                    orchard: false,
+                    ironwood: false,
+                }),
+            )
+            .expect("record run 2");
+        let snap = store2
+            .load_report_snapshot(Some("regtest"))
+            .unwrap()
+            .expect("snapshot");
+        assert_eq!(
+            snap.pool_coverage.transparent.status,
+            StoredPoolCoverageStatus::Scanned
+        );
+        assert_eq!(
+            snap.pool_coverage.transparent.scanned_ranges,
+            vec![(1, 100)]
+        );
+        assert_eq!(
+            snap.pool_coverage.sapling.status,
+            StoredPoolCoverageStatus::Partial
+        );
+        assert_eq!(snap.pool_coverage.sapling.scanned_ranges, vec![(1, 50)]);
+        assert_eq!(
+            snap.pool_coverage.orchard.status,
+            StoredPoolCoverageStatus::NotScanned
+        );
+        assert_eq!(
+            snap.pool_coverage.ironwood.status,
+            StoredPoolCoverageStatus::NotScanned
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

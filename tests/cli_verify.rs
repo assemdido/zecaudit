@@ -628,7 +628,11 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
             already_recorded INTEGER NOT NULL,
             scanned_at_unix INTEGER NOT NULL,
             allow_missing_prev_hash INTEGER,
-            missing_prev_hash_blocks INTEGER
+            missing_prev_hash_blocks INTEGER,
+            scanned_transparent INTEGER,
+            scanned_sapling INTEGER,
+            scanned_orchard INTEGER,
+            scanned_ironwood INTEGER
         );
         CREATE TABLE donations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -658,7 +662,7 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
             block_hash TEXT NOT NULL,
             PRIMARY KEY (network, height)
         );
-        PRAGMA user_version = 5;",
+        PRAGMA user_version = 6;",
     )
     .expect("create schema");
     conn.execute(
@@ -792,7 +796,11 @@ fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
             already_recorded INTEGER NOT NULL,
             scanned_at_unix INTEGER NOT NULL,
             allow_missing_prev_hash INTEGER,
-            missing_prev_hash_blocks INTEGER
+            missing_prev_hash_blocks INTEGER,
+            scanned_transparent INTEGER,
+            scanned_sapling INTEGER,
+            scanned_orchard INTEGER,
+            scanned_ironwood INTEGER
         );
         CREATE TABLE donations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -822,7 +830,7 @@ fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
             block_hash TEXT NOT NULL,
             PRIMARY KEY (network, height)
         );
-        PRAGMA user_version = 5;",
+        PRAGMA user_version = 6;",
     )
     .expect("create schema");
     conn.execute(
@@ -1162,4 +1170,215 @@ fn issue5_cli_verify_rejects_contradictory_classification_and_exempts_legacy() {
         leg_err.contains("legacy_classification_consistency_exemption"),
         "stderr: {leg_err}"
     );
+}
+
+#[test]
+fn issue15_cli_binary_verify_distinct_exit_codes() {
+    let dir = TempDirGuard::new("issue15_exit_codes");
+    let sk = SigningKey::from_bytes(&[88u8; 32]);
+    let other_sk = SigningKey::from_bytes(&[89u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    let other_pub_hex = hex::encode(other_sk.verifying_key().to_bytes());
+
+    let (report, csv_bytes) = build_modern_fixture(&sk);
+    let (json_path, _) = write_signed_fixture(dir.path(), &report, &csv_bytes);
+
+    // Exit 0: valid pinned.
+    let ok = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run valid pinned");
+    assert_eq!(ok.status.code(), Some(0));
+
+    // Exit 3: valid unpinned.
+    let unpinned = Command::new(BIN)
+        .args(["verify-report", "--report", json_path.to_str().unwrap()])
+        .output()
+        .expect("run valid unpinned");
+    assert_eq!(unpinned.status.code(), Some(3));
+
+    // Exit 1: invalid (pubkey mismatch).
+    let invalid = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            &other_pub_hex,
+        ])
+        .output()
+        .expect("run invalid pubkey mismatch");
+    assert_eq!(invalid.status.code(), Some(1));
+
+    // Exit 2: CLI argument error (conflicting flags).
+    let cli_err = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--csv",
+            "x.csv",
+            "--json-only",
+        ])
+        .output()
+        .expect("run conflicting flags");
+    assert_eq!(cli_err.status.code(), Some(2));
+
+    // Exit 4: missing/unreadable report file.
+    let missing_report = dir.path().join("does_not_exist.json");
+    let io_missing_report = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            missing_report.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run missing report");
+    assert_eq!(io_missing_report.status.code(), Some(4));
+
+    // Exit 4: missing companion CSV file.
+    let no_csv_dir = dir.path().join("no_csv");
+    fs::create_dir_all(&no_csv_dir).unwrap();
+    let no_csv_json = no_csv_dir.join("audit_report.json");
+    fs::copy(&json_path, &no_csv_json).unwrap();
+    let io_missing_csv = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            no_csv_json.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run missing companion csv");
+    assert_eq!(io_missing_csv.status.code(), Some(4));
+
+    // Exit 4: missing expected-pubkey file path.
+    let missing_pub = dir.path().join("missing.pub");
+    let io_missing_pub = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            missing_pub.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run missing pubkey file");
+    assert_eq!(io_missing_pub.status.code(), Some(4));
+}
+
+#[test]
+fn issue15_cli_binary_scan_defaults_and_bounds() {
+    let dir = TempDirGuard::new("issue15_scan_cli");
+    let dummy_uivk = dir.path().join("dummy.uivk");
+    fs::write(&dummy_uivk, "placeholder").unwrap();
+
+    // 1. Mainnet without --start-height or --full-history is refused.
+    let mainnet_no_start = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            dummy_uivk.to_str().unwrap(),
+            "--network",
+            "mainnet",
+            "--endpoint",
+            "https://example.invalid:443",
+        ])
+        .output()
+        .expect("run mainnet without start-height");
+    assert_eq!(mainnet_no_start.status.code(), Some(1));
+    let mn_err = String::from_utf8_lossy(&mainnet_no_start.stderr);
+    assert!(mn_err.contains("--start-height"), "{mn_err}");
+    assert!(mn_err.contains("--full-history"), "{mn_err}");
+
+    // 2. Testnet --start-height 0 is refused.
+    let zero_start = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            dummy_uivk.to_str().unwrap(),
+            "--network",
+            "testnet",
+            "--endpoint",
+            "https://example.invalid:443",
+            "--start-height",
+            "0",
+        ])
+        .output()
+        .expect("run testnet start-height 0");
+    assert_eq!(zero_start.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&zero_start.stderr).contains("--start-height"));
+
+    // 3. Absurd --chunk-size is refused naming --chunk-size.
+    let bad_chunk = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            dummy_uivk.to_str().unwrap(),
+            "--network",
+            "regtest",
+            "--endpoint",
+            "http://127.0.0.1:28137",
+            "--chunk-size",
+            "999999999",
+        ])
+        .output()
+        .expect("run bad chunk size");
+    assert_eq!(bad_chunk.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_chunk.stderr).contains("--chunk-size"));
+
+    // 4. Zero --reorg-window is refused naming --reorg-window.
+    let bad_reorg = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            dummy_uivk.to_str().unwrap(),
+            "--network",
+            "regtest",
+            "--endpoint",
+            "http://127.0.0.1:28137",
+            "--reorg-window",
+            "0",
+        ])
+        .output()
+        .expect("run bad reorg window");
+    assert_eq!(bad_reorg.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_reorg.stderr).contains("--reorg-window"));
+
+    // 5. export-report --min-confirmations 0 is refused naming --min-confirmations.
+    let bad_conf = Command::new(BIN)
+        .args(["export-report", "--min-confirmations", "0"])
+        .output()
+        .expect("run bad min-confirmations");
+    assert_eq!(bad_conf.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_conf.stderr).contains("--min-confirmations"));
+
+    // 6. Regtest activation height override rejected on mainnet.
+    let rt_on_main = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            dummy_uivk.to_str().unwrap(),
+            "--network",
+            "mainnet",
+            "--endpoint",
+            "https://example.invalid:443",
+            "--start-height",
+            "2720000",
+            "--regtest-sapling-activation-height",
+            "1",
+        ])
+        .output()
+        .expect("run regtest flag on mainnet");
+    assert_eq!(rt_on_main.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rt_on_main.stderr).contains("--regtest-*-activation-height"));
 }

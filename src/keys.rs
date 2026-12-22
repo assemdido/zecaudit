@@ -17,24 +17,48 @@ use crate::network::{CliNetwork, network_type_label};
 pub const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_GAP_LIMIT: u32 = 10_000;
 
+const ORCHARD_IRONWOOD_SHARED_NOTE_PRESENT: &str = "ZIP-316 UIVKs encode a single Orchard incoming viewing key component shared by both Orchard and Ironwood (NU6.3); inspect-key cannot distinguish Orchard-only from Ironwood-only capability from the UIVK alone.";
+const ORCHARD_IRONWOOD_SHARED_NOTE_ABSENT: &str = "ZIP-316 UIVK does not include an Orchard/Ironwood incoming viewing key component; neither Orchard nor Ironwood (NU6.3) can be scanned with this key.";
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct PoolPresence {
     pub transparent: bool,
     pub sapling: bool,
-    pub orchard_or_ironwood: bool,
+    pub orchard: bool,
+    pub ironwood: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct KeyInspectionOutput {
     pub network: &'static str,
     pub pools: PoolPresence,
+    pub orchard_ironwood_note: &'static str,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeyError {
-    ReadFileFailed,
-    NotRegularFile,
+    FileNotFound {
+        path: String,
+    },
+    PermissionDenied {
+        path: String,
+    },
+    InvalidUtf8 {
+        path: String,
+    },
+    PermissionCheckFailed {
+        path: String,
+        cause: &'static str,
+    },
+    ReadFileFailed {
+        path: String,
+        cause: &'static str,
+    },
+    NotRegularFile {
+        path: String,
+    },
     FileTooLarge {
+        path: String,
         max_bytes: u64,
     },
     EmptyKeyFile,
@@ -53,15 +77,71 @@ pub enum KeyError {
     SerializeFailed,
 }
 
+fn static_io_error_cause(err: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound => "file not found",
+        ErrorKind::PermissionDenied => "permission denied",
+        ErrorKind::IsADirectory => "is a directory",
+        ErrorKind::BrokenPipe => "broken pipe",
+        ErrorKind::Interrupted => "interrupted",
+        ErrorKind::InvalidInput => "invalid input",
+        ErrorKind::InvalidData => "invalid data",
+        _ => "I/O error",
+    }
+}
+
+fn classify_uivk_io_error(path: &Path, err: &std::io::Error) -> KeyError {
+    use std::io::ErrorKind;
+    let path_str = path.display().to_string();
+    match err.kind() {
+        ErrorKind::NotFound => KeyError::FileNotFound { path: path_str },
+        ErrorKind::PermissionDenied => KeyError::PermissionDenied { path: path_str },
+        _ => KeyError::ReadFileFailed {
+            path: path_str,
+            cause: static_io_error_cause(err),
+        },
+    }
+}
+
+fn classify_perm_error(path: &Path, err: &std::io::Error) -> KeyError {
+    KeyError::PermissionCheckFailed {
+        path: path.display().to_string(),
+        cause: static_io_error_cause(err),
+    }
+}
+
 impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            KeyError::ReadFileFailed => write!(f, "failed to read UIVK file"),
-            KeyError::NotRegularFile => write!(f, "UIVK path is not a regular file"),
-            KeyError::FileTooLarge { max_bytes } => {
+            KeyError::FileNotFound { path } => {
+                write!(f, "failed to read UIVK file '{path}': file not found")
+            }
+            KeyError::PermissionDenied { path } => {
+                write!(f, "failed to read UIVK file '{path}': permission denied")
+            }
+            KeyError::InvalidUtf8 { path } => {
                 write!(
                     f,
-                    "UIVK file exceeds maximum allowed size of {max_bytes} bytes"
+                    "failed to read UIVK file '{path}': invalid UTF-8 encoding"
+                )
+            }
+            KeyError::PermissionCheckFailed { path, cause } => {
+                write!(
+                    f,
+                    "failed to inspect permissions on UIVK file '{path}': {cause}"
+                )
+            }
+            KeyError::ReadFileFailed { path, cause } => {
+                write!(f, "failed to read UIVK file '{path}': {cause}")
+            }
+            KeyError::NotRegularFile { path } => {
+                write!(f, "UIVK path '{path}' is not a regular file")
+            }
+            KeyError::FileTooLarge { path, max_bytes } => {
+                write!(
+                    f,
+                    "UIVK file '{path}' exceeds maximum allowed size of {max_bytes} bytes"
                 )
             }
             KeyError::EmptyKeyFile => write!(f, "UIVK file is empty"),
@@ -97,26 +177,27 @@ impl fmt::Display for KeyError {
     }
 }
 
-/// Returns `true` on Unix if `path` has group or world permission bits set (`mode & 0o077 != 0`).
-pub fn has_permissive_unix_permissions(path: &Path) -> bool {
+/// Returns `Ok(true)` on Unix if `path` has group or world permission bits set (`mode & 0o077 != 0`).
+/// Fails closed if metadata cannot be inspected.
+#[cfg(test)]
+pub fn check_permissive_unix_permissions(path: &Path) -> Result<bool, KeyError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| (m.permissions().mode() & 0o077) != 0)
-            .unwrap_or(false)
+        let meta = std::fs::metadata(path).map_err(|err| classify_perm_error(path, &err))?;
+        Ok((meta.permissions().mode() & 0o077) != 0)
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        false
+        Ok(false)
     }
 }
 
-/// Checks Unix permissions on a sensitive key file and emits a warning to `stderr` if
-/// group or world access bits are enabled. Returns `true` if a warning was emitted.
-pub fn warn_if_permissive_key_file(path: &Path, label: &str) -> bool {
-    if has_permissive_unix_permissions(path) {
+#[cfg(unix)]
+fn check_and_warn_file_permissions(path: &Path, meta: &std::fs::Metadata, label: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if (meta.permissions().mode() & 0o077) != 0 {
         eprintln!(
             "warning: {label} file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect key material",
             path.display()
@@ -127,17 +208,39 @@ pub fn warn_if_permissive_key_file(path: &Path, label: &str) -> bool {
     }
 }
 
+#[cfg(not(unix))]
+fn check_and_warn_file_permissions(_path: &Path, _meta: &std::fs::Metadata, _label: &str) -> bool {
+    false
+}
+
+/// Checks Unix permissions on a sensitive key file and emits a warning to `stderr` if
+/// group or world access bits are enabled. Fails closed if permission inspection fails.
+/// Returns `Ok(true)` if a warning was emitted.
+#[cfg(test)]
+pub fn warn_if_permissive_key_file(path: &Path, label: &str) -> Result<bool, KeyError> {
+    if check_permissive_unix_permissions(path)? {
+        eprintln!(
+            "warning: {label} file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect key material",
+            path.display()
+        );
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
     s.get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// Decodes and validates a UIVK string locally without ever including key bytes in errors.
+/// Accepts an optional leading UTF-8 BOM (`\u{FEFF}`).
 pub fn decode_uivk_str(
     raw_key: &str,
     expected_network: CliNetwork,
 ) -> Result<UnifiedIncomingViewingKey, KeyError> {
-    let trimmed = raw_key.trim();
+    let trimmed = raw_key.strip_prefix('\u{FEFF}').unwrap_or(raw_key).trim();
     if trimmed.is_empty() {
         return Err(KeyError::EmptyKeyFile);
     }
@@ -174,7 +277,9 @@ where
     if let Ok(meta) = std::fs::metadata(path)
         && !meta.is_file()
     {
-        return Err(KeyError::NotRegularFile);
+        return Err(KeyError::NotRegularFile {
+            path: path.display().to_string(),
+        });
     }
     before_open();
     let mut opts = std::fs::OpenOptions::new();
@@ -189,36 +294,64 @@ where
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x0004 | 0x1000000); // O_NONBLOCK | O_CLOEXEC
     }
-    let file = opts.open(path).map_err(|_| KeyError::ReadFileFailed)?;
-    let meta = file.metadata().map_err(|_| KeyError::ReadFileFailed)?;
+    let file = opts
+        .open(path)
+        .map_err(|err| classify_uivk_io_error(path, &err))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| classify_perm_error(path, &err))?;
     if !meta.is_file() {
-        return Err(KeyError::NotRegularFile);
+        return Err(KeyError::NotRegularFile {
+            path: path.display().to_string(),
+        });
     }
     Ok(file)
 }
 
-/// Reads a UIVK file with strict non-blocking regular-file and byte-size bounds into a
-/// `Zeroizing<String>`.
-pub(crate) fn read_uivk_file_bounded(
+/// Reads a UIVK file with strict non-blocking regular-file, fatal permission inspection, and
+/// byte-size bounds into a `Zeroizing<String>`.
+pub(crate) fn read_uivk_file_bounded_with_perm_check<F>(
     path: &Path,
     max_bytes: u64,
-) -> Result<Zeroizing<String>, KeyError> {
+    perm_check: F,
+) -> Result<Zeroizing<String>, KeyError>
+where
+    F: FnOnce(&Path, &std::fs::Metadata) -> Result<bool, KeyError>,
+{
     let file = open_regular_file_read_nonblocking_with_hook(path, || {})?;
+    let meta = file
+        .metadata()
+        .map_err(|err| classify_perm_error(path, &err))?;
+    let _ = perm_check(path, &meta)?;
     let mut buf = Zeroizing::new(Vec::new());
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|_| KeyError::ReadFileFailed)?;
+        .map_err(|err| classify_uivk_io_error(path, &err))?;
     if (buf.len() as u64) > max_bytes {
-        return Err(KeyError::FileTooLarge { max_bytes });
+        return Err(KeyError::FileTooLarge {
+            path: path.display().to_string(),
+            max_bytes,
+        });
     }
     let raw_bytes = std::mem::take(&mut *buf);
     match String::from_utf8(raw_bytes) {
         Ok(s) => Ok(Zeroizing::new(s)),
         Err(err) => {
             let _zeroed = Zeroizing::new(err.into_bytes());
-            Err(KeyError::InvalidEncoding)
+            Err(KeyError::InvalidUtf8 {
+                path: path.display().to_string(),
+            })
         }
     }
+}
+
+pub(crate) fn read_uivk_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Zeroizing<String>, KeyError> {
+    read_uivk_file_bounded_with_perm_check(path, max_bytes, |p, meta| {
+        Ok(check_and_warn_file_permissions(p, meta, "UIVK"))
+    })
 }
 
 /// Reads and decodes a UIVK file locally without leaking key material.
@@ -227,7 +360,6 @@ pub fn decode_uivk_file(
     path: &Path,
     expected_network: CliNetwork,
 ) -> Result<UnifiedIncomingViewingKey, KeyError> {
-    warn_if_permissive_key_file(path, "UIVK");
     let raw_key = read_uivk_file_bounded(path, MAX_KEY_FILE_BYTES)?;
     decode_uivk_str(&raw_key, expected_network)
 }
@@ -237,12 +369,19 @@ pub fn inspect_uivk_str(
     expected_network: CliNetwork,
 ) -> Result<KeyInspectionOutput, KeyError> {
     let uivk = decode_uivk_str(raw_key, expected_network)?;
+    let has_orchard_component = uivk.has_orchard();
     Ok(KeyInspectionOutput {
         network: expected_network.as_str(),
         pools: PoolPresence {
             transparent: uivk.has_transparent(),
             sapling: uivk.has_sapling(),
-            orchard_or_ironwood: uivk.has_orchard(),
+            orchard: has_orchard_component,
+            ironwood: has_orchard_component,
+        },
+        orchard_ironwood_note: if has_orchard_component {
+            ORCHARD_IRONWOOD_SHARED_NOTE_PRESENT
+        } else {
+            ORCHARD_IRONWOOD_SHARED_NOTE_ABSENT
         },
     })
 }
@@ -256,7 +395,6 @@ pub fn inspect_uivk_to_json(
 }
 
 pub fn inspect_uivk_file(path: &Path, expected_network: CliNetwork) -> Result<String, KeyError> {
-    warn_if_permissive_key_file(path, "UIVK");
     let raw_key = read_uivk_file_bounded(path, MAX_KEY_FILE_BYTES)?;
     inspect_uivk_to_json(&raw_key, expected_network)
 }
@@ -348,12 +486,118 @@ mod tests {
         fs::write(&path, vec![b'a'; 128]).expect("write oversized uivk fixture");
 
         let err = read_uivk_file_bounded(&path, 64).expect_err("oversized file must be rejected");
-        assert_eq!(err, KeyError::FileTooLarge { max_bytes: 64 });
+        assert_eq!(
+            err,
+            KeyError::FileTooLarge {
+                path: path.display().to_string(),
+                max_bytes: 64,
+            }
+        );
 
         let dir_err = read_uivk_file_bounded(&dir, 64).expect_err("directory must be rejected");
-        assert_eq!(dir_err, KeyError::NotRegularFile);
+        assert_eq!(
+            dir_err,
+            KeyError::NotRegularFile {
+                path: dir.display().to_string(),
+            }
+        );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue15_uivk_bom_permission_failure_fatal_and_path_cause_errors_without_leak() {
+        const EXAMPLE_MAINNET_UIVK: &str = "uivk1djetqg3fws7y7qu5tekynvcdhz69gsyq07ewvppmzxdqhpfzdgmx8urnkqzv7ylz78ez43ux266pqjhecd59fzhn7wpe6zarnzh804hjtkyad25ryqla5pnc8p5wdl3phj9fczhz64zprun3ux7y9jc08567xryumuz59rjmg4uuflpjqwnq0j0tzce0x74t4tv3gfjq7nczkawxy6y7hse733ae3vw7qfjd0ss0pytvezxp42p6rrpzeh6t2zrz7zpjk0xhngcm6gwdppxs58jkx56gsfflugehf5vjlmu7vj3393gj6u37wenavtqyhdvcdeaj86s6jczl4zq";
+
+        // 1. UTF-8 BOM prefix is accepted.
+        let with_bom = format!("\u{FEFF}{EXAMPLE_MAINNET_UIVK}\n");
+        let decoded = decode_uivk_str(&with_bom, CliNetwork::Mainnet)
+            .expect("UIVK with leading UTF-8 BOM must decode cleanly");
+        assert!(decoded.has_sapling() || decoded.has_orchard() || decoded.has_transparent());
+
+        let dir = make_temp_dir("issue15_uivk_errors");
+
+        // 2. Missing file names path and cause.
+        let missing = dir.join("missing.uivk");
+        let err_missing = read_uivk_file_bounded(&missing, MAX_KEY_FILE_BYTES)
+            .expect_err("missing UIVK must fail");
+        assert_eq!(
+            err_missing,
+            KeyError::FileNotFound {
+                path: missing.display().to_string(),
+            }
+        );
+        let msg_missing = err_missing.to_string();
+        assert!(msg_missing.contains("missing.uivk"), "{msg_missing}");
+        assert!(msg_missing.contains("file not found"), "{msg_missing}");
+
+        // 3. Invalid UTF-8 names path and cause without leaking bytes.
+        let bad_utf8 = dir.join("bad_utf8.uivk");
+        fs::write(
+            &bad_utf8,
+            [0xff, 0xfe, 0x80, b'S', b'E', b'C', b'R', b'E', b'T'],
+        )
+        .expect("write invalid utf8");
+        let err_utf8 = read_uivk_file_bounded(&bad_utf8, MAX_KEY_FILE_BYTES)
+            .expect_err("invalid UTF-8 UIVK must fail");
+        assert_eq!(
+            err_utf8,
+            KeyError::InvalidUtf8 {
+                path: bad_utf8.display().to_string(),
+            }
+        );
+        let msg_utf8 = err_utf8.to_string();
+        assert!(msg_utf8.contains("bad_utf8.uivk"), "{msg_utf8}");
+        assert!(msg_utf8.contains("invalid UTF-8"), "{msg_utf8}");
+        assert!(!msg_utf8.contains("SECRET"), "{msg_utf8}");
+
+        // 4. Permission inspection failure is fatal (not fail-open).
+        let valid_file = dir.join("perm_fail.uivk");
+        fs::write(&valid_file, EXAMPLE_MAINNET_UIVK).expect("write valid uivk");
+        let err_perm =
+            read_uivk_file_bounded_with_perm_check(&valid_file, MAX_KEY_FILE_BYTES, |p, _| {
+                Err(classify_perm_error(
+                    p,
+                    &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                ))
+            })
+            .expect_err("permission check failure must be fatal");
+        assert_eq!(
+            err_perm,
+            KeyError::PermissionCheckFailed {
+                path: valid_file.display().to_string(),
+                cause: "permission denied",
+            }
+        );
+        let msg_perm = err_perm.to_string();
+        assert!(msg_perm.contains("perm_fail.uivk"), "{msg_perm}");
+        assert!(msg_perm.contains("permission denied"), "{msg_perm}");
+        assert!(!msg_perm.contains("uivk1"), "{msg_perm}");
+
+        // 5. inspect-key error classification on missing path does not fail open.
+        assert!(matches!(
+            check_permissive_unix_permissions(&missing),
+            Err(KeyError::PermissionCheckFailed { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue15_inspect_key_reports_orchard_and_ironwood_separately_with_note() {
+        const EXAMPLE_MAINNET_UIVK: &str = "uivk1djetqg3fws7y7qu5tekynvcdhz69gsyq07ewvppmzxdqhpfzdgmx8urnkqzv7ylz78ez43ux266pqjhecd59fzhn7wpe6zarnzh804hjtkyad25ryqla5pnc8p5wdl3phj9fczhz64zprun3ux7y9jc08567xryumuz59rjmg4uuflpjqwnq0j0tzce0x74t4tv3gfjq7nczkawxy6y7hse733ae3vw7qfjd0ss0pytvezxp42p6rrpzeh6t2zrz7zpjk0xhngcm6gwdppxs58jkx56gsfflugehf5vjlmu7vj3393gj6u37wenavtqyhdvcdeaj86s6jczl4zq";
+        let json = inspect_uivk_to_json(EXAMPLE_MAINNET_UIVK, CliNetwork::Mainnet)
+            .expect("inspect example UIVK");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert!(parsed["pools"].get("orchard_or_ironwood").is_none());
+        assert!(parsed["pools"]["orchard"].is_boolean());
+        assert!(parsed["pools"]["ironwood"].is_boolean());
+        assert_eq!(parsed["pools"]["orchard"], parsed["pools"]["ironwood"]);
+        let note = parsed["orchard_ironwood_note"]
+            .as_str()
+            .expect("orchard_ironwood_note must be present");
+        assert!(note.contains("Ironwood"), "{note}");
+        assert!(!json.contains("uivk1"), "{json}");
     }
 
     #[test]
@@ -395,7 +639,10 @@ mod tests {
             let err = rx
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap_or_else(|_| panic!("{label} hung instead of failing fast"));
-            assert_eq!(err, KeyError::NotRegularFile, "{label}");
+            assert!(
+                matches!(err, KeyError::NotRegularFile { .. }),
+                "{label}: expected NotRegularFile, got {err:?}"
+            );
         };
 
         // 1. Direct FIFO path.

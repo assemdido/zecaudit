@@ -30,12 +30,16 @@ use zcash_protocol::memo::Memo;
 use zcash_transparent::address::TransparentAddress;
 
 use crate::keys::{KeyError, MAX_GAP_LIMIT, derive_transparent_address_batch};
-use crate::network::CliNetwork;
-use crate::store::{AuditStore, RollbackCounts, StoreError};
+use crate::network::{CliNetwork, NetworkParams, RegtestActivationHeights};
+use crate::store::{AuditStore, RollbackCounts, ScannedPools, StoreError};
 
 pub const DEFAULT_TRANSPARENT_GAP_LIMIT: u32 = 20;
 pub const DEFAULT_REORG_WINDOW: u64 = 10;
+pub const MIN_REORG_WINDOW: u64 = 1;
+pub const MAX_REORG_WINDOW: u64 = 100_000;
 pub const DEFAULT_SCAN_CHUNK_SIZE: u64 = 1000;
+pub const MIN_SCAN_CHUNK_SIZE: u64 = 1;
+pub const MAX_SCAN_CHUNK_SIZE: u64 = 100_000;
 pub const TESTNET_SAPLING_ACTIVATION_HEIGHT: u64 = 280_000;
 pub const GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE: usize = 8 * 1024 * 1024;
 pub const GRPC_MAX_RAW_TX_DECODING_SIZE: usize = 16 * 1024 * 1024;
@@ -125,6 +129,7 @@ pub struct ScanRuntimeOptions {
     pub deadlines: ScanDeadlines,
     pub allow_missing_prev_hash: bool,
     pub sapling_activation_override_used: bool,
+    pub regtest_activations: RegtestActivationHeights,
     #[cfg(test)]
     pub compact_chunk_byte_budget_override: Option<usize>,
     #[cfg(test)]
@@ -476,6 +481,14 @@ pub struct ScanSummary {
     pub sapling_activation_override_used: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct ScanPoolPresence {
+    pub transparent: bool,
+    pub sapling: bool,
+    pub orchard: bool,
+    pub ironwood: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ScanOutput {
     pub network: &'static str,
@@ -489,6 +502,9 @@ pub struct ScanOutput {
     pub fetch_memos: bool,
     pub reorg_detected: bool,
     pub reorg_rollback_height: Option<u64>,
+    pub pools: ScanPoolPresence,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub summary: ScanSummary,
     #[serde(skip)]
     pub block_checkpoints: Vec<(u64, String)>,
@@ -500,8 +516,25 @@ pub struct ScanOutput {
 pub enum ScanError {
     Key(KeyError),
     Store(StoreError),
+    MissingStartHeight {
+        network: &'static str,
+    },
+    InvalidStartHeight {
+        value: u64,
+    },
+    ConflictingStartHeightAndFullHistory,
     InvalidGapLimit(u32),
-    InvalidChunkSize,
+    InvalidChunkSize {
+        value: u64,
+        min: u64,
+        max: u64,
+    },
+    InvalidReorgWindow {
+        value: u64,
+        min: u64,
+        max: u64,
+    },
+    InvalidRegtestActivations(String),
     InvalidDeadline {
         flag: &'static str,
         value: u64,
@@ -627,13 +660,40 @@ impl fmt::Display for ScanError {
         match self {
             ScanError::Key(e) => write!(f, "{e}"),
             ScanError::Store(e) => write!(f, "{e}"),
+            ScanError::MissingStartHeight { network } => write!(
+                f,
+                "--start-height is required on {network}: pass your wallet birthday height with --start-height <HEIGHT> (1 or higher), or pass --full-history explicitly to scan from block 1"
+            ),
+            ScanError::InvalidStartHeight { value } => write!(
+                f,
+                "--start-height must be between 1 and {}, got {value}",
+                u32::MAX
+            ),
+            ScanError::ConflictingStartHeightAndFullHistory => write!(
+                f,
+                "--start-height and --full-history cannot be used together"
+            ),
             ScanError::InvalidGapLimit(g) => {
                 write!(
                     f,
                     "transparent gap limit must be between {DEFAULT_TRANSPARENT_GAP_LIMIT} and {MAX_GAP_LIMIT}, got {g}"
                 )
             }
-            ScanError::InvalidChunkSize => write!(f, "--chunk-size must be at least 1"),
+            ScanError::InvalidChunkSize { value, min, max } => {
+                write!(
+                    f,
+                    "--chunk-size must be between {min} and {max}, got {value}"
+                )
+            }
+            ScanError::InvalidReorgWindow { value, min, max } => {
+                write!(
+                    f,
+                    "--reorg-window must be between {min} and {max}, got {value}"
+                )
+            }
+            ScanError::InvalidRegtestActivations(msg) => {
+                write!(f, "invalid regtest activation height configuration: {msg}")
+            }
             ScanError::InvalidDeadline {
                 flag,
                 value,
@@ -1522,12 +1582,19 @@ fn expected_sapling_activation_height(network: CliNetwork) -> Option<u64> {
 /// - Zebra + Zaino Regtest servers report `chain_name = "test"` with a custom Sapling activation
 ///   height below public Testnet's height, so `regtest` accepts `"test"`/`"testnet"` only when
 ///   `sapling_activation_height < testnet_sapling_height` while still rejecting Testnet/Mainnet.
-pub fn validate_lightd_info_with_override(
-    expected: CliNetwork,
+pub fn validate_lightd_info_for_params(
+    params: NetworkParams,
     server_chain_name: &str,
     sapling_activation_height: u64,
+    consensus_branch_id: &str,
+    tip_height: u64,
     allow_sapling_activation_mismatch: bool,
 ) -> Result<LightdInfoValidation, ScanError> {
+    params
+        .regtest_activations
+        .validate()
+        .map_err(ScanError::InvalidRegtestActivations)?;
+    let expected = params.network;
     let normalized = server_chain_name.trim().to_ascii_lowercase();
     match expected {
         CliNetwork::Mainnet | CliNetwork::Testnet => {
@@ -1569,32 +1636,85 @@ pub fn validate_lightd_info_with_override(
             })
         }
         CliNetwork::Regtest => {
-            if validate_lightd_chain_name(expected, server_chain_name).is_ok() {
-                return Ok(LightdInfoValidation {
-                    sapling_activation_override_used: false,
-                    expected_sapling_activation_height: None,
-                    reported_sapling_activation_height: sapling_activation_height,
-                    warning: None,
-                });
-            }
             let testnet_sapling = expected_sapling_activation_height(CliNetwork::Testnet)
                 .unwrap_or(TESTNET_SAPLING_ACTIVATION_HEIGHT);
-            if matches!(normalized.as_str(), "test" | "testnet")
-                && sapling_activation_height < testnet_sapling
-            {
-                return Ok(LightdInfoValidation {
-                    sapling_activation_override_used: false,
-                    expected_sapling_activation_height: None,
-                    reported_sapling_activation_height: sapling_activation_height,
-                    warning: None,
+            let chain_ok = validate_lightd_chain_name(expected, server_chain_name).is_ok()
+                || (matches!(normalized.as_str(), "test" | "testnet")
+                    && sapling_activation_height < testnet_sapling);
+            if !chain_ok {
+                return Err(ScanError::ChainMismatch {
+                    expected: expected.as_str(),
+                    actual: sanitize_chain_name(server_chain_name),
                 });
             }
-            Err(ScanError::ChainMismatch {
-                expected: expected.as_str(),
-                actual: sanitize_chain_name(server_chain_name),
+            let expected_sapling = u64::from(params.regtest_activations.sapling);
+            if sapling_activation_height != expected_sapling {
+                return Err(ScanError::ChainMismatch {
+                    expected: expected.as_str(),
+                    actual: format!(
+                        "{} (sapling_activation_height={}, expected {}; pass --regtest-sapling-activation-height {} to match the local node)",
+                        sanitize_chain_name(server_chain_name),
+                        sapling_activation_height,
+                        expected_sapling,
+                        sapling_activation_height
+                    ),
+                });
+            }
+            let trimmed_branch = consensus_branch_id.trim();
+            if !trimmed_branch.is_empty() && tip_height >= 1 {
+                let hex_str = trimmed_branch
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed_branch.strip_prefix("0X"))
+                    .unwrap_or(trimmed_branch);
+                let parsed_id =
+                    u32::from_str_radix(hex_str, 16).map_err(|_| ScanError::ChainMismatch {
+                        expected: expected.as_str(),
+                        actual: format!(
+                            "{} (invalid consensus_branch_id '{}')",
+                            sanitize_chain_name(server_chain_name),
+                            sanitize_chain_name(trimmed_branch)
+                        ),
+                    })?;
+                if let Ok(tip_u32) = u32::try_from(tip_height) {
+                    let expected_branch =
+                        BranchId::for_height(&params, BlockHeight::from_u32(tip_u32));
+                    let expected_id = u32::from(expected_branch);
+                    if parsed_id != expected_id {
+                        return Err(ScanError::ChainMismatch {
+                            expected: expected.as_str(),
+                            actual: format!(
+                                "{} (consensus_branch_id=0x{parsed_id:08x} at tip {tip_height}, expected 0x{expected_id:08x} [{expected_branch:?}]; adjust --regtest-sapling/canopy/nu5/nu6-3-activation-height flags to match your local node)",
+                                sanitize_chain_name(server_chain_name),
+                            ),
+                        });
+                    }
+                }
+            }
+            Ok(LightdInfoValidation {
+                sapling_activation_override_used: false,
+                expected_sapling_activation_height: Some(expected_sapling),
+                reported_sapling_activation_height: sapling_activation_height,
+                warning: None,
             })
         }
     }
+}
+
+#[cfg(test)]
+pub fn validate_lightd_info_with_override(
+    expected: CliNetwork,
+    server_chain_name: &str,
+    sapling_activation_height: u64,
+    allow_sapling_activation_mismatch: bool,
+) -> Result<LightdInfoValidation, ScanError> {
+    validate_lightd_info_for_params(
+        NetworkParams::default_for(expected),
+        server_chain_name,
+        sapling_activation_height,
+        "",
+        0,
+        allow_sapling_activation_mismatch,
+    )
 }
 
 #[cfg(test)]
@@ -1638,10 +1758,15 @@ fn unary_request<T>(payload: T) -> Request<T> {
 
 async fn connect_and_validate_inner(
     client: &mut CompactTxStreamerClient<Channel>,
-    network: CliNetwork,
+    params: NetworkParams,
     start_height: u64,
     allow_sapling_activation_mismatch: bool,
 ) -> Result<(u64, u64, bool), ScanError> {
+    if start_height == 0 || u32::try_from(start_height).is_err() {
+        return Err(ScanError::InvalidStartHeight {
+            value: start_height,
+        });
+    }
     let req_timeout = Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS);
     let info = tokio::time::timeout(req_timeout, client.get_lightd_info(unary_request(Empty {})))
         .await
@@ -1652,10 +1777,12 @@ async fn connect_and_validate_inner(
         })?
         .map_err(|e| ScanError::GrpcFailed(format!("GetLightdInfo: {}", e.message())))?
         .into_inner();
-    let validation = validate_lightd_info_with_override(
-        network,
+    let validation = validate_lightd_info_for_params(
+        params,
         &info.chain_name,
         info.sapling_activation_height,
+        &info.consensus_branch_id,
+        info.block_height,
         allow_sapling_activation_mismatch,
     )?;
     if let Some(warning) = validation.warning {
@@ -1692,6 +1819,7 @@ async fn connect_and_validate_inner(
 /// loudly-warned Sapling activation height override), and validates that
 /// `start_height <= chain_tip_height` before any database access occurs.
 /// Returns `(client, tip_height, grpc_requests_made, sapling_activation_override_used)`.
+#[cfg(test)]
 pub async fn connect_and_validate_zaino_with_options(
     endpoint: &str,
     network: CliNetwork,
@@ -1699,6 +1827,24 @@ pub async fn connect_and_validate_zaino_with_options(
     allow_insecure_remote: bool,
     allow_sapling_activation_mismatch: bool,
 ) -> Result<(CompactTxStreamerClient<Channel>, u64, u64, bool), ScanError> {
+    connect_and_validate_zaino_with_params(
+        endpoint,
+        NetworkParams::default_for(network),
+        start_height,
+        allow_insecure_remote,
+        allow_sapling_activation_mismatch,
+    )
+    .await
+}
+
+pub async fn connect_and_validate_zaino_with_params(
+    endpoint: &str,
+    params: NetworkParams,
+    start_height: u64,
+    allow_insecure_remote: bool,
+    allow_sapling_activation_mismatch: bool,
+) -> Result<(CompactTxStreamerClient<Channel>, u64, u64, bool), ScanError> {
+    let network = params.network;
     let (grpc_endpoint, uses_tls) = build_grpc_endpoint(endpoint)?;
 
     if !uses_tls {
@@ -1728,7 +1874,7 @@ pub async fn connect_and_validate_zaino_with_options(
         .max_decoding_message_size(GRPC_MAX_RAW_TX_DECODING_SIZE);
     let (tip_height, init_rpcs, sapling_override_used) = connect_and_validate_inner(
         &mut client,
-        network,
+        params,
         start_height,
         allow_sapling_activation_mismatch,
     )
@@ -2502,17 +2648,18 @@ pub(crate) struct MemoTarget {
 }
 
 #[derive(Default)]
-struct CompactChunkOutcome {
-    payments: Vec<DetectedPayment>,
-    memo_targets: HashMap<[u8; 32], Vec<MemoTarget>>,
-    checkpoints: Vec<(u64, String)>,
-    chunk_end_hash: Option<String>,
-    newly_seen_outputs: HashSet<(String, DetectedPool, u32)>,
-    missing_prev_hash_blocks: u64,
+pub(crate) struct CompactChunkOutcome {
+    pub(crate) payments: Vec<DetectedPayment>,
+    pub(crate) memo_targets: HashMap<[u8; 32], Vec<MemoTarget>>,
+    pub(crate) checkpoints: Vec<(u64, String)>,
+    pub(crate) chunk_end_hash: Option<String>,
+    pub(crate) newly_seen_outputs: HashSet<(String, DetectedPool, u32)>,
+    pub(crate) missing_prev_hash_blocks: u64,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn process_compact_block(
+pub(crate) fn process_compact_block(
     block: &CompactBlock,
     network: CliNetwork,
     chunk_start: u64,
@@ -2524,11 +2671,39 @@ fn process_compact_block(
     prior_seen_outputs: &HashSet<(String, DetectedPool, u32)>,
     outcome: &mut CompactChunkOutcome,
 ) -> Result<(), ScanError> {
+    process_compact_block_for_params(
+        block,
+        NetworkParams::default_for(network),
+        chunk_start,
+        chunk_end,
+        end_height,
+        prepared_sapling,
+        prepared_orchard,
+        fetch_memos,
+        prior_seen_outputs,
+        outcome,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_compact_block_for_params(
+    block: &CompactBlock,
+    params: NetworkParams,
+    chunk_start: u64,
+    chunk_end: u64,
+    end_height: u64,
+    prepared_sapling: Option<&sapling_crypto::note_encryption::PreparedIncomingViewingKey>,
+    prepared_orchard: Option<&orchard::keys::PreparedIncomingViewingKey>,
+    fetch_memos: bool,
+    prior_seen_outputs: &HashSet<(String, DetectedPool, u32)>,
+    outcome: &mut CompactChunkOutcome,
+) -> Result<(), ScanError> {
+    let network = params.network;
     let block_height = block.height;
     let height_u32 =
         u32::try_from(block_height).map_err(|_| ScanError::InvalidBlockHeight(block_height))?;
     let consensus_height = BlockHeight::from_u32(height_u32);
-    let zip212 = zip212_enforcement(&network, consensus_height);
+    let zip212 = zip212_enforcement(&params, consensus_height);
     let payments_before_block = outcome.payments.len();
 
     for tx in &block.vtx {
@@ -2719,7 +2894,7 @@ fn process_compact_block(
 #[allow(clippy::too_many_arguments)]
 async fn stream_and_process_compact_chunk_with_retry(
     client: &CompactTxStreamerClient<Channel>,
-    network: CliNetwork,
+    params: NetworkParams,
     chunk_start: u64,
     chunk_end: u64,
     end_height: u64,
@@ -2803,9 +2978,9 @@ async fn stream_and_process_compact_chunk_with_retry(
                         Ok(Ok(Some(block))) => {
                             // Non-transient protocol/budget/malformed-compact errors return immediately.
                             validator.validate_block(&block)?;
-                            process_compact_block(
+                            process_compact_block_for_params(
                                 &block,
-                                network,
+                                params,
                                 chunk_start,
                                 chunk_end,
                                 end_height,
@@ -2915,11 +3090,33 @@ async fn stream_and_process_compact_chunk_with_retry(
 /// value and (when available) recipient match the detected payment, and decrypts full shielded
 /// note memos for all targeted payments. Updates are staged and applied only after every target
 /// in the transaction succeeds. Fails closed on any mismatch or unexpected decryption failure.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn apply_full_transaction_memos(
+pub(crate) fn apply_full_transaction_memos(
     raw_txid: [u8; 32],
     raw_tx: &RawTransaction,
     network: CliNetwork,
+    prepared_sapling: Option<&sapling_crypto::note_encryption::PreparedIncomingViewingKey>,
+    prepared_orchard: Option<&orchard::keys::PreparedIncomingViewingKey>,
+    targets: &[MemoTarget],
+    chunk_payments: &mut [DetectedPayment],
+) -> Result<(), ScanError> {
+    apply_full_transaction_memos_for_params(
+        raw_txid,
+        raw_tx,
+        NetworkParams::default_for(network),
+        prepared_sapling,
+        prepared_orchard,
+        targets,
+        chunk_payments,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_full_transaction_memos_for_params(
+    raw_txid: [u8; 32],
+    raw_tx: &RawTransaction,
+    params: NetworkParams,
     prepared_sapling: Option<&sapling_crypto::note_encryption::PreparedIncomingViewingKey>,
     prepared_orchard: Option<&orchard::keys::PreparedIncomingViewingKey>,
     targets: &[MemoTarget],
@@ -2951,7 +3148,7 @@ fn apply_full_transaction_memos(
     let height_u32 =
         u32::try_from(first_height).map_err(|_| ScanError::InvalidBlockHeight(first_height))?;
     let consensus_height = BlockHeight::from_u32(height_u32);
-    let branch_id = BranchId::for_height(&network, consensus_height);
+    let branch_id = BranchId::for_height(&params, consensus_height);
     let mut cursor = &raw_tx.data[..];
     let full_tx = Transaction::read(&mut cursor, branch_id)
         .and_then(|tx| {
@@ -3013,7 +3210,7 @@ fn apply_full_transaction_memos(
             DetectedPool::Sapling => prepared_sapling.and_then(|sapling_ivk| {
                 let bundle = full_tx.sapling_bundle()?;
                 let output = bundle.shielded_outputs().get(output_idx)?;
-                let domain = SaplingDomain::new(zip212_enforcement(&network, consensus_height));
+                let domain = SaplingDomain::new(zip212_enforcement(&params, consensus_height));
                 try_note_decryption(&domain, sapling_ivk, output).map(|(note, recipient, memo)| {
                     (note.value().inner(), recipient.to_bytes(), memo)
                 })
@@ -3170,7 +3367,7 @@ struct TaddrAddressScanOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn stream_and_process_taddr_with_retry(
     client: &mut CompactTxStreamerClient<Channel>,
-    network: CliNetwork,
+    params: NetworkParams,
     derived_addr: TransparentAddress,
     encoded_addr: &str,
     query_start_height: u64,
@@ -3463,7 +3660,7 @@ async fn stream_and_process_taddr_with_retry(
             let height_u32 = u32::try_from(raw_tx.height)
                 .map_err(|_| ScanError::InvalidBlockHeight(raw_tx.height))?;
             let consensus_height = BlockHeight::from_u32(height_u32);
-            let branch_id = BranchId::for_height(&network, consensus_height);
+            let branch_id = BranchId::for_height(&params, consensus_height);
 
             let mut cursor = &raw_tx.data[..];
             let tx = match Transaction::read(&mut cursor, branch_id).and_then(|tx| {
@@ -3500,17 +3697,17 @@ async fn stream_and_process_taddr_with_retry(
                 continue;
             };
 
-            let matches_queried_address = t_bundle
-                .vout()
-                .iter()
-                .any(|tx_out| tx_out.recipient_address() == Some(derived_addr));
-            if !matches_queried_address {
+            // Only positive-value outputs paying `derived_addr` count as gap-limit activity.
+            // Zero-value outputs (e.g., OP_RETURN / dust-zero probes) must never advance batches.
+            let has_positive_output_to_queried = t_bundle.vout().iter().any(|tx_out| {
+                tx_out.recipient_address() == Some(derived_addr) && tx_out.value().into_u64() > 0
+            });
+            if !has_positive_output_to_queried {
                 continue;
             }
 
-            outcome.had_activity = true;
-
             if raw_tx.height < chunk_start {
+                outcome.had_activity = true;
                 continue;
             }
 
@@ -3534,9 +3731,16 @@ async fn stream_and_process_taddr_with_retry(
             );
 
             for (vout_idx, tx_out) in t_bundle.vout().iter().enumerate() {
+                let amount_zat = tx_out.value().into_u64();
+                if amount_zat == 0 {
+                    continue;
+                }
                 let Some(recipient) = tx_out.recipient_address() else {
                     continue;
                 };
+                if recipient == derived_addr {
+                    outcome.had_activity = true;
+                }
                 if !watched_taddrs.contains_key(&recipient) {
                     continue;
                 }
@@ -3545,15 +3749,11 @@ async fn stream_and_process_taddr_with_retry(
                 if prior_seen_outputs.contains(&key) || !outcome.seen_outputs.insert(key) {
                     continue;
                 }
-                let amount_zat = tx_out.value().into_u64();
-                if amount_zat == 0 {
-                    continue;
-                }
 
                 aggregate_validator.record_payment()?;
 
                 outcome.payments.push(DetectedPayment {
-                    network: network.as_str(),
+                    network: params.network.as_str(),
                     txid: txid.clone(),
                     pool: DetectedPool::Transparent,
                     output_index,
@@ -3608,10 +3808,65 @@ pub(crate) fn compute_next_pending_rollback_height(
     }
 }
 
+/// Resolves `--start-height` and `--full-history` safely:
+/// - Rejects `--start-height 0` and heights above `u32::MAX`.
+/// - Rejects using `--start-height` and `--full-history` together.
+/// - On `mainnet` and `testnet`, requires either explicit `--start-height` or explicit
+///   `--full-history` opt-in (never silently defaults to block 1).
+/// - On `regtest`, defaults to block 1 when neither flag is supplied.
+pub fn resolve_start_height(
+    network: CliNetwork,
+    start_height: Option<u64>,
+    full_history: bool,
+) -> Result<u64, ScanError> {
+    if start_height.is_some() && full_history {
+        return Err(ScanError::ConflictingStartHeightAndFullHistory);
+    }
+    match (network, start_height, full_history) {
+        (_, Some(0), _) => Err(ScanError::InvalidStartHeight { value: 0 }),
+        (_, Some(h), _) if u32::try_from(h).is_err() => {
+            Err(ScanError::InvalidStartHeight { value: h })
+        }
+        (_, Some(h), false) => Ok(h),
+        (_, Some(_), true) => Err(ScanError::ConflictingStartHeightAndFullHistory),
+        (_, None, true) => Ok(1),
+        (CliNetwork::Regtest, None, false) => Ok(1),
+        (CliNetwork::Mainnet | CliNetwork::Testnet, None, false) => {
+            Err(ScanError::MissingStartHeight {
+                network: network.as_str(),
+            })
+        }
+    }
+}
+
 /// Validates that `gap_limit` stays within `[DEFAULT_TRANSPARENT_GAP_LIMIT, MAX_GAP_LIMIT]`.
 pub fn validate_gap_limit(gap_limit: u32) -> Result<(), ScanError> {
     if !(DEFAULT_TRANSPARENT_GAP_LIMIT..=MAX_GAP_LIMIT).contains(&gap_limit) {
         return Err(ScanError::InvalidGapLimit(gap_limit));
+    }
+    Ok(())
+}
+
+/// Validates that `chunk_size` stays within `[MIN_SCAN_CHUNK_SIZE, MAX_SCAN_CHUNK_SIZE]`.
+pub fn validate_chunk_size(chunk_size: u64) -> Result<(), ScanError> {
+    if !(MIN_SCAN_CHUNK_SIZE..=MAX_SCAN_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(ScanError::InvalidChunkSize {
+            value: chunk_size,
+            min: MIN_SCAN_CHUNK_SIZE,
+            max: MAX_SCAN_CHUNK_SIZE,
+        });
+    }
+    Ok(())
+}
+
+/// Validates that `reorg_window` stays within `[MIN_REORG_WINDOW, MAX_REORG_WINDOW]`.
+pub fn validate_reorg_window(reorg_window: u64) -> Result<(), ScanError> {
+    if !(MIN_REORG_WINDOW..=MAX_REORG_WINDOW).contains(&reorg_window) {
+        return Err(ScanError::InvalidReorgWindow {
+            value: reorg_window,
+            min: MIN_REORG_WINDOW,
+            max: MAX_REORG_WINDOW,
+        });
     }
     Ok(())
 }
@@ -3687,17 +3942,21 @@ pub async fn scan_zaino_with_options(
     options: ScanRuntimeOptions,
 ) -> Result<ScanOutput, ScanError> {
     options.deadlines.validate()?;
+    options
+        .regtest_activations
+        .validate()
+        .map_err(ScanError::InvalidRegtestActivations)?;
+    let params = NetworkParams::new(network, options.regtest_activations);
     if options.allow_missing_prev_hash {
         eprintln!(
             "warning: --allow-missing-prev-hash is enabled; omitted prev_hash fields in CompactBlock streams will be accepted, weakening chain-continuity proof (malformed or mismatched prev_hash values still fail closed)"
         );
     }
     validate_gap_limit(gap_limit)?;
-    if chunk_size == 0 {
-        return Err(ScanError::InvalidChunkSize);
-    }
+    validate_chunk_size(chunk_size)?;
+    validate_reorg_window(reorg_window)?;
     if start_height == 0 {
-        return Err(ScanError::InvalidBlockHeight(0));
+        return Err(ScanError::InvalidStartHeight { value: 0 });
     }
     if requested_end_height == 0 {
         return Err(ScanError::InvalidBlockHeight(0));
@@ -3818,6 +4077,12 @@ pub async fn scan_zaino_with_options(
         .orchard()
         .as_ref()
         .map(orchard::keys::PreparedIncomingViewingKey::new);
+    let scanned_pools = ScannedPools {
+        transparent: uivk.has_transparent(),
+        sapling: prepared_sapling.is_some(),
+        orchard: prepared_orchard.is_some(),
+        ironwood: prepared_orchard.is_some(),
+    };
 
     let mut aggregate_taddr_validator = TransparentScanAggregateValidator::with_limits(
         max_taddr_total_txs,
@@ -3875,7 +4140,7 @@ pub async fn scan_zaino_with_options(
             let outcome = loop {
                 match stream_and_process_compact_chunk_with_retry(
                     client,
-                    network,
+                    params,
                     chunk_start,
                     chunk_end,
                     end_height,
@@ -3927,10 +4192,10 @@ pub async fn scan_zaino_with_options(
         if fetch_memos && !chunk_memo_targets.is_empty() {
             for (raw_txid, targets) in chunk_memo_targets {
                 let raw_tx = get_transaction_with_retry(client, raw_txid, &grpc_counter).await?;
-                apply_full_transaction_memos(
+                apply_full_transaction_memos_for_params(
                     raw_txid,
                     &raw_tx,
-                    network,
+                    params,
                     prepared_sapling.as_ref(),
                     prepared_orchard.as_ref(),
                     &targets,
@@ -3988,7 +4253,7 @@ pub async fn scan_zaino_with_options(
                     );
                     let addr_outcome = stream_and_process_taddr_with_retry(
                         client,
-                        network,
+                        params,
                         derived.address,
                         &derived.encoded,
                         query_start_height,
@@ -4097,7 +4362,7 @@ pub async fn scan_zaino_with_options(
 
         // Atomically commit this chunk's payments, checkpoints, and high-water mark to SQLite.
         // Only advances `max_used_transparent_index` for activity inside committed chunks.
-        let chunk_counts = store.record_scan_run_with_prev_hash_state(
+        let chunk_counts = store.record_scan_run_full(
             network.as_str(),
             endpoint,
             chunk_start,
@@ -4112,6 +4377,7 @@ pub async fn scan_zaino_with_options(
                 options.allow_missing_prev_hash,
                 chunk_missing_prev_hash_blocks,
             )),
+            Some(scanned_pools),
         )?;
         total_newly_inserted = total_newly_inserted
             .checked_add(chunk_counts.newly_inserted)
@@ -4151,6 +4417,55 @@ pub async fn scan_zaino_with_options(
     summary.compact_chunk_splits = total_compact_chunk_splits;
     summary.sapling_activation_override_used = options.sapling_activation_override_used;
 
+    let mut warnings = Vec::new();
+    let mut missing_pools = Vec::new();
+    if !scanned_pools.transparent {
+        missing_pools.push("transparent");
+    }
+    if !scanned_pools.sapling {
+        missing_pools.push("sapling");
+    }
+    if !scanned_pools.orchard {
+        missing_pools.push("orchard");
+    }
+    if !scanned_pools.ironwood {
+        missing_pools.push("ironwood");
+    }
+    if !missing_pools.is_empty() {
+        warnings.push(format!(
+            "WARNING: UIVK is missing pool component(s): {}; donations to those pool(s) were NOT scanned and will be recorded as 'not_scanned' in metadata.pool_coverage",
+            missing_pools.join(", ")
+        ));
+    }
+    let mut partial_activation_pools = Vec::new();
+    if scanned_pools.transparent && effective_start_height > 1 {
+        partial_activation_pools.push("transparent (activation 1)");
+    }
+    if scanned_pools.sapling
+        && let Some(act_h) = params.activation_height(NetworkUpgrade::Sapling)
+        && effective_start_height > u64::from(u32::from(act_h))
+    {
+        partial_activation_pools.push("sapling");
+    }
+    if scanned_pools.orchard
+        && let Some(act_h) = params.activation_height(NetworkUpgrade::Nu5)
+        && effective_start_height > u64::from(u32::from(act_h))
+    {
+        partial_activation_pools.push("orchard");
+    }
+    if scanned_pools.ironwood
+        && let Some(act_h) = params.activation_height(NetworkUpgrade::Nu6_3)
+        && effective_start_height > u64::from(u32::from(act_h))
+    {
+        partial_activation_pools.push("ironwood");
+    }
+    if !partial_activation_pools.is_empty() {
+        warnings.push(format!(
+            "warning: scan started at height {effective_start_height}, after block 1 / pool activation for {}; receipts before height {effective_start_height} are NOT covered unless this is at or before the wallet birthday height",
+            partial_activation_pools.join(", ")
+        ));
+    }
+
     Ok(ScanOutput {
         network: network.as_str(),
         endpoint: endpoint.to_string(),
@@ -4163,6 +4478,13 @@ pub async fn scan_zaino_with_options(
         fetch_memos,
         reorg_detected,
         reorg_rollback_height,
+        pools: ScanPoolPresence {
+            transparent: scanned_pools.transparent,
+            sapling: scanned_pools.sapling,
+            orchard: scanned_pools.orchard,
+            ironwood: scanned_pools.ironwood,
+        },
+        warnings,
         summary,
         block_checkpoints: last_checkpoint.into_iter().collect(),
         max_used_transparent_index: committed_max_used_tidx,
@@ -7843,6 +8165,7 @@ mod tests {
             Box::pin(async move {
                 Ok(Response::new(LightdInfo {
                     chain_name: "regtest".to_string(),
+                    sapling_activation_height: 1,
                     block_height: tip,
                     ..Default::default()
                 }))
@@ -9944,5 +10267,210 @@ mod tests {
                 p.limitations
             );
         }
+    }
+
+    #[test]
+    fn issue15_start_height_required_on_mainnet_testnet_and_rejects_zero() {
+        use super::{ScanError, resolve_start_height};
+
+        assert!(matches!(
+            resolve_start_height(CliNetwork::Mainnet, None, false),
+            Err(ScanError::MissingStartHeight { network: "mainnet" })
+        ));
+        assert!(matches!(
+            resolve_start_height(CliNetwork::Testnet, None, false),
+            Err(ScanError::MissingStartHeight { network: "testnet" })
+        ));
+        assert_eq!(
+            resolve_start_height(CliNetwork::Mainnet, None, true).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_start_height(CliNetwork::Testnet, None, true).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_start_height(CliNetwork::Mainnet, Some(2_720_000), false).unwrap(),
+            2_720_000
+        );
+        assert_eq!(
+            resolve_start_height(CliNetwork::Regtest, None, false).unwrap(),
+            1
+        );
+        for net in [
+            CliNetwork::Mainnet,
+            CliNetwork::Testnet,
+            CliNetwork::Regtest,
+        ] {
+            assert!(matches!(
+                resolve_start_height(net, Some(0), false),
+                Err(ScanError::InvalidStartHeight { value: 0 })
+            ));
+            assert!(matches!(
+                resolve_start_height(net, Some(u64::from(u32::MAX) + 1), false),
+                Err(ScanError::InvalidStartHeight { .. })
+            ));
+            assert!(matches!(
+                resolve_start_height(net, Some(10), true),
+                Err(ScanError::ConflictingStartHeightAndFullHistory)
+            ));
+        }
+    }
+
+    #[test]
+    fn issue15_bounds_reject_zero_and_absurd_chunk_reorg_values() {
+        use super::{
+            MAX_REORG_WINDOW, MAX_SCAN_CHUNK_SIZE, ScanError, validate_chunk_size,
+            validate_reorg_window,
+        };
+
+        assert!(validate_chunk_size(1).is_ok());
+        assert!(validate_chunk_size(MAX_SCAN_CHUNK_SIZE).is_ok());
+        let err_c0 = validate_chunk_size(0).unwrap_err();
+        assert!(matches!(
+            err_c0,
+            ScanError::InvalidChunkSize { value: 0, .. }
+        ));
+        assert!(err_c0.to_string().contains("--chunk-size"));
+        let err_chi = validate_chunk_size(MAX_SCAN_CHUNK_SIZE + 1).unwrap_err();
+        assert!(matches!(err_chi, ScanError::InvalidChunkSize { .. }));
+        assert!(err_chi.to_string().contains("--chunk-size"));
+
+        assert!(validate_reorg_window(1).is_ok());
+        assert!(validate_reorg_window(MAX_REORG_WINDOW).is_ok());
+        let err_r0 = validate_reorg_window(0).unwrap_err();
+        assert!(matches!(
+            err_r0,
+            ScanError::InvalidReorgWindow { value: 0, .. }
+        ));
+        assert!(err_r0.to_string().contains("--reorg-window"));
+        let err_rhi = validate_reorg_window(MAX_REORG_WINDOW + 1).unwrap_err();
+        assert!(matches!(err_rhi, ScanError::InvalidReorgWindow { .. }));
+        assert!(err_rhi.to_string().contains("--reorg-window"));
+    }
+
+    #[test]
+    fn issue15_regtest_lightd_info_validates_activation_height_and_branch_id() {
+        use super::validate_lightd_info_for_params;
+        use crate::network::{NetworkParams, RegtestActivationHeights};
+
+        let default_regtest = NetworkParams::default_for(CliNetwork::Regtest);
+        // Matching default sapling_activation_height=1 and NU6.3 branch id at tip 100 succeeds.
+        assert!(
+            validate_lightd_info_for_params(default_regtest, "regtest", 1, "37a5165b", 100, false)
+                .is_ok()
+        );
+        // Wrong sapling_activation_height fails naming the flag.
+        let err_s =
+            validate_lightd_info_for_params(default_regtest, "regtest", 10, "37a5165b", 100, false)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_s.contains("--regtest-sapling-activation-height"),
+            "{err_s}"
+        );
+        // Custom regtest activation heights matching the node succeed.
+        let custom = NetworkParams::new(
+            CliNetwork::Regtest,
+            RegtestActivationHeights {
+                sapling: 10,
+                canopy: 20,
+                nu5: 30,
+                nu6_3: 40,
+                nu7: None,
+                nu8: None,
+            },
+        );
+        assert!(
+            validate_lightd_info_for_params(custom, "test", 10, "37a5165b", 100, false).is_ok()
+        );
+        // Branch ID mismatch at tip fails closed.
+        let err_b = validate_lightd_info_for_params(custom, "test", 10, "37a5165b", 25, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_b.contains("consensus_branch_id"), "{err_b}");
+    }
+
+    #[tokio::test]
+    async fn issue15_zero_value_transparent_output_does_not_trigger_gap_limit_activity() {
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public example UIVK");
+        let addrs =
+            crate::keys::derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 20)
+                .expect("derive batch 0..20");
+        // Send a 0-zat output to index 0 (which previously set outcome.had_activity = true!).
+        let zero_tx = build_taddr_payment_tx_bytes(&addrs[0].encoded, 0, 5);
+        let mut scripts: TaddrAttemptScripts = HashMap::new();
+        scripts.insert(
+            addrs[0].encoded.clone(),
+            vec![vec![Ok(RawTransaction {
+                data: zero_tx,
+                height: 5,
+            })]],
+        );
+
+        let mut mock = ScriptedTaddrMock::new(10);
+        mock.scripts = Arc::new(scripts);
+        let (endpoint, handle) = spawn_scripted_mock(mock).await;
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&endpoint, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect mock");
+        let mut store = AuditStore::open_in_memory().expect("open mem db");
+        let out = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &endpoint,
+            1,
+            tip,
+            tip,
+            20,
+            10,
+            100,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("scan must succeed");
+
+        assert_eq!(out.summary.transparent.count, 0);
+        assert_eq!(
+            out.max_used_transparent_index, None,
+            "zero-value transparent output must NOT advance max_used_transparent_index"
+        );
+        assert_eq!(
+            out.transparent_addresses_scanned, 20,
+            "zero-value transparent output must NOT trigger a second gap-limit batch"
+        );
+        handle.abort();
+    }
+
+    #[test]
+    fn issue16_memo_sanitization_strips_unicode_bidi_controls() {
+        // Pure-ASCII source using \u{...} escapes for Bidi overrides, isolates, and zero-width marks.
+        let payload = "Hello \u{202E}dlrow\u{202C} \u{2066}iso\u{2069}\u{200B}!";
+        let mut raw = [0u8; 512];
+        raw[..payload.len()].copy_from_slice(payload.as_bytes());
+        let (status, text) = super::parse_decrypted_memo(&raw);
+        assert_eq!(status, super::MemoStatus::Text);
+        let cleaned = text.expect("sanitized memo text");
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains('\u{202C}'));
+        assert!(!cleaned.contains('\u{2066}'));
+        assert!(!cleaned.contains('\u{2069}'));
+        assert!(!cleaned.contains('\u{200B}'));
+        assert_eq!(cleaned, "Hello dlrow iso!");
+
+        // Only Bidi/invisible controls -> treated as empty.
+        let only_bidi = "\u{FEFF}\u{202E}\u{200B}\u{202C}";
+        let mut raw_empty = [0u8; 512];
+        raw_empty[..only_bidi.len()].copy_from_slice(only_bidi.as_bytes());
+        assert_eq!(
+            super::parse_decrypted_memo(&raw_empty),
+            (super::MemoStatus::Empty, None)
+        );
     }
 }
