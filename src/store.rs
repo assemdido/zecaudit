@@ -173,11 +173,16 @@ pub(crate) fn compute_effective_transparent_gap_limit(
     Ok(effective_min)
 }
 
+fn run_overlaps_ranges(start: u64, end: u64, ranges: &[(u64, u64)]) -> bool {
+    ranges.iter().any(|&(rs, re)| start <= re && end >= rs)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredPrevHashOverrideSummary {
     pub used: bool,
     pub affected_scan_runs: usize,
     pub missing_prev_hash_blocks: u64,
+    pub unrecorded_scan_runs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1939,20 +1944,34 @@ impl AuditStore {
             (allow_col, blocks_col)
         };
 
-        let missing_prev_hash_override = if has_allow_col && has_blocks_col {
+        let missing_prev_hash_override = if !has_allow_col && !has_blocks_col {
+            None
+        } else if has_allow_col != has_blocks_col {
+            return Err(StoreError::CorruptScanRunMetadata {
+                network: target_network,
+                run_id: 0,
+                detail: "scan_runs has only one of allow_missing_prev_hash or missing_prev_hash_blocks (partially migrated schema)".to_string(),
+            });
+        } else {
             let mut stmt = tx.prepare(
-                "SELECT id, allow_missing_prev_hash, missing_prev_hash_blocks
+                "SELECT id, start_height, end_height, allow_missing_prev_hash, missing_prev_hash_blocks
                  FROM scan_runs
                  WHERE network = ?1",
             )?;
             let mut rows = stmt.query(params![target_network])?;
-            let mut override_used_runs = 0usize;
+            let mut recorded_runs = 0usize;
+            let mut affected_scan_runs = 0usize;
             let mut unrecorded_runs = 0usize;
             let mut total_missing_blocks = 0u64;
             while let Some(row) = rows.next()? {
                 let run_id: i64 = row.get(0)?;
-                let flag_opt: Option<i64> = row.get(1)?;
-                let blocks_opt: Option<i64> = row.get(2)?;
+                let start = i64_to_u64(row.get::<_, i64>(1)?, "start_height")?;
+                let end = i64_to_u64(row.get::<_, i64>(2)?, "end_height")?;
+                if !run_overlaps_ranges(start, end, &coverage.scanned_ranges) {
+                    continue;
+                }
+                let flag_opt: Option<i64> = row.get(3)?;
+                let blocks_opt: Option<i64> = row.get(4)?;
                 match (flag_opt, blocks_opt) {
                     (None, None) => {
                         unrecorded_runs = unrecorded_runs
@@ -1979,10 +1998,15 @@ impl AuditStore {
                                 ),
                             });
                         }
-                        if flag == 1 {
-                            override_used_runs =
-                                override_used_runs.checked_add(1).ok_or_else(|| {
-                                    StoreError::IntegerOverflow("override_used_runs".into())
+                        recorded_runs = recorded_runs
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::IntegerOverflow("recorded_runs".into()))?;
+                        // Strict semantics: only runs that actually accepted >= 1 block lacking
+                        // prev_hash count as affected or set used=true.
+                        if blocks > 0 {
+                            affected_scan_runs =
+                                affected_scan_runs.checked_add(1).ok_or_else(|| {
+                                    StoreError::IntegerOverflow("affected_scan_runs".into())
                                 })?;
                             total_missing_blocks =
                                 total_missing_blocks.checked_add(blocks).ok_or_else(|| {
@@ -1999,24 +2023,16 @@ impl AuditStore {
                     }
                 }
             }
-            if override_used_runs > 0 {
-                Some(StoredPrevHashOverrideSummary {
-                    used: true,
-                    affected_scan_runs: override_used_runs,
-                    missing_prev_hash_blocks: total_missing_blocks,
-                })
-            } else if unrecorded_runs == 0 {
-                Some(StoredPrevHashOverrideSummary {
-                    used: false,
-                    affected_scan_runs: 0,
-                    missing_prev_hash_blocks: 0,
-                })
-            } else {
-                // Legacy unrecorded runs exist and none recorded override=true: cannot prove unused.
+            if recorded_runs == 0 {
                 None
+            } else {
+                Some(StoredPrevHashOverrideSummary {
+                    used: affected_scan_runs > 0,
+                    affected_scan_runs,
+                    missing_prev_hash_blocks: total_missing_blocks,
+                    unrecorded_scan_runs: unrecorded_runs,
+                })
             }
-        } else {
-            None
         };
 
         Ok(Some(ReportSnapshot {

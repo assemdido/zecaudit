@@ -6420,6 +6420,7 @@ mod tests {
                 used: true,
                 affected_scan_runs: 1,
                 missing_prev_hash_blocks: 1,
+                unrecorded_scan_runs: 0,
             })
         );
 

@@ -101,7 +101,7 @@ enum Commands {
         db: PathBuf,
     },
 
-    /// Generate a new Ed25519 signing keypair explicitly with restrictive permissions (fails if key already exists).
+    /// Generate a new Ed25519 signing keypair explicitly with restrictive permissions on Unix (0600 key, 0700 new parent dirs; Windows inherits ACLs). Requires filesystem hard-link support and fails if key already exists.
     InitSigningKey {
         /// Path where the new Ed25519 signing key file will be created.
         #[arg(long, default_value = ".secrets/signing.key")]
@@ -122,7 +122,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         generate_signing_key: bool,
 
-        /// Output directory where audit_report.json, audit_report.csv, and audit_report.pdf will be written atomically as a bundle.
+        /// Dedicated output directory where audit_report.json, audit_report.csv, and audit_report.pdf will be published (no non-bundle files allowed).
         #[arg(long, default_value = "./reports_out")]
         out_dir: PathBuf,
 
@@ -205,6 +205,7 @@ fn execute_verify_report(
             if let Some(warning) = result.legacy_warning() {
                 stderr_lines.push(warning);
             }
+            stderr_lines.extend(result.pdf_warnings);
             (exit_code, Some(verdict_line), stderr_lines)
         }
         Err(err) => (
@@ -324,6 +325,9 @@ async fn main() -> ExitCode {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
                     println!("{json}");
+                    for warning in &result.warnings {
+                        eprintln!("{warning}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(_) => {
@@ -358,6 +362,9 @@ async fn main() -> ExitCode {
             Ok(result) => match serde_json::to_string_pretty(&result) {
                 Ok(json) => {
                     println!("{json}");
+                    for warning in &result.warnings {
+                        eprintln!("{warning}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(_) => {
@@ -3582,6 +3589,8 @@ mod tests {
             crate::report::REPORT_SCHEMA_VERSION_1_0_0.to_string();
         empty_csv_report.methodology_and_limitations.cryptographic_integrity =
             "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.".to_string();
+        empty_csv_report.methodology_and_limitations.data_completeness =
+            "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height). Export fails closed if any stored donation falls outside metadata.scanned_ranges.".to_string();
         empty_csv_report.metadata.pool_coverage = None;
         empty_csv_report.metadata.missing_prev_hash_override = None;
         empty_csv_report.bundle_manifest = None;

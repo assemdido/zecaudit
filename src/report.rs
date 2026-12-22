@@ -70,6 +70,8 @@ pub struct MissingPrevHashOverride {
     pub used: bool,
     pub affected_scan_runs: usize,
     pub missing_prev_hash_blocks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecorded_scan_runs: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -233,6 +235,8 @@ pub struct ExportResult {
     pub csv_sha256: String,
     pub pdf_sha256: String,
     pub payments_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -241,6 +245,8 @@ pub struct SigningKeyInitResult {
     pub algorithm: &'static str,
     pub public_key_hex: String,
     pub signing_key_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -269,6 +275,8 @@ pub struct VerificationResult {
     pub verdict: VerifyVerdict,
     pub signing_key_fingerprint: String,
     pub legacy_exemptions: Vec<String>,
+    pub pdf_verified: bool,
+    pub pdf_warnings: Vec<String>,
     pub report: SignedAuditReport,
 }
 
@@ -971,11 +979,29 @@ where
         }
     }
 
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
     for dir in missing.into_iter().rev() {
-        match fs::create_dir(&dir) {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
             Ok(()) => {
-                set_dir_mode(&dir).map_err(|_| ReportError::KeyPermissionFailed)?;
-                fsync_dir(normalized_parent_dir(&dir)).map_err(|_| ReportError::KeyIoFailed)?;
+                created_dirs.push(dir.clone());
+                if set_dir_mode(&dir).is_err() {
+                    for created in created_dirs.into_iter().rev() {
+                        let _ = fs::remove_dir(&created);
+                    }
+                    return Err(ReportError::KeyPermissionFailed);
+                }
+                if fsync_dir(normalized_parent_dir(&dir)).is_err() {
+                    for created in created_dirs.into_iter().rev() {
+                        let _ = fs::remove_dir(&created);
+                    }
+                    return Err(ReportError::KeyIoFailed);
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 let meta = fs::symlink_metadata(&dir).map_err(|_| ReportError::KeyIoFailed)?;
@@ -985,11 +1011,71 @@ where
                 if !meta.is_dir() {
                     return Err(ReportError::KeyIoFailed);
                 }
+                // Re-impose 0700 on a newly created directory created concurrently during the race
+                // so a retry or racing creator cannot proceed with permissive permissions.
+                set_dir_mode(&dir).map_err(|_| ReportError::KeyPermissionFailed)?;
             }
-            Err(_) => return Err(ReportError::KeyIoFailed),
+            Err(_) => {
+                for created in created_dirs.into_iter().rev() {
+                    let _ = fs::remove_dir(&created);
+                }
+                return Err(ReportError::KeyIoFailed);
+            }
         }
     }
     Ok(())
+}
+
+fn is_signing_key_temp_name(entry_name: &str, key_file_name: &str) -> Option<u32> {
+    let prefix = format!(".{key_file_name}.tmp.");
+    let rest = entry_name.strip_prefix(&prefix)?;
+    let (pid_str, hex_suffix) = rest.split_once('.')?;
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if hex_suffix.len() != 32
+        || !hex_suffix
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    pid_str.parse::<u32>().ok()
+}
+
+fn detect_stale_signing_key_temp_files(parent: &Path, key_file_name: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let current_pid = std::process::id();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return warnings;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(pid) = is_signing_key_temp_name(name_str, key_file_name) else {
+            continue;
+        };
+        // Skip temp files belonging to this active process (e.g., concurrent in-process threads).
+        if pid == current_pid {
+            continue;
+        }
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => warnings.push(format!(
+                "warning: detected stale signing-key temp entry '{}' (symlink; not followed or removed). Inspect and remove it manually if unused.",
+                path.display()
+            )),
+            Ok(_) => warnings.push(format!(
+                "warning: detected stale signing-key temp file '{}' left by an interrupted process (pid {pid}). Inspect and securely remove it manually if unused.",
+                path.display()
+            )),
+            Err(_) => {}
+        }
+    }
+    warnings.sort();
+    warnings
 }
 
 fn random_hex_16() -> String {
@@ -1000,15 +1086,15 @@ fn random_hex_16() -> String {
 
 /// Writes `key_hex` atomically to `key_file` using a unique `create_new` temp file in the same
 /// directory, fatal `0600` permissions on Unix, `fsync`, non-overwriting `hard_link` publish,
-/// temp unlink, and directory `fsync`. Returns `Ok(true)` if this call created `key_file`,
-/// or `Ok(false)` if another writer won the race and `exclusive` is `false`.
+/// temp unlink, and directory `fsync`. Returns `Ok((true, warnings))` if this call created
+/// `key_file`, or `Ok((false, warnings))` if another writer won the race and `exclusive` is `false`.
 fn write_signing_key_atomic_with_hooks<FD, FF>(
     key_file: &Path,
     key_hex: &str,
     exclusive: bool,
     set_dir_mode: FD,
     mut set_file_mode: FF,
-) -> Result<bool, ReportError>
+) -> Result<(bool, Vec<String>), ReportError>
 where
     FD: FnMut(&Path) -> std::io::Result<()>,
     FF: FnMut(&File) -> std::io::Result<()>,
@@ -1021,6 +1107,7 @@ where
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or(ReportError::KeyIoFailed)?;
+    let warnings = detect_stale_signing_key_temp_files(parent, file_name);
     let tmp_path = parent.join(format!(
         ".{file_name}.tmp.{}.{}",
         std::process::id(),
@@ -1059,7 +1146,7 @@ where
         Ok(()) => {
             fs::remove_file(&tmp_path).map_err(|_| ReportError::KeyIoFailed)?;
             fsync_dir(parent).map_err(|_| ReportError::KeyIoFailed)?;
-            Ok(true)
+            Ok((true, warnings))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = fs::remove_file(&tmp_path);
@@ -1068,7 +1155,7 @@ where
                     key_file.display().to_string(),
                 ))
             } else {
-                Ok(false)
+                Ok((false, warnings))
             }
         }
         Err(_) => {
@@ -1170,7 +1257,7 @@ pub fn init_signing_key(key_file: &Path) -> Result<SigningKeyInitResult, ReportE
     let signing_key = SigningKey::from_bytes(&seed);
     let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
-    write_signing_key_atomic_with_hooks(
+    let (_won, warnings) = write_signing_key_atomic_with_hooks(
         key_file,
         &key_hex,
         true,
@@ -1187,15 +1274,13 @@ pub fn init_signing_key(key_file: &Path) -> Result<SigningKeyInitResult, ReportE
         algorithm: SIGNATURE_ALGORITHM,
         public_key_hex,
         signing_key_fingerprint: fingerprint,
+        warnings,
     })
 }
 
-/// Loads an existing Ed25519 signing key or generates a new one atomically with 0600 permissions
-/// on Unix. Concurrent first-run callers race cleanly so exactly one key wins and losing callers
-/// load the winning key without ever observing a partial file.
-/// All intermediate private key material is wrapped in `Zeroizing` and cleared on drop.
-/// Never prints or includes raw private key bytes in errors or logs.
-pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool), ReportError> {
+fn load_or_generate_signing_key_with_warnings(
+    key_file: &Path,
+) -> Result<(SigningKey, bool, Vec<String>), ReportError> {
     reject_symlinked_path_and_parents(key_file)?;
     match fs::symlink_metadata(key_file) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -1203,7 +1288,7 @@ pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool
                 key_file.display().to_string(),
             ));
         }
-        Ok(_) => return Ok((load_existing_signing_key(key_file)?, false)),
+        Ok(_) => return Ok((load_existing_signing_key(key_file)?, false, Vec::new())),
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
             return Err(ReportError::KeyIoFailed);
         }
@@ -1215,7 +1300,7 @@ pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool
     let signing_key = SigningKey::from_bytes(&seed);
     let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
-    let won = write_signing_key_atomic_with_hooks(
+    let (won, warnings) = write_signing_key_atomic_with_hooks(
         key_file,
         &key_hex,
         false,
@@ -1224,10 +1309,20 @@ pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool
     )?;
 
     if won {
-        Ok((signing_key, true))
+        Ok((signing_key, true, warnings))
     } else {
-        Ok((load_existing_signing_key(key_file)?, false))
+        Ok((load_existing_signing_key(key_file)?, false, warnings))
     }
+}
+
+/// Loads an existing Ed25519 signing key or generates a new one atomically with 0600 permissions
+/// on Unix. Concurrent first-run callers race cleanly so exactly one key wins and losing callers
+/// load the winning key without ever observing a partial file.
+/// All intermediate private key material is wrapped in `Zeroizing` and cleared on drop.
+/// Never prints or includes raw private key bytes in errors or logs.
+#[cfg(test)]
+pub fn load_or_generate_signing_key(key_file: &Path) -> Result<(SigningKey, bool), ReportError> {
+    load_or_generate_signing_key_with_warnings(key_file).map(|(sk, generated, _)| (sk, generated))
 }
 
 /// Extracts the Ed25519 public key (hex) from `key_file` and writes it atomically to `out_path`
@@ -1291,12 +1386,20 @@ fn default_methodology_for_schema(
     unscanned_gaps: &[String],
 ) -> MethodologyAndLimitations {
     let data_completeness = if unscanned_gaps.is_empty() {
-        "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height). Export fails closed if any stored donation falls outside metadata.scanned_ranges.".to_string()
+        let mut s = "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height). Export fails closed if any stored donation falls outside metadata.scanned_ranges.".to_string();
+        if schema_version != REPORT_SCHEMA_VERSION_1_0_0 {
+            s.push_str(" When present, metadata.missing_prev_hash_override reports totals across recorded surviving scan runs contributing to covered height intervals (counts may still reflect overlapping rescans), while unrecorded_scan_runs discloses contributing runs lacking recorded override metadata (omitting missing_prev_hash_override means no contributing run recorded override metadata, never that the override was unused).");
+        }
+        s
     } else {
-        format!(
+        let mut s = format!(
             "Data Completeness: WARNING -- INCOMPLETE COVERAGE DETECTED. This database contains disjoint scanned block ranges with unscanned gaps ({}). Export fails closed if any stored donation falls outside metadata.scanned_ranges (before start_height, inside an unscanned gap, or above end_height), so donations confirmed inside those unscanned block heights are not included in this report. Furthermore, completeness always depends on scanning from the true wallet creation (birthday) height through the target end height using a trustworthy, fully synced Zaino indexer (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height).",
             unscanned_gaps.join(", ")
-        )
+        );
+        if schema_version != REPORT_SCHEMA_VERSION_1_0_0 {
+            s.push_str(" When present, metadata.missing_prev_hash_override reports totals across recorded surviving scan runs contributing to covered height intervals (counts may still reflect overlapping rescans), while unrecorded_scan_runs discloses contributing runs lacking recorded override metadata (omitting missing_prev_hash_override means no contributing run recorded override metadata, never that the override was unused).");
+        }
+        s
     };
     let cryptographic_integrity = if schema_version == REPORT_SCHEMA_VERSION_1_0_0 {
         "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.".to_string()
@@ -1682,56 +1785,111 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), ReportError> {
     write_file_atomic_with_mode(target, bytes, 0o600)
 }
 
-/// Validates and normalizes `out_dir` for atomic bundle publication without side effects.
-/// Rejects symlinks anywhere in `out_dir` or its ancestors, non-directory targets, bare
-/// roots (`.`, `..`, `/`), and existing directories containing files outside the bundle set.
-fn normalize_and_validate_bundle_out_dir(
-    out_dir: &Path,
-) -> Result<(PathBuf, PathBuf), ReportError> {
-    reject_symlinked_path_and_parents(out_dir)?;
-    let normalized: PathBuf = out_dir.components().collect();
-    if normalized.file_name().is_none() {
+/// Validates that `dir` is a real (non-symlink) directory containing only expected bundle files
+/// (`audit_report.json`, `audit_report.csv`, `audit_report.pdf`) with no symlinks or foreign entries.
+fn validate_bundle_dir_contents(dir: &Path) -> Result<Vec<PathBuf>, ReportError> {
+    let meta =
+        fs::symlink_metadata(dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+    if meta.file_type().is_symlink() {
+        return Err(ReportError::SymlinkNotAllowed(dir.display().to_string()));
+    }
+    if !meta.is_dir() {
         return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
-            "output directory '{}' must be a named directory (not '.', '..', or root)",
-            out_dir.display()
+            "output path '{}' exists and is not a directory",
+            dir.display()
         )));
     }
+    let mut files = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        let name = entry.file_name();
+        let name_str = name.to_str().unwrap_or("");
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        let item_meta = fs::symlink_metadata(&path)
+            .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        if ft.is_symlink() || item_meta.file_type().is_symlink() {
+            return Err(ReportError::SymlinkNotAllowed(path.display().to_string()));
+        }
+        if !BUNDLE_FILENAMES.contains(&name_str) || !ft.is_file() || !item_meta.is_file() {
+            return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
+                "output directory '{}' contains unexpected non-bundle entry '{}'; use a dedicated report directory",
+                dir.display(),
+                entry.file_name().to_string_lossy()
+            )));
+        }
+        files.push(path);
+    }
+    Ok(files)
+}
+
+/// Removes a bundle directory ONLY after re-validating that it contains strictly expected bundle
+/// files and no symlinks or foreign entries. Never calls recursive `remove_dir_all`.
+fn remove_validated_bundle_dir(dir: &Path) -> Result<(), ReportError> {
+    let files = validate_bundle_dir_contents(dir)?;
+    for path in files {
+        fs::remove_file(&path).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    }
+    fs::remove_dir(dir).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+    Ok(())
+}
+
+fn is_scoped_bundle_temp_name(entry_name: &str, kind: &str, out_dir_name: &str) -> bool {
+    let prefix = format!(".zecaudit_bundle_{kind}.{out_dir_name}.");
+    let Some(rest) = entry_name.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some((pid_str, hex_suffix)) = rest.split_once('.') else {
+        return false;
+    };
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    hex_suffix.len() == 32
+        && hex_suffix
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Validates and normalizes `out_dir` for atomic bundle publication without side effects.
+/// Rejects symlinks anywhere in `out_dir` or its ancestors, non-directory targets, bare
+/// roots (`.`, `..`, `/`), non-UTF-8 directory names, and existing directories containing
+/// files outside the bundle set.
+fn normalize_and_validate_bundle_out_dir(
+    out_dir: &Path,
+) -> Result<(PathBuf, PathBuf, String), ReportError> {
+    reject_symlinked_path_and_parents(out_dir)?;
+    let normalized: PathBuf = out_dir.components().collect();
+    let Some(out_dir_name) = normalized
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string)
+    else {
+        return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
+            "output directory '{}' must be a named UTF-8 directory (not '.', '..', or root)",
+            out_dir.display()
+        )));
+    };
     match fs::symlink_metadata(&normalized) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(ReportError::SymlinkNotAllowed(
-                    normalized.display().to_string(),
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
-                    "output path '{}' exists and is not a directory",
-                    normalized.display()
-                )));
-            }
-            let entries = fs::read_dir(&normalized)
-                .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
-            for entry in entries {
-                let entry = entry.map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
-                let name = entry.file_name();
-                let name_str = name.to_str().unwrap_or("");
-                let ft = entry
-                    .file_type()
-                    .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
-                if !BUNDLE_FILENAMES.contains(&name_str) || !ft.is_file() || ft.is_symlink() {
-                    return Err(ReportError::OutDirNotDedicatedBundleDir(format!(
-                        "output directory '{}' contains unexpected non-bundle entry '{}'; use a dedicated report directory",
-                        normalized.display(),
-                        entry.file_name().to_string_lossy()
-                    )));
-                }
-            }
+        Ok(_) => {
+            let _ = validate_bundle_dir_contents(&normalized)?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(ReportError::OutDirCreateFailed(err.to_string())),
     }
     let parent = normalized_parent_dir(&normalized).to_path_buf();
-    Ok((normalized, parent))
+    Ok((normalized, parent, out_dir_name))
+}
+
+#[derive(Debug)]
+struct PublishedBundle {
+    json_path: PathBuf,
+    csv_path: PathBuf,
+    pdf_path: PathBuf,
+    warnings: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1744,6 +1902,80 @@ enum BundleCrashPoint {
     BackupRenameRollback,
     BackupRenameHardCrash,
     PublishBeforeCleanup,
+    PostPublishFsyncFailure,
+    PostPublishCleanupFailure,
+    InjectForeignFileInBackup,
+}
+
+fn recover_and_cleanup_bundle_temps(
+    normalized: &Path,
+    parent: &Path,
+    out_dir_name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(), ReportError> {
+    let entries = match fs::read_dir(parent) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(ReportError::OutDirCreateFailed(err.to_string())),
+    };
+    let mut orphan_backups = Vec::new();
+    let mut stale_stagings = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if is_scoped_bundle_temp_name(name_str, "backup", out_dir_name) {
+            orphan_backups.push(entry.path());
+        } else if is_scoped_bundle_temp_name(name_str, "staging", out_dir_name) {
+            stale_stagings.push(entry.path());
+        }
+    }
+    orphan_backups.sort();
+    stale_stagings.sort();
+
+    let out_missing = match fs::symlink_metadata(normalized) {
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => return Err(ReportError::OutDirCreateFailed(err.to_string())),
+    };
+
+    if out_missing && !orphan_backups.is_empty() {
+        if orphan_backups.len() > 1 {
+            return Err(ReportError::WriteReportFailed(format!(
+                "multiple orphan backup directories found for '{}' ({} found); inspect and recover manually before exporting",
+                normalized.display(),
+                orphan_backups.len()
+            )));
+        }
+        let backup = &orphan_backups[0];
+        let _ = validate_bundle_dir_contents(backup)?;
+        fs::rename(backup, normalized).map_err(|e| {
+            ReportError::WriteReportFailed(format!(
+                "failed to recover orphan backup '{}' to '{}': {e}",
+                backup.display(),
+                normalized.display()
+            ))
+        })?;
+        fsync_dir(parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        warnings.push(format!(
+            "warning: recovered orphan backup bundle '{}' back to '{}' after a previous interrupted export",
+            backup.display(),
+            normalized.display()
+        ));
+    }
+
+    for stale in stale_stagings {
+        remove_validated_bundle_dir(&stale)?;
+        fsync_dir(parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        warnings.push(format!(
+            "warning: removed stale staging directory '{}' left by a previous interrupted export",
+            stale.display()
+        ));
+    }
+
+    Ok(())
 }
 
 fn write_bundle_file_in_staging(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), ReportError> {
@@ -1777,13 +2009,16 @@ fn publish_report_bundle_inner(
     csv_bytes: &[u8],
     pdf_bytes: &[u8],
     #[cfg(test)] crash_point: Option<BundleCrashPoint>,
-) -> Result<(PathBuf, PathBuf, PathBuf), ReportError> {
-    let (normalized, parent) = normalize_and_validate_bundle_out_dir(out_dir)?;
+) -> Result<PublishedBundle, ReportError> {
+    let (normalized, parent, out_dir_name) = normalize_and_validate_bundle_out_dir(out_dir)?;
 
     if !parent.as_os_str().is_empty() && parent != Path::new(".") {
         ensure_private_parent_dir_with_hook(&parent, apply_dir_mode_0700)
             .map_err(|e| ReportError::OutDirCreateFailed(e.to_string()))?;
     }
+
+    let mut warnings = Vec::new();
+    recover_and_cleanup_bundle_temps(&normalized, &parent, &out_dir_name, &mut warnings)?;
 
     #[cfg(unix)]
     let existing_mode = fs::symlink_metadata(&normalized).ok().map(|m| {
@@ -1805,7 +2040,7 @@ fn publish_report_bundle_inner(
     }
 
     let staging_dir = parent.join(format!(
-        ".zecaudit_bundle_staging.{}.{}",
+        ".zecaudit_bundle_staging.{out_dir_name}.{}.{}",
         std::process::id(),
         random_hex_16()
     ));
@@ -1815,33 +2050,33 @@ fn publish_report_bundle_inner(
         use std::os::unix::fs::PermissionsExt;
         let mode = existing_mode.unwrap_or(0o700);
         if let Err(err) = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(mode)) {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = remove_validated_bundle_dir(&staging_dir);
             return Err(ReportError::OutDirCreateFailed(err.to_string()));
         }
     }
 
     let stage_res: Result<(), ReportError> = (|| {
-        write_bundle_file_in_staging(&staging_dir, "audit_report.csv", csv_bytes)?;
         #[cfg(test)]
         if crash_point == Some(BundleCrashPoint::CsvWrite) {
+            return Err(ReportError::WriteReportFailed(
+                "simulated crash before csv write".to_string(),
+            ));
+        }
+        write_bundle_file_in_staging(&staging_dir, "audit_report.csv", csv_bytes)?;
+        #[cfg(test)]
+        if crash_point == Some(BundleCrashPoint::JsonWrite) {
             return Err(ReportError::WriteReportFailed(
                 "simulated crash after csv write".to_string(),
             ));
         }
         write_bundle_file_in_staging(&staging_dir, "audit_report.json", json_bytes)?;
         #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::JsonWrite) {
+        if crash_point == Some(BundleCrashPoint::PdfWrite) {
             return Err(ReportError::WriteReportFailed(
                 "simulated crash after json write".to_string(),
             ));
         }
         write_bundle_file_in_staging(&staging_dir, "audit_report.pdf", pdf_bytes)?;
-        #[cfg(test)]
-        if crash_point == Some(BundleCrashPoint::PdfWrite) {
-            return Err(ReportError::WriteReportFailed(
-                "simulated crash after pdf write".to_string(),
-            ));
-        }
         fsync_dir(&staging_dir).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
         #[cfg(test)]
         if crash_point == Some(BundleCrashPoint::StagingFsync) {
@@ -1853,13 +2088,13 @@ fn publish_report_bundle_inner(
     })();
 
     if let Err(err) = stage_res {
-        let _ = fs::remove_dir_all(&staging_dir);
+        let _ = remove_validated_bundle_dir(&staging_dir);
         return Err(err);
     }
 
     let out_existed = match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = remove_validated_bundle_dir(&staging_dir);
             return Err(ReportError::SymlinkNotAllowed(
                 normalized.display().to_string(),
             ));
@@ -1867,26 +2102,56 @@ fn publish_report_bundle_inner(
         Ok(_) => true,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = remove_validated_bundle_dir(&staging_dir);
             return Err(ReportError::OutDirCreateFailed(err.to_string()));
         }
     };
 
     if !out_existed {
         if let Err(err) = fs::rename(&staging_dir, &normalized) {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = remove_validated_bundle_dir(&staging_dir);
             return Err(ReportError::WriteReportFailed(err.to_string()));
         }
-        fsync_dir(&parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        #[cfg(test)]
+        let post_fsync_res: std::io::Result<()> =
+            if crash_point == Some(BundleCrashPoint::PostPublishFsyncFailure) {
+                Err(std::io::Error::other(
+                    "simulated post-publish fsync failure",
+                ))
+            } else {
+                fsync_dir(&parent)
+            };
+        #[cfg(not(test))]
+        let post_fsync_res: std::io::Result<()> = fsync_dir(&parent);
+        if let Err(err) = post_fsync_res {
+            warnings.push(format!(
+                "warning: new report bundle IS LIVE at '{}', but post-publish parent directory fsync failed ({err}); durability across power loss is not guaranteed",
+                normalized.display()
+            ));
+        }
     } else {
         let backup_dir = parent.join(format!(
-            ".zecaudit_bundle_backup.{}.{}",
+            ".zecaudit_bundle_backup.{out_dir_name}.{}.{}",
             std::process::id(),
             random_hex_16()
         ));
         if let Err(err) = fs::rename(&normalized, &backup_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = remove_validated_bundle_dir(&staging_dir);
             return Err(ReportError::WriteReportFailed(err.to_string()));
+        }
+        if let Err(err) = fsync_dir(&parent) {
+            let rollback_res =
+                fs::rename(&backup_dir, &normalized).and_then(|()| fsync_dir(&parent));
+            let _ = remove_validated_bundle_dir(&staging_dir);
+            return Err(match rollback_res {
+                Ok(()) => ReportError::WriteReportFailed(format!(
+                    "parent directory fsync after backup rename failed ({err}); previous bundle was rolled back"
+                )),
+                Err(rb_err) => ReportError::WriteReportFailed(format!(
+                    "parent directory fsync after backup rename failed ({err}) and rollback failed ({rb_err}); backup remains at '{}'",
+                    backup_dir.display()
+                )),
+            });
         }
         #[cfg(test)]
         if crash_point == Some(BundleCrashPoint::BackupRenameHardCrash) {
@@ -1906,43 +2171,92 @@ fn publish_report_bundle_inner(
         #[cfg(not(test))]
         let swap_res: Result<(), std::io::Error> = fs::rename(&staging_dir, &normalized);
         if let Err(err) = swap_res {
-            let _ = fs::rename(&backup_dir, &normalized);
-            let _ = fsync_dir(&parent);
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(ReportError::WriteReportFailed(err.to_string()));
+            let rollback_res =
+                fs::rename(&backup_dir, &normalized).and_then(|()| fsync_dir(&parent));
+            let _ = remove_validated_bundle_dir(&staging_dir);
+            return Err(match rollback_res {
+                Ok(()) => ReportError::WriteReportFailed(format!(
+                    "bundle publish rename failed ({err}); previous bundle was rolled back"
+                )),
+                Err(rb_err) => ReportError::WriteReportFailed(format!(
+                    "bundle publish rename failed ({err}) and rollback failed ({rb_err}); backup remains at '{}'",
+                    backup_dir.display()
+                )),
+            });
         }
-        fsync_dir(&parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        #[cfg(test)]
+        let post_fsync_res: std::io::Result<()> =
+            if crash_point == Some(BundleCrashPoint::PostPublishFsyncFailure) {
+                Err(std::io::Error::other(
+                    "simulated post-publish fsync failure",
+                ))
+            } else {
+                fsync_dir(&parent)
+            };
+        #[cfg(not(test))]
+        let post_fsync_res: std::io::Result<()> = fsync_dir(&parent);
+        if let Err(err) = post_fsync_res {
+            warnings.push(format!(
+                "warning: new report bundle IS LIVE at '{}', but post-publish parent directory fsync failed ({err}); durability across power loss is not guaranteed",
+                normalized.display()
+            ));
+        }
         #[cfg(test)]
         if crash_point == Some(BundleCrashPoint::PublishBeforeCleanup) {
             return Err(ReportError::WriteReportFailed(
                 "simulated crash after publish before backup cleanup".to_string(),
             ));
         }
-        let _ = fs::remove_dir_all(&backup_dir);
-        fsync_dir(&parent).map_err(|e| ReportError::WriteReportFailed(e.to_string()))?;
+        #[cfg(test)]
+        if crash_point == Some(BundleCrashPoint::InjectForeignFileInBackup) {
+            let _ = fs::write(backup_dir.join("foreign_keep.txt"), b"do-not-delete");
+        }
+        #[cfg(test)]
+        let cleanup_res: Result<(), ReportError> =
+            if crash_point == Some(BundleCrashPoint::PostPublishCleanupFailure) {
+                Err(ReportError::WriteReportFailed(
+                    "simulated backup cleanup failure".to_string(),
+                ))
+            } else {
+                remove_validated_bundle_dir(&backup_dir)
+            };
+        #[cfg(not(test))]
+        let cleanup_res: Result<(), ReportError> = remove_validated_bundle_dir(&backup_dir);
+        match cleanup_res {
+            Ok(()) => {
+                if let Err(err) = fsync_dir(&parent) {
+                    warnings.push(format!(
+                        "warning: new report bundle IS LIVE at '{}', but parent directory fsync after backup cleanup failed ({err})",
+                        normalized.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "warning: new report bundle IS LIVE at '{}', but previous backup directory '{}' could not be removed ({err}); it may contain previous report/memo artifacts and should be inspected and removed manually",
+                    normalized.display(),
+                    backup_dir.display()
+                ));
+            }
+        }
     }
 
-    Ok((
-        normalized.join("audit_report.json"),
-        normalized.join("audit_report.csv"),
-        normalized.join("audit_report.pdf"),
-    ))
+    Ok(PublishedBundle {
+        json_path: normalized.join("audit_report.json"),
+        csv_path: normalized.join("audit_report.csv"),
+        pdf_path: normalized.join("audit_report.pdf"),
+        warnings,
+    })
 }
 
+#[cfg(test)]
 fn publish_report_bundle(
     out_dir: &Path,
     json_bytes: &[u8],
     csv_bytes: &[u8],
     pdf_bytes: &[u8],
-) -> Result<(PathBuf, PathBuf, PathBuf), ReportError> {
-    publish_report_bundle_inner(
-        out_dir,
-        json_bytes,
-        csv_bytes,
-        pdf_bytes,
-        #[cfg(test)]
-        None,
-    )
+) -> Result<PublishedBundle, ReportError> {
+    publish_report_bundle_inner(out_dir, json_bytes, csv_bytes, pdf_bytes, None)
 }
 
 /// Returns `true` when `hash` is a valid 64-character ASCII hexadecimal block hash.
@@ -2121,6 +2435,8 @@ fn prepare_unsigned_report(
                 used: ov.used,
                 affected_scan_runs: ov.affected_scan_runs,
                 missing_prev_hash_blocks: ov.missing_prev_hash_blocks,
+                unrecorded_scan_runs: (ov.unrecorded_scan_runs > 0)
+                    .then_some(ov.unrecorded_scan_runs),
             });
 
     Ok(PreparedUnsignedReport {
@@ -2286,12 +2602,8 @@ pub fn build_signed_report(
     Ok((bundle.report, bundle.csv_bytes))
 }
 
-/// Exports signed `audit_report.json` (schema 1.1.0 with `bundle_manifest`), deterministic
-/// `audit_report.csv`, and formatted `audit_report.pdf` as a single atomic directory bundle.
-/// All fallible validations run BEFORE loading or generating the signing key so a failed export
-/// produces zero side effects. Key generation requires `generate_signing_key == true`.
 #[allow(clippy::too_many_arguments)]
-pub fn export_reports(
+fn export_reports_inner(
     db_path: &Path,
     key_file: &Path,
     out_dir: &Path,
@@ -2300,6 +2612,7 @@ pub fn export_reports(
     min_confirmations: u64,
     network: Option<&str>,
     generate_signing_key: bool,
+    #[cfg(test)] crash_point: Option<BundleCrashPoint>,
 ) -> Result<ExportResult, ReportError> {
     // Validate key path and bundle output directory before touching SQLite or creating any files.
     reject_symlinked_path_and_parents(key_file)?;
@@ -2309,24 +2622,27 @@ pub fn export_reports(
     let prepared =
         prepare_unsigned_report(&store, include_memos, issuer, min_confirmations, network)?;
 
-    let (signing_key, signing_key_generated) = if generate_signing_key {
-        load_or_generate_signing_key(key_file)?
+    let (signing_key, signing_key_generated, mut warnings) = if generate_signing_key {
+        load_or_generate_signing_key_with_warnings(key_file)?
     } else {
-        (load_existing_signing_key(key_file)?, false)
+        (load_existing_signing_key(key_file)?, false, Vec::new())
     };
 
     let bundle = sign_prepared_report(prepared, &signing_key)?;
-    let (json_path, csv_path, pdf_path) = publish_report_bundle(
+    let published = publish_report_bundle_inner(
         out_dir,
         &bundle.json_bytes,
         &bundle.csv_bytes,
         &bundle.pdf_bytes,
+        #[cfg(test)]
+        crash_point,
     )?;
+    warnings.extend(published.warnings);
 
     Ok(ExportResult {
-        json_report_path: json_path.display().to_string(),
-        csv_report_path: csv_path.display().to_string(),
-        pdf_report_path: pdf_path.display().to_string(),
+        json_report_path: published.json_path.display().to_string(),
+        csv_report_path: published.csv_path.display().to_string(),
+        pdf_report_path: published.pdf_path.display().to_string(),
         report_id: bundle.report.metadata.report_id.unwrap_or_default(),
         signing_key_fingerprint: bundle
             .report
@@ -2352,7 +2668,38 @@ pub fn export_reports(
         csv_sha256: bundle.report.csv_sha256,
         pdf_sha256: bundle.pdf_sha256,
         payments_count: bundle.report.payments.len(),
+        warnings,
     })
+}
+
+/// Exports signed `audit_report.json` (schema 1.1.0 with `bundle_manifest`), deterministic
+/// `audit_report.csv`, and formatted `audit_report.pdf` as a single dedicated directory bundle.
+/// All SQLite, coverage, and semantic validations run BEFORE loading or generating the signing
+/// key. Note that with `generate_signing_key == true`, a newly created signing key may remain
+/// on disk if bundle publishing subsequently fails.
+#[allow(clippy::too_many_arguments)]
+pub fn export_reports(
+    db_path: &Path,
+    key_file: &Path,
+    out_dir: &Path,
+    include_memos: bool,
+    issuer: Option<&str>,
+    min_confirmations: u64,
+    network: Option<&str>,
+    generate_signing_key: bool,
+) -> Result<ExportResult, ReportError> {
+    export_reports_inner(
+        db_path,
+        key_file,
+        out_dir,
+        include_memos,
+        issuer,
+        min_confirmations,
+        network,
+        generate_signing_key,
+        #[cfg(test)]
+        None,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2917,23 +3264,12 @@ fn validate_report_payments_and_summary(
 fn validate_pool_coverage_entry(
     pool_name: &'static str,
     entry: &PoolCoverageEntry,
-    start_height: u64,
-    end_height: u64,
+    report_ranges: &[(u64, u64)],
 ) -> Result<(), ReportError> {
-    if entry.status == PoolCoverageStatus::NotScanned && !entry.scanned_ranges.is_empty() {
-        return Err(ReportError::InvalidPoolCoverage(format!(
-            "{pool_name} has status 'not_scanned' but non-empty scanned_ranges"
-        )));
-    }
     let mut parsed = Vec::with_capacity(entry.scanned_ranges.len());
     for range_str in &entry.scanned_ranges {
         let (s, e) = parse_height_range("pool_coverage.scanned_ranges", range_str)
             .map_err(|err| ReportError::InvalidPoolCoverage(format!("{pool_name}: {err}")))?;
-        if s < start_height || e > end_height {
-            return Err(ReportError::InvalidPoolCoverage(format!(
-                "{pool_name} range '{range_str}' falls outside report bounds {start_height}..={end_height}"
-            )));
-        }
         parsed.push((s, e));
     }
     for window in parsed.windows(2) {
@@ -2950,37 +3286,61 @@ fn validate_pool_coverage_entry(
             )));
         }
     }
+    match entry.status {
+        PoolCoverageStatus::NotScanned | PoolCoverageStatus::NotRecorded => {
+            if !parsed.is_empty() {
+                let status_label = if entry.status == PoolCoverageStatus::NotScanned {
+                    "not_scanned"
+                } else {
+                    "not_recorded"
+                };
+                return Err(ReportError::InvalidPoolCoverage(format!(
+                    "{pool_name} has status '{status_label}' but non-empty scanned_ranges"
+                )));
+            }
+        }
+        PoolCoverageStatus::Scanned => {
+            if parsed.is_empty() || parsed != report_ranges {
+                return Err(ReportError::InvalidPoolCoverage(format!(
+                    "{pool_name} has status 'scanned' but scanned_ranges does not equal overall report scanned_ranges"
+                )));
+            }
+        }
+        PoolCoverageStatus::Partial => {
+            if parsed.is_empty() {
+                return Err(ReportError::InvalidPoolCoverage(format!(
+                    "{pool_name} has status 'partial' but scanned_ranges is empty"
+                )));
+            }
+            for &(ps, pe) in &parsed {
+                let contained = report_ranges.iter().any(|&(rs, re)| rs <= ps && pe <= re);
+                if !contained {
+                    return Err(ReportError::InvalidPoolCoverage(format!(
+                        "{pool_name} partial range '{ps}..={pe}' is not contained within report scanned_ranges"
+                    )));
+                }
+            }
+            if parsed == report_ranges {
+                return Err(ReportError::InvalidPoolCoverage(format!(
+                    "{pool_name} has status 'partial' but covers the entire report scanned_ranges (use 'scanned')"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
-fn validate_pool_coverage(metadata: &ReportMetadata) -> Result<(), ReportError> {
+fn validate_pool_coverage(
+    metadata: &ReportMetadata,
+    report_ranges: &[(u64, u64)],
+) -> Result<(), ReportError> {
     let Some(pc) = &metadata.pool_coverage else {
         return Ok(());
     };
-    validate_pool_coverage_entry(
-        "transparent",
-        &pc.transparent,
-        metadata.start_height,
-        metadata.end_height,
-    )?;
-    validate_pool_coverage_entry(
-        "sapling",
-        &pc.sapling,
-        metadata.start_height,
-        metadata.end_height,
-    )?;
-    validate_pool_coverage_entry(
-        "orchard",
-        &pc.orchard,
-        metadata.start_height,
-        metadata.end_height,
-    )?;
-    validate_pool_coverage_entry(
-        "ironwood",
-        &pc.ironwood,
-        metadata.start_height,
-        metadata.end_height,
-    )?;
+    validate_pool_coverage_entry("transparent", &pc.transparent, report_ranges)?;
+    validate_pool_coverage_entry("sapling", &pc.sapling, report_ranges)?;
+    validate_pool_coverage_entry("orchard", &pc.orchard, report_ranges)?;
+    validate_pool_coverage_entry("ironwood", &pc.ironwood, report_ranges)?;
     Ok(())
 }
 
@@ -2989,10 +3349,18 @@ fn validate_missing_prev_hash_override(metadata: &ReportMetadata) -> Result<(), 
         return Ok(());
     };
     if ov.used {
-        if ov.affected_scan_runs == 0 || ov.affected_scan_runs > metadata.total_scan_runs {
+        if ov.missing_prev_hash_blocks == 0 {
+            return Err(ReportError::InvalidMissingPrevHashOverride(
+                "missing_prev_hash_blocks must be > 0 when used=true".to_string(),
+            ));
+        }
+        if ov.affected_scan_runs == 0
+            || (ov.affected_scan_runs as u64) > ov.missing_prev_hash_blocks
+            || ov.affected_scan_runs > metadata.total_scan_runs
+        {
             return Err(ReportError::InvalidMissingPrevHashOverride(format!(
-                "affected_scan_runs ({}) must be between 1 and total_scan_runs ({}) when used=true",
-                ov.affected_scan_runs, metadata.total_scan_runs
+                "affected_scan_runs ({}) must be between 1 and min(missing_prev_hash_blocks={}, total_scan_runs={}) when used=true",
+                ov.affected_scan_runs, ov.missing_prev_hash_blocks, metadata.total_scan_runs
             )));
         }
     } else if ov.affected_scan_runs != 0 || ov.missing_prev_hash_blocks != 0 {
@@ -3000,6 +3368,28 @@ fn validate_missing_prev_hash_override(metadata: &ReportMetadata) -> Result<(), 
             "affected_scan_runs and missing_prev_hash_blocks must both be 0 when used=false"
                 .to_string(),
         ));
+    }
+    if let Some(unrecorded) = ov.unrecorded_scan_runs {
+        let combined = ov
+            .affected_scan_runs
+            .checked_add(unrecorded)
+            .ok_or_else(|| {
+                ReportError::InvalidMissingPrevHashOverride(
+                    "affected_scan_runs + unrecorded_scan_runs overflow".to_string(),
+                )
+            })?;
+        if combined > metadata.total_scan_runs {
+            return Err(ReportError::InvalidMissingPrevHashOverride(format!(
+                "affected_scan_runs ({}) + unrecorded_scan_runs ({unrecorded}) exceeds total_scan_runs ({})",
+                ov.affected_scan_runs, metadata.total_scan_runs
+            )));
+        }
+        if metadata.total_scan_runs > 0 && unrecorded >= metadata.total_scan_runs {
+            return Err(ReportError::InvalidMissingPrevHashOverride(format!(
+                "unrecorded_scan_runs ({unrecorded}) must be < total_scan_runs ({}) when missing_prev_hash_override is present",
+                metadata.total_scan_runs
+            )));
+        }
     }
     Ok(())
 }
@@ -3076,9 +3466,9 @@ fn validate_bundle_manifest(
             "csv_sha256 does not match valid report csv_sha256".to_string(),
         ));
     }
-    if p.csv_bytes > MAX_REPORT_CSV_BYTES {
+    if p.csv_bytes == 0 || p.csv_bytes > MAX_REPORT_CSV_BYTES {
         return Err(ReportError::BundleManifestMismatch(format!(
-            "csv_bytes ({}) exceeds max allowed {MAX_REPORT_CSV_BYTES}",
+            "csv_bytes ({}) must be between 1 and {MAX_REPORT_CSV_BYTES}",
             p.csv_bytes
         )));
     }
@@ -3231,13 +3621,13 @@ fn verify_report_json_inner(
         return Err(ReportError::InvalidCsvSha256);
     }
 
+    let coverage = validate_report_coverage(&report.metadata, policy, &mut legacy_exemptions)?;
     if report.metadata.report_schema_version == REPORT_SCHEMA_VERSION_1_1_0 {
-        validate_pool_coverage(&report.metadata)?;
+        validate_pool_coverage(&report.metadata, &coverage.effective_ranges)?;
         validate_missing_prev_hash_override(&report.metadata)?;
         validate_bundle_manifest(&report, &verifying_key, &actual_fp)?;
     }
 
-    let coverage = validate_report_coverage(&report.metadata, policy, &mut legacy_exemptions)?;
     validate_report_methodology(
         &report,
         &coverage.expected_gap_strs,
@@ -3682,20 +4072,62 @@ pub fn verify_report_file(
         if policy.allow_pre_0_2_0_omissions && verified_csv {
             legacy_exemptions.push("legacy_csv_column_layout".to_string());
         }
+    } else if let Some(manifest) = &report.bundle_manifest
+        && !policy.allow_pre_0_2_0_omissions
+    {
+        let expected_csv =
+            render_audit_report_csv(&report.payments, report.metadata.memos_included)?;
+        if (expected_csv.len() as u64) != manifest.payload.csv_bytes {
+            return Err(ReportError::BundleManifestMismatch(format!(
+                "regenerated CSV byte length ({}) does not match bundle_manifest.payload.csv_bytes ({})",
+                expected_csv.len(),
+                manifest.payload.csv_bytes
+            )));
+        }
     }
 
+    let sibling_pdf = report_path.with_file_name("audit_report.pdf");
+    let mut pdf_verified = false;
+    let mut pdf_warnings = Vec::new();
     if let Some(pdf_path) = options.pdf_override {
         let manifest = report
             .bundle_manifest
             .as_ref()
             .ok_or(ReportError::MissingBundleManifest)?;
         verify_pdf_file_integrity(pdf_path, manifest, MAX_REPORT_PDF_BYTES)?;
-    } else if !options.json_only
-        && let Some(manifest) = report.bundle_manifest.as_ref()
-    {
-        let sibling_pdf = report_path.with_file_name("audit_report.pdf");
+        pdf_verified = true;
+    } else if let Some(manifest) = report.bundle_manifest.as_ref() {
+        if options.json_only {
+            match fs::symlink_metadata(&sibling_pdf) {
+                Ok(_) => pdf_warnings.push(format!(
+                    "warning: --json-only skipped verification of sibling '{}' which IS present on disk; it was NOT checked against bundle_manifest and may be stale or tampered",
+                    sibling_pdf.display()
+                )),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => pdf_warnings.push(
+                    "warning: schema 1.1.0 report verified WITHOUT audit_report.pdf (--json-only); PDF integrity against bundle_manifest was NOT verified"
+                        .to_string(),
+                ),
+                Err(err) => return Err(ReportError::ReadPdfFailed(err.to_string())),
+            }
+        } else {
+            match fs::symlink_metadata(&sibling_pdf) {
+                Ok(_) => {
+                    verify_pdf_file_integrity(&sibling_pdf, manifest, MAX_REPORT_PDF_BYTES)?;
+                    pdf_verified = true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => pdf_warnings.push(format!(
+                    "warning: schema 1.1.0 report verified WITHOUT sibling '{}' (file not found); PDF integrity against bundle_manifest was NOT verified",
+                    sibling_pdf.display()
+                )),
+                Err(err) => return Err(ReportError::ReadPdfFailed(err.to_string())),
+            }
+        }
+    } else {
         match fs::symlink_metadata(&sibling_pdf) {
-            Ok(_) => verify_pdf_file_integrity(&sibling_pdf, manifest, MAX_REPORT_PDF_BYTES)?,
+            Ok(_) => pdf_warnings.push(format!(
+                "warning: sibling '{}' is present on disk, but schema 1.0.0 does not contain a bundle_manifest and does NOT cryptographically cover audit_report.pdf",
+                sibling_pdf.display()
+            )),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(ReportError::ReadPdfFailed(err.to_string())),
         }
@@ -3705,6 +4137,8 @@ pub fn verify_report_file(
         verdict,
         signing_key_fingerprint: actual_fingerprint,
         legacy_exemptions,
+        pdf_verified,
+        pdf_warnings,
         report,
     })
 }
@@ -4114,10 +4548,44 @@ pub fn render_audit_report_pdf(report: &SignedAuditReport) -> Vec<u8> {
         );
     }
     if let Some(ov) = &report.metadata.missing_prev_hash_override {
+        let unrec = ov.unrecorded_scan_runs.unwrap_or(0);
         if ov.used {
+            let warning = if unrec > 0 {
+                format!(
+                    "WARNING - --allow-missing-prev-hash override accepted {} block(s) omitting prev_hash across {} recorded scan run(s) ({} contributing run(s) unrecorded); chain-continuity proof weakened",
+                    ov.missing_prev_hash_blocks, ov.affected_scan_runs, unrec
+                )
+            } else {
+                format!(
+                    "WARNING - --allow-missing-prev-hash override accepted {} block(s) omitting prev_hash across {} recorded scan run(s); chain-continuity proof weakened",
+                    ov.missing_prev_hash_blocks, ov.affected_scan_runs
+                )
+            };
+            for (idx, line) in wrap_words(&warning, 66).iter().enumerate() {
+                layout.ensure_space(15.0);
+                if idx == 0 {
+                    layout.draw_text_at(
+                        MARGIN_X,
+                        layout.y,
+                        PdfFont::Bold,
+                        9.5,
+                        "Chain Continuity:",
+                        (0.68, 0.12, 0.12),
+                    );
+                }
+                layout.draw_text_at(
+                    MARGIN_X + 145.0,
+                    layout.y,
+                    PdfFont::Bold,
+                    9.0,
+                    line,
+                    (0.68, 0.12, 0.12),
+                );
+                layout.y -= 14.0;
+            }
+        } else if unrec > 0 {
             let warning = format!(
-                "WARNING - --allow-missing-prev-hash override used in {} scan run(s) ({} block(s) omitted prev_hash); chain-continuity proof weakened",
-                ov.affected_scan_runs, ov.missing_prev_hash_blocks
+                "Strict prev_hash continuity enforced across recorded runs, but {unrec} contributing scan run(s) lacked recorded override metadata"
             );
             for (idx, line) in wrap_words(&warning, 66).iter().enumerate() {
                 layout.ensure_space(15.0);
@@ -6152,6 +6620,10 @@ mod tests {
         payments: Vec<ReportPayment>,
         csv_sha256: String,
     ) -> SignedAuditReport {
+        let csv_bytes_len = render_audit_report_csv(&payments, metadata.memos_included)
+            .map(|b| b.len() as u64)
+            .unwrap_or(1)
+            .max(1);
         sign_report_fixture_with_csv_len(
             sk,
             metadata,
@@ -6159,7 +6631,7 @@ mod tests {
             summary,
             payments,
             csv_sha256,
-            0,
+            csv_bytes_len,
         )
     }
 
@@ -7990,8 +8462,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_export_fails_closed_when_signing_key_missing_without_explicit_flag() {
-        let dir = make_isolated_temp_dir("prompt3_missing_key");
+    fn issue11_export_fails_closed_when_signing_key_missing_without_explicit_flag() {
+        let dir = make_isolated_temp_dir("issue11_missing_key");
         let db_path = dir.join("audit.db");
         let key_path = dir.join(".secrets").join("signing.key");
         let out_dir = dir.join("bundle");
@@ -8027,8 +8499,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_init_signing_key_creates_0600_key_and_rejects_overwrite() {
-        let dir = make_isolated_temp_dir("prompt3_init_key");
+    fn issue11_init_signing_key_creates_0600_key_and_rejects_overwrite() {
+        let dir = make_isolated_temp_dir("issue11_init_key");
         let key_path = dir.join("keys").join("signing.key");
 
         let init = init_signing_key(&key_path).expect("init signing key");
@@ -8063,8 +8535,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_failed_export_has_zero_side_effects_even_with_generate_flag() {
-        let dir = make_isolated_temp_dir("prompt3_zero_side_effects");
+    fn issue11_failed_export_has_zero_side_effects_even_with_generate_flag() {
+        let dir = make_isolated_temp_dir("issue11_zero_side_effects");
         let end_hash = "cd".repeat(32);
 
         // 1. Ambiguous network DB
@@ -8239,11 +8711,11 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_concurrent_first_run_key_generation_single_winner_no_partial_reads() {
+    fn issue11_concurrent_first_run_key_generation_single_winner_no_partial_reads() {
         use std::sync::{Arc, Barrier};
         use std::thread;
 
-        let dir = make_isolated_temp_dir("prompt3_concurrent_keygen");
+        let dir = make_isolated_temp_dir("issue11_concurrent_keygen");
         let key_path = Arc::new(dir.join("shared").join("signing.key"));
         let workers = 16usize;
         let readers = 4usize;
@@ -8303,10 +8775,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn prompt3_refuses_symlinked_key_and_symlinked_parent_directories() {
+    fn issue11_refuses_symlinked_key_and_symlinked_parent_directories() {
         use std::os::unix::fs::symlink;
 
-        let dir = make_isolated_temp_dir("prompt3_symlinks");
+        let dir = make_isolated_temp_dir("issue11_symlinks");
         let real_dir = dir.join("real_dir");
         fs::create_dir_all(&real_dir).unwrap();
         let sym_parent = dir.join("sym_parent");
@@ -8367,8 +8839,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_key_permission_setting_failure_is_fatal() {
-        let dir = make_isolated_temp_dir("prompt3_perm_fatal");
+    fn issue11_key_permission_setting_failure_is_fatal() {
+        let dir = make_isolated_temp_dir("issue11_perm_fatal");
 
         // 1. Failure setting file permissions (0600) is fatal and cleans up temp file.
         let key_path = dir.join("existing").join("signing.key");
@@ -8407,8 +8879,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_tampered_and_stale_pdf_detected_by_verify() {
-        let dir = make_isolated_temp_dir("prompt3_pdf_tamper");
+    fn issue14_tampered_and_stale_pdf_detected_by_verify() {
+        let dir = make_isolated_temp_dir("issue14_pdf_tamper");
         let db_path = dir.join("audit.db");
         let key_path = dir.join("signing.key");
         let out_v1 = dir.join("bundle_v1");
@@ -8532,8 +9004,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_bundle_publish_crash_simulation_never_leaves_mixed_bundle() {
-        let dir = make_isolated_temp_dir("prompt3_bundle_crash");
+    fn issue14_bundle_publish_crash_simulation_never_leaves_mixed_bundle() {
+        let dir = make_isolated_temp_dir("issue14_bundle_crash");
         let db_path = dir.join("audit.db");
         let key_path = dir.join("signing.key");
         let out_dir = dir.join("bundle");
@@ -8643,7 +9115,7 @@ mod tests {
             .find(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|s| s.starts_with(".zecaudit_bundle_backup."))
+                    .is_some_and(|s| s.starts_with(".zecaudit_bundle_backup.hard_crash_bundle."))
             })
             .expect("backup dir exists for recovery");
         let recovered = verify_report_file(
@@ -8660,8 +9132,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_schema_1_1_0_contract_and_1_0_0_backward_compat() {
-        let dir = make_isolated_temp_dir("prompt3_schema_110");
+    fn issue14_schema_1_1_0_contract_and_1_0_0_backward_compat() {
+        let dir = make_isolated_temp_dir("issue14_schema_110");
         let sk = SigningKey::from_bytes(&[31u8; 32]);
         let pk_hex = hex::encode(sk.verifying_key().to_bytes());
         let csv_bytes = render_audit_report_csv(&[], false).unwrap();
@@ -8756,6 +9228,7 @@ mod tests {
             used: true,
             affected_scan_runs: 1,
             missing_prev_hash_blocks: 3,
+            unrecorded_scan_runs: None,
         });
         let r110 = sign_report_fixture_with_csv_len(
             &sk,
@@ -8796,6 +9269,7 @@ mod tests {
             used: false,
             affected_scan_runs: 0,
             missing_prev_hash_blocks: 1,
+            unrecorded_scan_runs: None,
         });
         let r_bad_ov = sign_report_fixture(
             &sk,
@@ -8814,8 +9288,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt3_missing_prev_hash_override_persisted_to_db_and_signed_in_1_1_0_report() {
-        let dir = make_isolated_temp_dir("prompt3_prev_hash_db");
+    fn issue14_missing_prev_hash_override_persisted_to_db_and_signed_in_1_1_0_report() {
+        let dir = make_isolated_temp_dir("issue14_prev_hash_db");
         let end_hash = "ef".repeat(32);
         let sk = SigningKey::from_bytes(&[33u8; 32]);
 
@@ -8843,6 +9317,7 @@ mod tests {
                 used: false,
                 affected_scan_runs: 0,
                 missing_prev_hash_blocks: 0,
+                unrecorded_scan_runs: None,
             })
         );
 
@@ -8891,11 +9366,13 @@ mod tests {
                 used: true,
                 affected_scan_runs: 1,
                 missing_prev_hash_blocks: 4,
+                unrecorded_scan_runs: Some(1),
             })
         );
         let pdf_used = String::from_utf8_lossy(&render_audit_report_pdf(&r_mixed)).into_owned();
-        assert!(pdf_used.contains("--allow-missing-prev-hash override used"));
+        assert!(pdf_used.contains("--allow-missing-prev-hash override accepted"));
         assert!(pdf_used.contains("4 block\\(s\\)") || pdf_used.contains("4 block(s)"));
+        assert!(pdf_used.contains("unrecorded"));
 
         // Case D: Pre-migration read-only SQLite DB (columns absent) -> None (not recorded)
         let old_db = dir.join("old.db");
@@ -8944,6 +9421,1007 @@ mod tests {
         let ro_old = AuditStore::open_read_only(&old_db).unwrap();
         let (r_old, _) = build_signed_report(&ro_old, &sk, false, None, 1, None).unwrap();
         assert_eq!(r_old.metadata.missing_prev_hash_override, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue14_override_zero_blocks_and_contradictory_verify_combinations() {
+        let end_hash = "ab".repeat(32);
+        let sk = SigningKey::from_bytes(&[41u8; 32]);
+        let csv_bytes = render_audit_report_csv(&[], false).unwrap();
+        let csv_hash = sha256_hex(&csv_bytes);
+
+        // 1. CLI override flag passed, but 0 blocks omitted prev_hash -> used=false, affected=0, blocks=0.
+        let mut s_zero = AuditStore::open_in_memory().unwrap();
+        s_zero
+            .record_scan_run_with_prev_hash_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &end_hash,
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((true, 0)),
+            )
+            .unwrap();
+        let (r_zero, _) = build_signed_report(&s_zero, &sk, false, None, 1, None).unwrap();
+        assert_eq!(
+            r_zero.metadata.missing_prev_hash_override,
+            Some(MissingPrevHashOverride {
+                used: false,
+                affected_scan_runs: 0,
+                missing_prev_hash_blocks: 0,
+                unrecorded_scan_runs: None,
+            })
+        );
+        verify_report_json(&serde_json::to_string(&r_zero).unwrap())
+            .expect("zero-block override report must verify");
+
+        // 2. Rollback deletes an override run -> only surviving strict run contributes to coverage.
+        s_zero
+            .record_scan_run_with_prev_hash_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                11,
+                20,
+                &end_hash,
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((true, 3)),
+            )
+            .unwrap();
+        s_zero.rollback_from_height("regtest", 11).unwrap();
+        let snap_after_rb = s_zero
+            .load_report_snapshot(Some("regtest"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snap_after_rb.missing_prev_hash_override,
+            Some(crate::store::StoredPrevHashOverrideSummary {
+                used: false,
+                affected_scan_runs: 0,
+                missing_prev_hash_blocks: 0,
+                unrecorded_scan_runs: 0,
+            })
+        );
+
+        // 3. Mixed NULL + strict run -> used=false with unrecorded_scan_runs=Some(1).
+        let mut s_mixed_strict = AuditStore::open_in_memory().unwrap();
+        s_mixed_strict
+            .record_scan_run_with_prev_hash_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &end_hash,
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        s_mixed_strict
+            .record_scan_run_with_prev_hash_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                11,
+                20,
+                &end_hash,
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+            )
+            .unwrap();
+        let (r_ms, _) = build_signed_report(&s_mixed_strict, &sk, false, None, 1, None).unwrap();
+        assert_eq!(
+            r_ms.metadata.missing_prev_hash_override,
+            Some(MissingPrevHashOverride {
+                used: false,
+                affected_scan_runs: 0,
+                missing_prev_hash_blocks: 0,
+                unrecorded_scan_runs: Some(1),
+            })
+        );
+        verify_report_json(&serde_json::to_string(&r_ms).unwrap())
+            .expect("mixed NULL+strict report must verify");
+
+        let pdf_ms = String::from_utf8_lossy(&render_audit_report_pdf(&r_ms)).into_owned();
+        assert!(
+            pdf_ms.contains("but 1")
+                && pdf_ms.contains("contributing")
+                && pdf_ms.contains("lacked recorded"),
+            "pdf_ms missing unrecorded warning"
+        );
+
+        // 4. Verify rejects contradictory override combinations.
+        let bad_cases = vec![
+            (
+                "used=true zero blocks zero runs",
+                MissingPrevHashOverride {
+                    used: true,
+                    affected_scan_runs: 0,
+                    missing_prev_hash_blocks: 0,
+                    unrecorded_scan_runs: None,
+                },
+            ),
+            (
+                "used=true zero blocks nonzero runs",
+                MissingPrevHashOverride {
+                    used: true,
+                    affected_scan_runs: 1,
+                    missing_prev_hash_blocks: 0,
+                    unrecorded_scan_runs: None,
+                },
+            ),
+            (
+                "used=true zero runs nonzero blocks",
+                MissingPrevHashOverride {
+                    used: true,
+                    affected_scan_runs: 0,
+                    missing_prev_hash_blocks: 2,
+                    unrecorded_scan_runs: None,
+                },
+            ),
+            (
+                "used=true affected > blocks",
+                MissingPrevHashOverride {
+                    used: true,
+                    affected_scan_runs: 3,
+                    missing_prev_hash_blocks: 2,
+                    unrecorded_scan_runs: None,
+                },
+            ),
+            (
+                "used=false nonzero affected",
+                MissingPrevHashOverride {
+                    used: false,
+                    affected_scan_runs: 1,
+                    missing_prev_hash_blocks: 0,
+                    unrecorded_scan_runs: None,
+                },
+            ),
+            (
+                "used=false nonzero blocks",
+                MissingPrevHashOverride {
+                    used: false,
+                    affected_scan_runs: 0,
+                    missing_prev_hash_blocks: 1,
+                    unrecorded_scan_runs: None,
+                },
+            ),
+            (
+                "all runs unrecorded while override object present",
+                MissingPrevHashOverride {
+                    used: false,
+                    affected_scan_runs: 0,
+                    missing_prev_hash_blocks: 0,
+                    unrecorded_scan_runs: Some(3),
+                },
+            ),
+            (
+                "affected + unrecorded exceeds total_scan_runs",
+                MissingPrevHashOverride {
+                    used: true,
+                    affected_scan_runs: 2,
+                    missing_prev_hash_blocks: 2,
+                    unrecorded_scan_runs: Some(2),
+                },
+            ),
+        ];
+
+        for (label, ov) in bad_cases {
+            let mut m = sample_modern_metadata(&sk);
+            m.total_scan_runs = 3;
+            m.missing_prev_hash_override = Some(ov);
+            let r = sign_report_fixture(
+                &sk,
+                m,
+                default_methodology(&[]),
+                summarize_report_payments(&[]).unwrap(),
+                Vec::new(),
+                csv_hash.clone(),
+            );
+            let err = verify_report_json(&serde_json::to_string(&r).unwrap())
+                .expect_err(&format!("{label} must fail"));
+            assert!(
+                matches!(err, ReportError::InvalidMissingPrevHashOverride(_)),
+                "{label}: unexpected error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue14_pool_coverage_strict_semantic_consistency() {
+        let sk = SigningKey::from_bytes(&[42u8; 32]);
+        let csv_bytes = render_audit_report_csv(&[], false).unwrap();
+        let csv_hash = sha256_hex(&csv_bytes);
+
+        let gapped_meta = || {
+            let mut m = sample_modern_metadata(&sk);
+            m.start_height = 100;
+            m.end_height = 300;
+            m.scanned_ranges = vec!["100..=150".to_string(), "250..=300".to_string()];
+            m.unscanned_gaps = Some(vec!["151..=249".to_string()]);
+            m.coverage_complete = Some(false);
+            m.scanned_height_range = "100..=150, 250..=300 (GAPS: 151..=249)".to_string();
+            m
+        };
+        let gapped_gaps = vec!["151..=249".to_string()];
+
+        let check_entry = |entry: PoolCoverageEntry, gapped: bool| -> Result<(), ReportError> {
+            let mut m = if gapped {
+                gapped_meta()
+            } else {
+                sample_modern_metadata(&sk)
+            };
+            m.pool_coverage = Some(PoolCoverage {
+                transparent: entry,
+                sapling: PoolCoverageEntry {
+                    status: PoolCoverageStatus::NotScanned,
+                    scanned_ranges: Vec::new(),
+                },
+                orchard: PoolCoverageEntry {
+                    status: PoolCoverageStatus::NotRecorded,
+                    scanned_ranges: Vec::new(),
+                },
+                ironwood: PoolCoverageEntry {
+                    status: PoolCoverageStatus::Scanned,
+                    scanned_ranges: m.scanned_ranges.clone(),
+                },
+            });
+            let meth = if gapped {
+                default_methodology(&gapped_gaps)
+            } else {
+                default_methodology(&[])
+            };
+            let r = sign_report_fixture(
+                &sk,
+                m,
+                meth,
+                summarize_report_payments(&[]).unwrap(),
+                Vec::new(),
+                csv_hash.clone(),
+            );
+            verify_report_json(&serde_json::to_string(&r).unwrap()).map(|_| ())
+        };
+
+        // Valid cases
+        check_entry(
+            PoolCoverageEntry {
+                status: PoolCoverageStatus::Scanned,
+                scanned_ranges: vec!["100..=200".to_string()],
+            },
+            false,
+        )
+        .expect("valid contiguous scanned");
+        check_entry(
+            PoolCoverageEntry {
+                status: PoolCoverageStatus::Scanned,
+                scanned_ranges: vec!["100..=150".to_string(), "250..=300".to_string()],
+            },
+            true,
+        )
+        .expect("valid gapped scanned");
+        check_entry(
+            PoolCoverageEntry {
+                status: PoolCoverageStatus::Partial,
+                scanned_ranges: vec!["100..=120".to_string(), "260..=300".to_string()],
+            },
+            true,
+        )
+        .expect("valid gapped partial");
+        check_entry(
+            PoolCoverageEntry {
+                status: PoolCoverageStatus::NotScanned,
+                scanned_ranges: Vec::new(),
+            },
+            false,
+        )
+        .expect("valid not_scanned");
+        check_entry(
+            PoolCoverageEntry {
+                status: PoolCoverageStatus::NotRecorded,
+                scanned_ranges: Vec::new(),
+            },
+            false,
+        )
+        .expect("valid not_recorded");
+
+        // Invalid cases
+        let bad_cases = vec![
+            (
+                "scanned with empty ranges",
+                false,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::Scanned,
+                    scanned_ranges: Vec::new(),
+                },
+            ),
+            (
+                "scanned with mismatched partial ranges",
+                false,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::Scanned,
+                    scanned_ranges: vec!["100..=150".to_string()],
+                },
+            ),
+            (
+                "partial with empty ranges",
+                false,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::Partial,
+                    scanned_ranges: Vec::new(),
+                },
+            ),
+            (
+                "partial covering full ranges",
+                false,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::Partial,
+                    scanned_ranges: vec!["100..=200".to_string()],
+                },
+            ),
+            (
+                "partial outside report bounds",
+                false,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::Partial,
+                    scanned_ranges: vec!["99..=150".to_string()],
+                },
+            ),
+            (
+                "partial bridging across unscanned gap",
+                true,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::Partial,
+                    scanned_ranges: vec!["140..=260".to_string()],
+                },
+            ),
+            (
+                "partial with unmerged adjacent ranges",
+                false,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::Partial,
+                    scanned_ranges: vec!["100..=120".to_string(), "121..=140".to_string()],
+                },
+            ),
+            (
+                "not_scanned with non-empty ranges",
+                false,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::NotScanned,
+                    scanned_ranges: vec!["100..=110".to_string()],
+                },
+            ),
+            (
+                "not_recorded with non-empty ranges",
+                false,
+                PoolCoverageEntry {
+                    status: PoolCoverageStatus::NotRecorded,
+                    scanned_ranges: vec!["100..=110".to_string()],
+                },
+            ),
+        ];
+
+        for (label, gapped, entry) in bad_cases {
+            let err = check_entry(entry, gapped).expect_err(&format!("{label} must fail"));
+            assert!(
+                matches!(err, ReportError::InvalidPoolCoverage(_)),
+                "{label}: unexpected error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue14_startup_recovery_orphan_backup_stale_staging_and_post_publish_warnings() {
+        let dir = make_isolated_temp_dir("issue14_bundle_recovery");
+        let db_path = dir.join("audit.db");
+        let key_path = dir.join("signing.key");
+        let out_dir = dir.join("bundle");
+
+        let mut store = AuditStore::open(&db_path).unwrap();
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"aa".repeat(32),
+                20,
+                &[],
+            )
+            .unwrap();
+        let (sk, _) = load_or_generate_signing_key(&key_path).unwrap();
+        let b1 = sign_prepared_report(
+            prepare_unsigned_report(&store, false, Some("Gen 1"), 1, None).unwrap(),
+            &sk,
+        )
+        .unwrap();
+        let b2 = sign_prepared_report(
+            prepare_unsigned_report(&store, false, Some("Gen 2"), 1, None).unwrap(),
+            &sk,
+        )
+        .unwrap();
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        drop(store);
+
+        // 1. Hard crash after backup rename leaves out_dir missing and scoped backup present.
+        publish_report_bundle(&out_dir, &b1.json_bytes, &b1.csv_bytes, &b1.pdf_bytes).unwrap();
+        let _ = publish_report_bundle_inner(
+            &out_dir,
+            &b2.json_bytes,
+            &b2.csv_bytes,
+            &b2.pdf_bytes,
+            Some(BundleCrashPoint::BackupRenameHardCrash),
+        )
+        .unwrap_err();
+        assert!(!out_dir.exists());
+
+        // Unrelated sibling backup/staging for a DIFFERENT out_dir must NOT be touched.
+        let other_backup = dir.join(format!(
+            ".zecaudit_bundle_backup.bundle_other.999999.{}",
+            "11".repeat(16)
+        ));
+        fs::create_dir(&other_backup).unwrap();
+        fs::write(other_backup.join("audit_report.json"), b"{}").unwrap();
+
+        // Next export crashes during staging, yet MUST recover the orphan backup back to out_dir!
+        let _ = publish_report_bundle_inner(
+            &out_dir,
+            &b2.json_bytes,
+            &b2.csv_bytes,
+            &b2.pdf_bytes,
+            Some(BundleCrashPoint::CsvWrite),
+        )
+        .unwrap_err();
+        assert!(
+            out_dir.exists(),
+            "orphan backup must be restored to out_dir"
+        );
+        assert!(
+            other_backup.exists(),
+            "unrelated sibling backup must remain untouched"
+        );
+        let recovered = verify_report_file(
+            &out_dir.join("audit_report.json"),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("recovered Gen 1 bundle must verify");
+        assert_eq!(recovered.report.metadata.issuer.as_deref(), Some("Gen 1"));
+
+        // 2. Stale staging directory with strictly bundle files is cleaned up with a warning.
+        let stale_ok = dir.join(format!(
+            ".zecaudit_bundle_staging.bundle.999998.{}",
+            "22".repeat(16)
+        ));
+        fs::create_dir(&stale_ok).unwrap();
+        fs::write(stale_ok.join("audit_report.csv"), b"old").unwrap();
+        let pub_ok =
+            publish_report_bundle(&out_dir, &b2.json_bytes, &b2.csv_bytes, &b2.pdf_bytes).unwrap();
+        assert!(!stale_ok.exists());
+        assert!(
+            pub_ok
+                .warnings
+                .iter()
+                .any(|w| w.contains("removed stale staging directory"))
+        );
+
+        // 3. Stale staging with foreign file is REFUSED without deleting the foreign file.
+        let stale_bad = dir.join(format!(
+            ".zecaudit_bundle_staging.bundle.999997.{}",
+            "33".repeat(16)
+        ));
+        fs::create_dir(&stale_bad).unwrap();
+        let foreign_file = stale_bad.join("keep_me.txt");
+        fs::write(&foreign_file, b"important").unwrap();
+        let err_stale =
+            publish_report_bundle(&out_dir, &b1.json_bytes, &b1.csv_bytes, &b1.pdf_bytes)
+                .expect_err("stale staging with foreign file must be refused");
+        assert!(matches!(
+            err_stale,
+            ReportError::OutDirNotDedicatedBundleDir(_)
+        ));
+        assert!(foreign_file.exists(), "foreign file must NOT be deleted");
+        fs::remove_file(&foreign_file).unwrap();
+        fs::remove_dir(&stale_bad).unwrap();
+
+        // 4. Orphan backup with foreign file when out_dir is missing is REFUSED safely.
+        let bad_out = dir.join("orphan_bad");
+        let bad_orphan = dir.join(format!(
+            ".zecaudit_bundle_backup.orphan_bad.999996.{}",
+            "44".repeat(16)
+        ));
+        fs::create_dir(&bad_orphan).unwrap();
+        let bad_orphan_file = bad_orphan.join("evil.txt");
+        fs::write(&bad_orphan_file, b"preserve").unwrap();
+        let err_orphan =
+            publish_report_bundle(&bad_out, &b1.json_bytes, &b1.csv_bytes, &b1.pdf_bytes)
+                .expect_err("orphan backup with foreign file must fail closed");
+        assert!(matches!(
+            err_orphan,
+            ReportError::OutDirNotDedicatedBundleDir(_)
+        ));
+        assert!(!bad_out.exists());
+        assert!(bad_orphan_file.exists());
+
+        // 5. Post-publish fsync failure surfaces explicit warning while bundle IS live.
+        let pub_fsync = publish_report_bundle_inner(
+            &out_dir,
+            &b1.json_bytes,
+            &b1.csv_bytes,
+            &b1.pdf_bytes,
+            Some(BundleCrashPoint::PostPublishFsyncFailure),
+        )
+        .expect("post-publish fsync failure must return Ok with warning");
+        assert!(
+            pub_fsync
+                .warnings
+                .iter()
+                .any(|w| w.contains("IS LIVE") && w.contains("fsync failed"))
+        );
+
+        // 6. Foreign file injected into backup before cleanup: new bundle IS live, backup kept, warning emitted.
+        let pub_foreign = publish_report_bundle_inner(
+            &out_dir,
+            &b2.json_bytes,
+            &b2.csv_bytes,
+            &b2.pdf_bytes,
+            Some(BundleCrashPoint::InjectForeignFileInBackup),
+        )
+        .expect("post-publish cleanup failure must return Ok with warning");
+        assert!(
+            pub_foreign
+                .warnings
+                .iter()
+                .any(|w| w.contains("IS LIVE") && w.contains(".zecaudit_bundle_backup.bundle."))
+        );
+        let leftover = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.starts_with(".zecaudit_bundle_backup.bundle."))
+            })
+            .expect("leftover backup dir must remain when foreign file is present");
+        assert!(leftover.join("foreign_keep.txt").exists());
+        let live = verify_report_file(
+            &out_dir.join("audit_report.json"),
+            VerifyOptions {
+                expected_pubkey: Some(&pk_hex),
+                ..Default::default()
+            },
+        )
+        .expect("new Gen 2 bundle must be live and valid");
+        assert_eq!(live.report.metadata.issuer.as_deref(), Some("Gen 2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue14_pdf_absence_never_silent_in_verify() {
+        let dir = make_isolated_temp_dir("issue14_pdf_warnings");
+        let db_path = dir.join("audit.db");
+        let key_path = dir.join("signing.key");
+        let out_110 = dir.join("b110");
+
+        let mut store = AuditStore::open(&db_path).unwrap();
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"aa".repeat(32),
+                20,
+                &[],
+            )
+            .unwrap();
+        drop(store);
+
+        let exp =
+            export_reports(&db_path, &key_path, &out_110, false, None, 1, None, true).unwrap();
+        let json_110 = out_110.join("audit_report.json");
+        let pdf_110 = out_110.join("audit_report.pdf");
+
+        // 1. Intact 1.1.0 bundle -> pdf_verified=true, no warnings.
+        let ok = verify_report_file(
+            &json_110,
+            VerifyOptions {
+                expected_pubkey: Some(&exp.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ok.pdf_verified);
+        assert!(ok.pdf_warnings.is_empty());
+
+        // 2. --json-only while sibling PDF IS present -> explicit warning.
+        let json_only_present = verify_report_file(
+            &json_110,
+            VerifyOptions {
+                json_only: true,
+                expected_pubkey: Some(&exp.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!json_only_present.pdf_verified);
+        assert!(
+            json_only_present
+                .pdf_warnings
+                .iter()
+                .any(|w| w.contains("present on disk") && w.contains("stale or tampered"))
+        );
+
+        // 3. Missing sibling PDF (no --json-only) -> explicit warning.
+        fs::remove_file(&pdf_110).unwrap();
+        let missing_pdf = verify_report_file(
+            &json_110,
+            VerifyOptions {
+                expected_pubkey: Some(&exp.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!missing_pdf.pdf_verified);
+        assert!(
+            missing_pdf
+                .pdf_warnings
+                .iter()
+                .any(|w| w.contains("NOT verified") && w.contains("audit_report.pdf"))
+        );
+
+        // 4. Missing sibling PDF with --json-only -> explicit warning.
+        let json_only_absent = verify_report_file(
+            &json_110,
+            VerifyOptions {
+                json_only: true,
+                expected_pubkey: Some(&exp.public_key_hex),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!json_only_absent.pdf_verified);
+        assert!(
+            json_only_absent
+                .pdf_warnings
+                .iter()
+                .any(|w| w.contains("WITHOUT audit_report.pdf"))
+        );
+
+        // 5. Schema 1.0.0 with sibling PDF present -> explicit warning that 1.0.0 does not cover PDF.
+        let sk = SigningKey::from_bytes(&[43u8; 32]);
+        let pk100 = hex::encode(sk.verifying_key().to_bytes());
+        let csv_bytes = render_audit_report_csv(&[], false).unwrap();
+        let mut m100 = sample_modern_metadata(&sk);
+        m100.report_schema_version = REPORT_SCHEMA_VERSION_1_0_0.to_string();
+        let r100 = sign_report_fixture(
+            &sk,
+            m100,
+            default_methodology_for_schema(REPORT_SCHEMA_VERSION_1_0_0, &[]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            sha256_hex(&csv_bytes),
+        );
+        let out_100 = dir.join("b100");
+        fs::create_dir_all(&out_100).unwrap();
+        let json_100 = out_100.join("audit_report.json");
+        fs::write(&json_100, serde_json::to_string_pretty(&r100).unwrap()).unwrap();
+        fs::write(out_100.join("audit_report.csv"), &csv_bytes).unwrap();
+        let v100_no_pdf = verify_report_file(
+            &json_100,
+            VerifyOptions {
+                expected_pubkey: Some(&pk100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!v100_no_pdf.pdf_verified);
+        assert!(v100_no_pdf.pdf_warnings.is_empty());
+
+        fs::write(
+            out_100.join("audit_report.pdf"),
+            b"%PDF-1.7\nlegacy\n%%EOF\n",
+        )
+        .unwrap();
+        let v100_with_pdf = verify_report_file(
+            &json_100,
+            VerifyOptions {
+                expected_pubkey: Some(&pk100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!v100_with_pdf.pdf_verified);
+        assert!(
+            v100_with_pdf
+                .pdf_warnings
+                .iter()
+                .any(|w| w.contains("schema 1.0.0")
+                    && w.contains("does NOT cryptographically cover"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue14_manifest_csv_bytes_enforced_under_json_only_and_nonzero() {
+        let dir = make_isolated_temp_dir("issue14_manifest_csv_bytes");
+        let sk = SigningKey::from_bytes(&[44u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let csv_bytes = render_audit_report_csv(&[], false).unwrap();
+        let csv_hash = sha256_hex(&csv_bytes);
+
+        // 1. csv_bytes == 0 rejected.
+        let r_zero_csv = sign_report_fixture_with_csv_len(
+            &sk,
+            sample_modern_metadata(&sk),
+            default_methodology(&[]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash.clone(),
+            0,
+        );
+        assert!(matches!(
+            verify_report_json(&serde_json::to_string(&r_zero_csv).unwrap()),
+            Err(ReportError::BundleManifestMismatch(_))
+        ));
+
+        // 2. Mismatched non-zero csv_bytes rejected even under --json-only.
+        let r_wrong_csv_len = sign_report_fixture_with_csv_len(
+            &sk,
+            sample_modern_metadata(&sk),
+            default_methodology(&[]),
+            summarize_report_payments(&[]).unwrap(),
+            Vec::new(),
+            csv_hash,
+            (csv_bytes.len() as u64) + 17,
+        );
+        let p = dir.join("audit_report.json");
+        fs::write(&p, serde_json::to_string_pretty(&r_wrong_csv_len).unwrap()).unwrap();
+        assert!(matches!(
+            verify_report_file(
+                &p,
+                VerifyOptions {
+                    json_only: true,
+                    expected_pubkey: Some(&pk_hex),
+                    ..Default::default()
+                },
+            ),
+            Err(ReportError::BundleManifestMismatch(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue11_publish_failure_after_generate_signing_key_leaves_key_on_disk() {
+        let dir = make_isolated_temp_dir("issue11_publish_fail_after_keygen");
+        let db_path = dir.join("audit.db");
+        let key_path = dir.join("keys").join("signing.key");
+        let out_dir = dir.join("bundle");
+
+        let mut store = AuditStore::open(&db_path).unwrap();
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                10,
+                &"aa".repeat(32),
+                20,
+                &[],
+            )
+            .unwrap();
+        drop(store);
+
+        let err = export_reports_inner(
+            &db_path,
+            &key_path,
+            &out_dir,
+            false,
+            None,
+            1,
+            None,
+            true,
+            Some(BundleCrashPoint::CsvWrite),
+        )
+        .expect_err("simulated publish failure must return error");
+        assert!(matches!(err, ReportError::WriteReportFailed(_)));
+        assert!(
+            key_path.exists(),
+            "documents narrowed guarantee: generated key may remain if publishing fails"
+        );
+        assert!(!out_dir.exists(), "failed publish must not create out_dir");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue11_parent_dir_0700_retry_and_stale_key_temp_warning() {
+        let dir = make_isolated_temp_dir("issue11_dir_retry_stale_tmp");
+        let key_path = dir.join("new_parent").join("signing.key");
+
+        // 1. First attempt fails setting 0700 -> unwinds newly created dir.
+        let err = write_signing_key_atomic_with_hooks(
+            &key_path,
+            &format!("{}\n", "11".repeat(32)),
+            true,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            |_| Ok(()),
+        )
+        .expect_err("dir permission failure must fail closed");
+        assert!(matches!(err, ReportError::KeyPermissionFailed));
+        assert!(!key_path.parent().unwrap().exists());
+
+        // 2. Retry succeeds and imposes 0700 on Unix.
+        let (created, warnings) = write_signing_key_atomic_with_hooks(
+            &key_path,
+            &format!("{}\n", "11".repeat(32)),
+            true,
+            apply_dir_mode_0700,
+            apply_file_mode_0600,
+        )
+        .expect("retry with 0700 must succeed");
+        assert!(created);
+        assert!(warnings.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(key_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // 3. Stale signing-key temp file left by another PID triggers warning without deleting it.
+        let stale_dir = dir.join("stale_dir");
+        fs::create_dir_all(&stale_dir).unwrap();
+        let stale_key = stale_dir.join("signing.key");
+        let stale_tmp = stale_dir.join(format!(".signing.key.tmp.999999.{}", "ab".repeat(16)));
+        fs::write(&stale_tmp, b"stale").unwrap();
+        let init = init_signing_key(&stale_key).expect("init with stale temp must succeed");
+        assert!(
+            init.warnings
+                .iter()
+                .any(|w| w.contains("stale signing-key temp") && w.contains("999999"))
+        );
+        assert!(stale_tmp.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue14_writable_migration_from_pre_1_1_0_db_preserves_unrecorded_and_records_new_run() {
+        let dir = make_isolated_temp_dir("issue14_writable_migration");
+        let db_path = dir.join("legacy.db");
+        let end_hash = "de".repeat(32);
+        let sk = SigningKey::from_bytes(&[45u8; 32]);
+
+        // Create pre-1.1.0 DB without allow_missing_prev_hash / missing_prev_hash_blocks columns.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE scan_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                start_height INTEGER NOT NULL,
+                end_height INTEGER NOT NULL,
+                end_block_hash TEXT NOT NULL DEFAULT '',
+                transparent_gap_limit INTEGER NOT NULL,
+                detected_count INTEGER NOT NULL,
+                newly_inserted INTEGER NOT NULL,
+                already_recorded INTEGER NOT NULL,
+                scanned_at_unix INTEGER NOT NULL
+            );
+            CREATE TABLE donations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network TEXT NOT NULL,
+                txid TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                output_index INTEGER NOT NULL,
+                amount_zat INTEGER NOT NULL,
+                block_height INTEGER NOT NULL,
+                detected INTEGER NOT NULL,
+                sender_identified INTEGER NOT NULL,
+                classification TEXT NOT NULL,
+                limitations TEXT NOT NULL,
+                memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+                memo_text TEXT,
+                first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                UNIQUE(network, txid, pool, output_index)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix)
+             VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, ?1, 20, 0, 0, 0, 1700000000)",
+            rusqlite::params![end_hash],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Open writable -> migrates columns safely, existing row stays NULL.
+        let mut store = AuditStore::open(&db_path).expect("writable migration must succeed");
+        let (r0, _) = build_signed_report(&store, &sk, false, None, 1, None).unwrap();
+        assert_eq!(r0.metadata.missing_prev_hash_override, None);
+
+        // Add strict recorded run -> used=false, unrecorded_scan_runs=Some(1).
+        store
+            .record_scan_run_with_prev_hash_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                11,
+                20,
+                &end_hash,
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+            )
+            .unwrap();
+        let (r1, _) = build_signed_report(&store, &sk, false, None, 1, None).unwrap();
+        assert_eq!(
+            r1.metadata.missing_prev_hash_override,
+            Some(MissingPrevHashOverride {
+                used: false,
+                affected_scan_runs: 0,
+                missing_prev_hash_blocks: 0,
+                unrecorded_scan_runs: Some(1),
+            })
+        );
+        verify_report_json(&serde_json::to_string(&r1).unwrap())
+            .expect("migrated strict+NULL report must verify");
+
+        // Add override run accepting 2 missing-prev-hash blocks -> used=true, affected=1, blocks=2, unrecorded=Some(1).
+        store
+            .record_scan_run_with_prev_hash_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                21,
+                30,
+                &end_hash,
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((true, 2)),
+            )
+            .unwrap();
+        let (r2, _) = build_signed_report(&store, &sk, false, None, 1, None).unwrap();
+        assert_eq!(
+            r2.metadata.missing_prev_hash_override,
+            Some(MissingPrevHashOverride {
+                used: true,
+                affected_scan_runs: 1,
+                missing_prev_hash_blocks: 2,
+                unrecorded_scan_runs: Some(1),
+            })
+        );
+        verify_report_json(&serde_json::to_string(&r2).unwrap())
+            .expect("migrated override+strict+NULL report must verify");
 
         let _ = fs::remove_dir_all(&dir);
     }
