@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -523,6 +523,7 @@ pub enum ReportError {
     CsvEncodeFailed(String),
     SerializeFailed,
     TimeError,
+    RandomSourceFailed,
 }
 
 impl ReportError {
@@ -983,6 +984,12 @@ impl fmt::Display for ReportError {
             ReportError::SerializeFailed => write!(f, "failed to serialize audit report"),
             ReportError::TimeError => {
                 write!(f, "system clock error while formatting report timestamp")
+            }
+            ReportError::RandomSourceFailed => {
+                write!(
+                    f,
+                    "system random source unavailable; retry on a healthy OS entropy source"
+                )
             }
         }
     }
@@ -1825,10 +1832,23 @@ fn detect_stale_signing_key_temp_files(parent: &Path, key_file_name: &str) -> Ve
     warnings
 }
 
-fn random_hex_16() -> String {
+fn fill_random_bytes(buf: &mut [u8]) -> Result<(), ReportError> {
+    SysRng
+        .try_fill_bytes(buf)
+        .map_err(|_| ReportError::RandomSourceFailed)
+}
+
+fn random_hex_16_with_rng<FR>(mut fill_random: FR) -> Result<String, ReportError>
+where
+    FR: FnMut(&mut [u8]) -> Result<(), ReportError>,
+{
     let mut rand_bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut rand_bytes);
-    hex::encode(rand_bytes)
+    fill_random(&mut rand_bytes)?;
+    Ok(hex::encode(rand_bytes))
+}
+
+fn random_hex_16() -> Result<String, ReportError> {
+    random_hex_16_with_rng(fill_random_bytes)
 }
 
 /// Writes `key_hex` atomically to `key_file` using a unique `create_new` temp file in the same
@@ -1838,16 +1858,18 @@ fn random_hex_16() -> String {
 /// directories on Unix and emits a warning for world-writable sticky key directories.
 /// Returns `Ok((true, warnings))` if this call created `key_file`, or `Ok((false, warnings))` if
 /// another writer won the race and `exclusive` is `false`.
-fn write_signing_key_atomic_with_hooks<FD, FF>(
+fn write_signing_key_atomic_with_hooks<FD, FF, FR>(
     key_file: &Path,
     key_hex: &str,
     exclusive: bool,
     set_dir_mode: FD,
     mut set_file_mode: FF,
+    fill_random: FR,
 ) -> Result<(bool, Vec<String>), ReportError>
 where
     FD: FnMut(&DirModeTarget) -> std::io::Result<()>,
     FF: FnMut(&File) -> std::io::Result<()>,
+    FR: FnMut(&mut [u8]) -> Result<(), ReportError>,
 {
     reject_symlinked_path_and_parents(key_file)?;
     let _ = check_key_parent_dir_before_access(key_file)?;
@@ -1859,7 +1881,7 @@ where
     let tmp_name = format!(
         ".{file_name}.tmp.{}.{}",
         std::process::id(),
-        random_hex_16()
+        random_hex_16_with_rng(fill_random)?
     );
 
     #[cfg(any(
@@ -2217,6 +2239,16 @@ pub fn load_existing_signing_key(key_file: &Path) -> Result<SigningKey, ReportEr
 /// exists, if `key_file` or any parent directory is a symlink, or if the parent directory is
 /// world-writable without the sticky bit.
 pub fn init_signing_key(key_file: &Path) -> Result<SigningKeyInitResult, ReportError> {
+    init_signing_key_with_rng(key_file, fill_random_bytes)
+}
+
+fn init_signing_key_with_rng<FR>(
+    key_file: &Path,
+    mut fill_random: FR,
+) -> Result<SigningKeyInitResult, ReportError>
+where
+    FR: FnMut(&mut [u8]) -> Result<(), ReportError>,
+{
     reject_symlinked_path_and_parents(key_file)?;
     let _ = check_key_parent_dir_before_access(key_file)?;
     match fs::symlink_metadata(key_file) {
@@ -2235,7 +2267,7 @@ pub fn init_signing_key(key_file: &Path) -> Result<SigningKeyInitResult, ReportE
     }
 
     let mut seed = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *seed);
+    fill_random(&mut *seed)?;
     let signing_key = SigningKey::from_bytes(&seed);
     let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
@@ -2245,6 +2277,7 @@ pub fn init_signing_key(key_file: &Path) -> Result<SigningKeyInitResult, ReportE
         true,
         apply_dir_mode_0700,
         apply_file_mode_0600,
+        fill_random,
     )?;
 
     let verifying_key = signing_key.verifying_key();
@@ -2263,6 +2296,16 @@ pub fn init_signing_key(key_file: &Path) -> Result<SigningKeyInitResult, ReportE
 fn load_or_generate_signing_key_with_warnings(
     key_file: &Path,
 ) -> Result<(SigningKey, bool, Vec<String>), ReportError> {
+    load_or_generate_signing_key_with_warnings_and_rng(key_file, fill_random_bytes)
+}
+
+fn load_or_generate_signing_key_with_warnings_and_rng<FR>(
+    key_file: &Path,
+    mut fill_random: FR,
+) -> Result<(SigningKey, bool, Vec<String>), ReportError>
+where
+    FR: FnMut(&mut [u8]) -> Result<(), ReportError>,
+{
     reject_symlinked_path_and_parents(key_file)?;
     let _ = check_key_parent_dir_before_access(key_file)?;
     match fs::symlink_metadata(key_file) {
@@ -2282,7 +2325,7 @@ fn load_or_generate_signing_key_with_warnings(
     }
 
     let mut seed = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *seed);
+    fill_random(&mut *seed)?;
     let signing_key = SigningKey::from_bytes(&seed);
     let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
@@ -2292,6 +2335,7 @@ fn load_or_generate_signing_key_with_warnings(
         false,
         apply_dir_mode_0700,
         apply_file_mode_0600,
+        fill_random,
     )?;
 
     if won {
@@ -2505,20 +2549,27 @@ fn summarize_report_payments(payments: &[ReportPayment]) -> Result<ReportSummary
     })
 }
 
-fn generate_report_id() -> String {
+fn generate_report_id_with_rng<FR>(mut fill_random: FR) -> Result<String, ReportError>
+where
+    FR: FnMut(&mut [u8]) -> Result<(), ReportError>,
+{
     let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    fill_random(&mut bytes)?;
     // Format as canonical UUIDv4-style identifier prefixed with `zecaudit-`.
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
+    Ok(format!(
         "zecaudit-{}-{}-{}-{}-{}",
         hex::encode(&bytes[0..4]),
         hex::encode(&bytes[4..6]),
         hex::encode(&bytes[6..8]),
         hex::encode(&bytes[8..10]),
         hex::encode(&bytes[10..16]),
-    )
+    ))
+}
+
+fn generate_report_id() -> Result<String, ReportError> {
+    generate_report_id_with_rng(fill_random_bytes)
 }
 
 /// Computes the first 16 hex characters of SHA-256 over the 32-byte Ed25519 public key.
@@ -2725,7 +2776,7 @@ fn write_file_atomic_with_mode(
     let tmp_name = format!(
         ".{file_name}.tmp.{}.{}",
         std::process::id(),
-        random_hex_16()
+        random_hex_16()?
     );
 
     #[cfg(any(
@@ -3505,7 +3556,7 @@ fn publish_report_bundle_inner(
     let staging_name = format!(
         ".zecaudit_bundle_staging.{out_dir_name}.{}.{}",
         std::process::id(),
-        random_hex_16()
+        random_hex_16()?
     );
     let staging_dir = parent.join(&staging_name);
 
@@ -3618,10 +3669,18 @@ fn publish_report_bundle_inner(
                 ));
             }
         } else {
+            let backup_suffix = match random_hex_16() {
+                Ok(suffix) => suffix,
+                Err(err) => {
+                    let _ =
+                        remove_validated_bundle_dir_at(&parent_dir, &staging_name, &staging_dir);
+                    return Err(err);
+                }
+            };
             let backup_name = format!(
                 ".zecaudit_bundle_backup.{out_dir_name}.{}.{}",
                 std::process::id(),
-                random_hex_16()
+                backup_suffix
             );
             let backup_dir = parent.join(&backup_name);
             if let Err(err) = dirfd_ops::rename_at(&parent_dir, &out_dir_name, &backup_name) {
@@ -3840,10 +3899,17 @@ fn publish_report_bundle_inner(
                 ));
             }
         } else {
+            let backup_suffix = match random_hex_16() {
+                Ok(suffix) => suffix,
+                Err(err) => {
+                    let _ = remove_validated_bundle_dir(&staging_dir);
+                    return Err(err);
+                }
+            };
             let backup_dir = parent.join(format!(
                 ".zecaudit_bundle_backup.{out_dir_name}.{}.{}",
                 std::process::id(),
-                random_hex_16()
+                backup_suffix
             ));
             if let Err(err) = fs::rename(&normalized, &backup_dir) {
                 let _ = remove_validated_bundle_dir(&staging_dir);
@@ -4272,7 +4338,7 @@ fn sign_prepared_report(
     prepared: PreparedUnsignedReport,
     signing_key: &SigningKey,
 ) -> Result<SignedReportBundle, ReportError> {
-    let report_id = generate_report_id();
+    let report_id = generate_report_id()?;
     let fingerprint = signing_key_fingerprint(&signing_key.verifying_key());
     let methodology_and_limitations =
         default_methodology_for_schema(REPORT_SCHEMA_VERSION, &prepared.unscanned_gaps);
@@ -11217,6 +11283,7 @@ mod tests {
             true,
             |_| Ok(()),
             |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            fill_random_bytes,
         )
         .expect_err("file permission failure must be fatal");
         assert!(matches!(err_file, ReportError::KeyPermissionFailed));
@@ -11236,6 +11303,7 @@ mod tests {
             true,
             |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
             |_| Ok(()),
+            fill_random_bytes,
         )
         .expect_err("dir permission failure must be fatal");
         assert!(matches!(err_dir, ReportError::KeyPermissionFailed));
@@ -12643,6 +12711,7 @@ mod tests {
             true,
             |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
             |_| Ok(()),
+            fill_random_bytes,
         )
         .expect_err("dir permission failure must fail closed");
         assert!(matches!(err, ReportError::KeyPermissionFailed));
@@ -12655,6 +12724,7 @@ mod tests {
             true,
             apply_dir_mode_0700,
             apply_file_mode_0600,
+            fill_random_bytes,
         )
         .expect("retry with 0700 must succeed");
         assert!(created);
@@ -14063,6 +14133,192 @@ mod tests {
                     }
                 ),
                 "unexpected error for {schema}: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependency_rand_init_signing_key_failing_source_creates_nothing() {
+        let dir = make_isolated_temp_dir("dep_rand_init_fail");
+
+        // 1. Fail on seed fill with non-existent parent directory.
+        let nested_parent = dir.join("missing_parent");
+        let nested_key = nested_parent.join("signing.key");
+        let err = init_signing_key_with_rng(&nested_key, |_| Err(ReportError::RandomSourceFailed))
+            .expect_err("failing RNG must fail init_signing_key");
+        assert!(matches!(err, ReportError::RandomSourceFailed));
+        assert_eq!(
+            err.to_string(),
+            "system random source unavailable; retry on a healthy OS entropy source"
+        );
+        assert!(!nested_key.exists());
+        assert!(!nested_parent.exists());
+
+        // 2. Fail on seed fill with existing private parent directory.
+        let existing_parent = dir.join("existing_parent");
+        fs::create_dir_all(&existing_parent).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let existing_key = existing_parent.join("signing.key");
+        let err =
+            init_signing_key_with_rng(&existing_key, |_| Err(ReportError::RandomSourceFailed))
+                .expect_err("failing RNG must fail init_signing_key in existing dir");
+        assert!(matches!(err, ReportError::RandomSourceFailed));
+        assert!(!existing_key.exists());
+        assert!(fs::read_dir(&existing_parent).unwrap().next().is_none());
+
+        // 3. Seed fill succeeds, temp-suffix fill fails -> nothing created.
+        let suffix_parent = dir.join("suffix_parent");
+        let suffix_key = suffix_parent.join("signing.key");
+        let mut calls = 0usize;
+        let err = init_signing_key_with_rng(&suffix_key, |buf| {
+            calls += 1;
+            if calls == 1 {
+                buf.fill(0x42);
+                Ok(())
+            } else {
+                Err(ReportError::RandomSourceFailed)
+            }
+        })
+        .expect_err("failing temp-suffix RNG must fail init_signing_key");
+        assert!(matches!(err, ReportError::RandomSourceFailed));
+        assert_eq!(calls, 2);
+        assert!(!suffix_key.exists());
+        assert!(!suffix_parent.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependency_rand_load_or_generate_failing_source_creates_nothing() {
+        let dir = make_isolated_temp_dir("dep_rand_load_gen_fail");
+
+        // 1. Fail on seed fill with non-existent parent directory.
+        let nested_parent = dir.join("missing_parent");
+        let nested_key = nested_parent.join("signing.key");
+        let err = load_or_generate_signing_key_with_warnings_and_rng(&nested_key, |_| {
+            Err(ReportError::RandomSourceFailed)
+        })
+        .expect_err("failing RNG must fail load_or_generate");
+        assert!(matches!(err, ReportError::RandomSourceFailed));
+        assert!(!nested_key.exists());
+        assert!(!nested_parent.exists());
+
+        // 2. Fail on seed fill with existing private parent directory.
+        let existing_parent = dir.join("existing_parent");
+        fs::create_dir_all(&existing_parent).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let existing_key = existing_parent.join("signing.key");
+        let err = load_or_generate_signing_key_with_warnings_and_rng(&existing_key, |_| {
+            Err(ReportError::RandomSourceFailed)
+        })
+        .expect_err("failing RNG must fail load_or_generate in existing dir");
+        assert!(matches!(err, ReportError::RandomSourceFailed));
+        assert!(!existing_key.exists());
+        assert!(fs::read_dir(&existing_parent).unwrap().next().is_none());
+
+        // 3. Seed fill succeeds, temp-suffix fill fails -> nothing created.
+        let suffix_parent = dir.join("suffix_parent");
+        let suffix_key = suffix_parent.join("signing.key");
+        let mut calls = 0usize;
+        let err = load_or_generate_signing_key_with_warnings_and_rng(&suffix_key, |buf| {
+            calls += 1;
+            if calls == 1 {
+                buf.fill(0x24);
+                Ok(())
+            } else {
+                Err(ReportError::RandomSourceFailed)
+            }
+        })
+        .expect_err("failing temp-suffix RNG must fail load_or_generate");
+        assert!(matches!(err, ReportError::RandomSourceFailed));
+        assert_eq!(calls, 2);
+        assert!(!suffix_key.exists());
+        assert!(!suffix_parent.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependency_rand_report_id_and_hex_suffix_propagate_error() {
+        let id_err = generate_report_id_with_rng(|_| Err(ReportError::RandomSourceFailed))
+            .expect_err("generate_report_id must propagate RNG failure");
+        assert!(matches!(id_err, ReportError::RandomSourceFailed));
+
+        let hex_err = random_hex_16_with_rng(|_| Err(ReportError::RandomSourceFailed))
+            .expect_err("random_hex_16 must propagate RNG failure");
+        assert!(matches!(hex_err, ReportError::RandomSourceFailed));
+    }
+
+    #[test]
+    fn dependency_rand_success_path_shapes_and_uniqueness() {
+        let dir = make_isolated_temp_dir("dep_rand_success");
+        let key_path = dir.join("keys").join("signing.key");
+
+        let init = init_signing_key(&key_path).expect("init signing key");
+        assert_eq!(init.public_key_hex.len(), 64);
+        assert_eq!(init.signing_key_fingerprint.len(), 16);
+
+        let loaded = load_existing_signing_key(&key_path).expect("reload signing key");
+        assert_eq!(
+            hex::encode(loaded.verifying_key().to_bytes()),
+            init.public_key_hex
+        );
+        assert_eq!(
+            signing_key_fingerprint(&loaded.verifying_key()),
+            init.signing_key_fingerprint
+        );
+        let message = b"zecaudit rand 0.10 round-trip";
+        let sig = loaded.sign(message);
+        loaded
+            .verifying_key()
+            .verify_strict(message, &sig)
+            .expect("signature must verify");
+
+        let id1 = generate_report_id().expect("first report id");
+        let id2 = generate_report_id().expect("second report id");
+        assert_ne!(id1, id2);
+        for id in [&id1, &id2] {
+            let uuid = id.strip_prefix("zecaudit-").expect("zecaudit- prefix");
+            let parts: Vec<&str> = uuid.split('-').collect();
+            assert_eq!(parts.len(), 5, "canonical UUID segments");
+            assert_eq!(parts[0].len(), 8);
+            assert_eq!(parts[1].len(), 4);
+            assert_eq!(parts[2].len(), 4);
+            assert_eq!(parts[3].len(), 4);
+            assert_eq!(parts[4].len(), 12);
+            assert!(parts[2].starts_with('4'), "UUIDv4 version nibble");
+            let variant = parts[3].chars().next().expect("variant nibble");
+            assert!(
+                matches!(variant, '8' | '9' | 'a' | 'b'),
+                "UUIDv4 variant nibble"
+            );
+            assert!(
+                parts.iter().all(|p| p
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                "lowercase hex only"
+            );
+        }
+
+        let h1 = random_hex_16().expect("first hex suffix");
+        let h2 = random_hex_16().expect("second hex suffix");
+        assert_ne!(h1, h2);
+        for h in [&h1, &h2] {
+            assert_eq!(h.len(), 32);
+            assert!(
+                h.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "lowercase hex only"
             );
         }
 
