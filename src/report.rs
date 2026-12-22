@@ -4579,7 +4579,7 @@ mod tests {
                         None,
                     )
                     .expect("commit state C");
-                std::thread::sleep(std::time::Duration::from_micros(300));
+                std::thread::sleep(std::time::Duration::from_millis(2));
 
                 // State B: rollback from 100.
                 store
@@ -4601,7 +4601,7 @@ mod tests {
                         None,
                     )
                     .expect("commit state A");
-                std::thread::sleep(std::time::Duration::from_micros(300));
+                std::thread::sleep(std::time::Duration::from_millis(2));
                 cycle += 1;
             }
         });
@@ -4678,6 +4678,8 @@ mod tests {
                             ..
                         }) => {
                             r_p.fetch_add(1, Ordering::Relaxed);
+                            // Back off briefly so fast pending rejections do not outpace full Ok report verifications.
+                            std::thread::sleep(std::time::Duration::from_micros(500));
                         }
                         Err(ReportError::Store(StoreError::Sqlite(_))) => {
                             r_sq.fetch_add(1, Ordering::Relaxed);
