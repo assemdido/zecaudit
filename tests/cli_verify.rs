@@ -1,0 +1,599 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ed25519_dalek::{Signer, SigningKey};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+const BIN: &str = env!("CARGO_BIN_EXE_zecaudit");
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "zecaudit_cli_verify_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Serialize)]
+struct ClassificationDef {
+    label: String,
+    meaning: String,
+}
+
+#[derive(Serialize)]
+struct Methodology {
+    verification_scope: String,
+    cryptographic_integrity: String,
+    data_completeness: String,
+    shielded_pool_limitations: String,
+    classification_definitions: Vec<ClassificationDef>,
+}
+
+#[derive(Serialize)]
+struct Metadata {
+    tool_name: String,
+    tool_version: String,
+    report_schema_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signing_key_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
+    network: String,
+    start_height: u64,
+    end_height: u64,
+    scanned_height_range: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    scanned_ranges: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unscanned_gaps: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage_complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_confirmations_applied: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excluded_unconfirmed_count: Option<usize>,
+    end_block_hash: String,
+    transparent_gap_limit: u32,
+    latest_scan_run_id: i64,
+    latest_scan_at_utc: String,
+    total_scan_runs: usize,
+    memos_included: bool,
+    generated_at_utc: String,
+}
+
+#[derive(Serialize)]
+struct PoolSummary {
+    count: usize,
+    total_zat: u64,
+    total_zec: String,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    transparent: PoolSummary,
+    sapling: PoolSummary,
+    orchard: PoolSummary,
+    ironwood: PoolSummary,
+    total: PoolSummary,
+}
+
+#[derive(Serialize)]
+struct Payment {
+    network: String,
+    txid: String,
+    pool: String,
+    output_index: u32,
+    amount_zat: u64,
+    amount_zec: String,
+    block_height: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmations: Option<u64>,
+    detected: bool,
+    sender_identified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    risk_assessment: Option<String>,
+    classification: String,
+    limitations: String,
+    memo_status: String,
+    memo: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CanonicalPayload<'a> {
+    metadata: &'a Metadata,
+    methodology_and_limitations: &'a Methodology,
+    summary: &'a Summary,
+    payments: &'a [Payment],
+    csv_sha256: &'a str,
+}
+
+#[derive(Serialize)]
+struct SignatureBlock {
+    algorithm: String,
+    public_key_hex: String,
+    payload_sha256: String,
+    signature_hex: String,
+}
+
+#[derive(Serialize)]
+struct SignedReport {
+    metadata: Metadata,
+    methodology_and_limitations: Methodology,
+    summary: Summary,
+    payments: Vec<Payment>,
+    csv_sha256: String,
+    signature: SignatureBlock,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn fingerprint_hex(sk: &SigningKey) -> String {
+    sha256_hex(&sk.verifying_key().to_bytes())[..16].to_string()
+}
+
+fn canonical_methodology() -> Methodology {
+    Methodology {
+        verification_scope: "All shielded notes across Sapling, Orchard, and Ironwood (NU6.3) were detected locally via trial decryption using a read-only Unified Incoming Viewing Key (UIVK). Transparent external p2pkh receiving addresses (m/44'/133'/account'/0/i) were derived locally in consecutive dynamic gap-limit batches and queried against the local Zaino gRPC indexer until a full empty batch was observed. No seed phrase or spending key was ever requested, and no viewing key material was logged, persisted in SQLite, or transmitted over any network.".to_string(),
+        cryptographic_integrity: "Cryptographic Integrity: The Ed25519 signature and SHA-256 digests (payload_sha256 and csv_sha256) prove only that audit_report.json and audit_report.csv have not been altered since they were signed by the holder of the Ed25519 signing key. A VALID verification result confirms tamper-evidence of the exported artifacts, not independent blockchain attestation.".to_string(),
+        data_completeness: "Data Completeness: The signature does not by itself prove that all historical donations to the wallet are included. Completeness depends on scanning from the true wallet creation (birthday) height through the target end height (see metadata.scanned_height_range) using a trustworthy, fully synced Zaino indexer, and on all transparent receipts occurring within consecutive dynamic gap-limit batches (metadata.transparent_gap_limit reflects the minimum effective gap limit across all covered heights, while latest_scan_run_id and latest_scan_at_utc refer to the latest scan run covering end_height). Export fails closed if any stored donation falls outside metadata.scanned_ranges.".to_string(),
+        shielded_pool_limitations: "Zcash shielded pools (Sapling, Orchard, and Ironwood) cryptographically conceal sender addresses and funding provenance on-chain. An Incoming Viewing Key proves receipt of confirmed funds and exact amounts, but cannot cryptographically identify the sender or source pool for shielded transactions or shielded-to-transparent deshielding outputs. Such transactions are explicitly labeled as 'Insufficient information / Unverifiable' with sender_identified set to false. Any decrypted memo text is self-declared free text from the sender (not cryptographic proof of identity) and is redacted by default unless --include-memos is explicitly enabled.".to_string(),
+        classification_definitions: vec![
+            ClassificationDef {
+                label: "No automated risk flags triggered (not an AML/compliance clearance)".to_string(),
+                meaning: "Observable transparent inputs or coinbase origins were inspected with no automated risk flags triggered in local verification scope. This is NOT an AML, KYC, or legal compliance clearance, and real-world identity cannot be established from chain data alone.".to_string(),
+            },
+            ClassificationDef {
+                label: "Potential risk indicators detected".to_string(),
+                meaning: "Observable on-chain data triggered a locally configured review indicator requiring manual compliance follow-up.".to_string(),
+            },
+            ClassificationDef {
+                label: "High-risk association detected".to_string(),
+                meaning: "Observable transparent input data matched a verified high-risk indicator under local screening rules.".to_string(),
+            },
+            ClassificationDef {
+                label: "Insufficient information / Unverifiable".to_string(),
+                meaning: "Sender address or funding provenance is cryptographically hidden (e.g., Sapling, Orchard, Ironwood, or shielded-funded transparent output) and cannot be verified from viewing keys alone.".to_string(),
+            },
+        ],
+    }
+}
+
+fn sign_report(
+    sk: &SigningKey,
+    metadata: Metadata,
+    methodology_and_limitations: Methodology,
+    summary: Summary,
+    payments: Vec<Payment>,
+    csv_bytes: &[u8],
+) -> SignedReport {
+    let csv_sha256 = sha256_hex(csv_bytes);
+    let canonical = serde_json::to_vec(&CanonicalPayload {
+        metadata: &metadata,
+        methodology_and_limitations: &methodology_and_limitations,
+        summary: &summary,
+        payments: &payments,
+        csv_sha256: &csv_sha256,
+    })
+    .expect("serialize canonical payload");
+    let payload_sha256 = sha256_hex(&canonical);
+    let sig_hex = hex::encode(sk.sign(&canonical).to_bytes());
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    SignedReport {
+        metadata,
+        methodology_and_limitations,
+        summary,
+        payments,
+        csv_sha256,
+        signature: SignatureBlock {
+            algorithm: "Ed25519".to_string(),
+            public_key_hex: pub_hex,
+            payload_sha256,
+            signature_hex: sig_hex,
+        },
+    }
+}
+
+fn write_signed_fixture(dir: &Path, report: &SignedReport, csv_bytes: &[u8]) -> (PathBuf, PathBuf) {
+    let json_path = dir.join("audit_report.json");
+    let csv_path = dir.join("audit_report.csv");
+    fs::write(
+        &json_path,
+        serde_json::to_string_pretty(report).expect("serialize report"),
+    )
+    .expect("write json report");
+    fs::write(&csv_path, csv_bytes).expect("write csv report");
+    (json_path, csv_path)
+}
+
+fn modern_csv_bytes(payment: &Payment) -> Vec<u8> {
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "network",
+        "block_height",
+        "confirmations",
+        "txid",
+        "pool",
+        "output_index",
+        "amount_zat",
+        "amount_zec",
+        "detected",
+        "sender_identified",
+        "verification_status",
+        "risk_assessment",
+        "classification",
+        "limitations",
+        "memo_status",
+    ])
+    .expect("write csv header");
+    wtr.write_record([
+        payment.network.as_str(),
+        &payment.block_height.to_string(),
+        &payment.confirmations.unwrap().to_string(),
+        payment.txid.as_str(),
+        payment.pool.as_str(),
+        &payment.output_index.to_string(),
+        &payment.amount_zat.to_string(),
+        payment.amount_zec.as_str(),
+        &payment.detected.to_string(),
+        &payment.sender_identified.to_string(),
+        payment.verification_status.as_deref().unwrap_or(""),
+        payment.risk_assessment.as_deref().unwrap_or(""),
+        payment.classification.as_str(),
+        payment.limitations.as_str(),
+        payment.memo_status.as_str(),
+    ])
+    .expect("write csv row");
+    wtr.into_inner().expect("flush csv")
+}
+
+fn build_modern_fixture(sk: &SigningKey) -> (SignedReport, Vec<u8>) {
+    let payment = Payment {
+        network: "regtest".to_string(),
+        txid: "aa".repeat(32),
+        pool: "sapling".to_string(),
+        output_index: 0,
+        amount_zat: 75_000_000,
+        amount_zec: "0.75000000".to_string(),
+        block_height: 108,
+        confirmations: Some(3),
+        detected: true,
+        sender_identified: false,
+        verification_status: Some(
+            "Cryptographically Verified Receipt (Shielded Unverifiable Origin)".to_string(),
+        ),
+        risk_assessment: Some(
+            "Insufficient on-chain visibility for automated risk screening".to_string(),
+        ),
+        classification: "Insufficient information / Unverifiable".to_string(),
+        limitations: "Sapling shielded test payment.".to_string(),
+        memo_status: "empty".to_string(),
+        memo: None,
+    };
+    let csv_bytes = modern_csv_bytes(&payment);
+    let metadata = Metadata {
+        tool_name: "zecaudit".to_string(),
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        report_schema_version: "1.0.0".to_string(),
+        report_id: Some("zecaudit-00000000-0000-4000-8000-000000000042".to_string()),
+        signing_key_fingerprint: Some(fingerprint_hex(sk)),
+        issuer: Some("Synthetic Test Org".to_string()),
+        network: "regtest".to_string(),
+        start_height: 1,
+        end_height: 110,
+        scanned_height_range: "1..=110".to_string(),
+        scanned_ranges: vec!["1..=110".to_string()],
+        unscanned_gaps: Some(Vec::new()),
+        coverage_complete: Some(true),
+        min_confirmations_applied: Some(1),
+        excluded_unconfirmed_count: Some(0),
+        end_block_hash: "bb".repeat(32),
+        transparent_gap_limit: 20,
+        latest_scan_run_id: 1,
+        latest_scan_at_utc: "2026-01-01T00:00:00Z".to_string(),
+        total_scan_runs: 1,
+        memos_included: false,
+        generated_at_utc: "2026-01-01T00:01:00Z".to_string(),
+    };
+    let summary = Summary {
+        transparent: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        sapling: PoolSummary {
+            count: 1,
+            total_zat: 75_000_000,
+            total_zec: "0.75000000".to_string(),
+        },
+        orchard: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        ironwood: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        total: PoolSummary {
+            count: 1,
+            total_zat: 75_000_000,
+            total_zec: "0.75000000".to_string(),
+        },
+    };
+    let report = sign_report(
+        sk,
+        metadata,
+        canonical_methodology(),
+        summary,
+        vec![payment],
+        &csv_bytes,
+    );
+    (report, csv_bytes)
+}
+
+#[test]
+fn issue9_cli_binary_verify_report_exit_codes_and_output() {
+    let dir = TempDirGuard::new("exit_codes");
+    let sk = SigningKey::from_bytes(&[42u8; 32]);
+    let other_sk = SigningKey::from_bytes(&[43u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    let other_pub_hex = hex::encode(other_sk.verifying_key().to_bytes());
+    let fp = fingerprint_hex(&sk);
+
+    let (report, csv_bytes) = build_modern_fixture(&sk);
+    let (json_path, csv_path) = write_signed_fixture(dir.path(), &report, &csv_bytes);
+
+    let pub_file = dir.path().join("issuer.pub");
+    fs::write(&pub_file, format!("{pub_hex}\n")).expect("write pub file");
+
+    // 1. Pinned valid report -> exit 0, stdout VALID, empty stderr.
+    let pinned = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            pub_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run pinned verify-report");
+    assert_eq!(pinned.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&pinned.stdout).trim(), "VALID");
+    assert!(
+        pinned.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&pinned.stderr)
+    );
+
+    // 2. Unpinned valid report -> exit 3, stdout VALID_UNPINNED signing_key_fingerprint=<16-hex>, stderr warns.
+    let unpinned = Command::new(BIN)
+        .args(["verify-report", "--report", json_path.to_str().unwrap()])
+        .output()
+        .expect("run unpinned verify-report");
+    assert_eq!(unpinned.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&unpinned.stdout).trim(),
+        format!("VALID_UNPINNED signing_key_fingerprint={fp}")
+    );
+    let unpinned_err = String::from_utf8_lossy(&unpinned.stderr);
+    assert!(
+        unpinned_err.contains("--expected-pubkey not supplied"),
+        "expected unpinned warning, got: {unpinned_err}"
+    );
+
+    // 3. Pinned pubkey mismatch -> exit 1, stderr starts with INVALID:, no unpinned warning.
+    let mismatch = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            &other_pub_hex,
+        ])
+        .output()
+        .expect("run mismatch verify-report");
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(mismatch.stdout.is_empty());
+    let mismatch_err = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(mismatch_err.starts_with("INVALID:"), "{mismatch_err}");
+    assert!(!mismatch_err.contains("--expected-pubkey not supplied"));
+
+    // 4. Tampered JSON without --expected-pubkey -> exit 1, INVALID:, no unpinned warning.
+    let tampered_dir = dir.path().join("tampered_json");
+    fs::create_dir_all(&tampered_dir).expect("create tampered_json dir");
+    let orig_json = fs::read_to_string(&json_path).expect("read original json");
+    let tampered_json = orig_json.replace("75000000", "75000001");
+    let tampered_json_path = tampered_dir.join("audit_report.json");
+    fs::write(&tampered_json_path, tampered_json).expect("write tampered json");
+    fs::write(tampered_dir.join("audit_report.csv"), &csv_bytes).expect("write csv copy");
+    let tampered = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            tampered_json_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tampered json verify-report");
+    assert_eq!(tampered.status.code(), Some(1));
+    assert!(tampered.stdout.is_empty());
+    let tampered_err = String::from_utf8_lossy(&tampered.stderr);
+    assert!(tampered_err.starts_with("INVALID:"), "{tampered_err}");
+    assert!(!tampered_err.contains("--expected-pubkey not supplied"));
+
+    // 5. Tampered CSV without --expected-pubkey -> exit 1, INVALID:, no unpinned warning.
+    let bad_csv_path = dir.path().join("tampered.csv");
+    let mut bad_csv = fs::read_to_string(&csv_path).expect("read csv");
+    bad_csv.push_str("extra\n");
+    fs::write(&bad_csv_path, bad_csv).expect("write bad csv");
+    let bad_csv_out = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--csv",
+            bad_csv_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tampered csv verify-report");
+    assert_eq!(bad_csv_out.status.code(), Some(1));
+    assert!(bad_csv_out.stdout.is_empty());
+    let bad_csv_err = String::from_utf8_lossy(&bad_csv_out.stderr);
+    assert!(bad_csv_err.starts_with("INVALID:"), "{bad_csv_err}");
+    assert!(!bad_csv_err.contains("--expected-pubkey not supplied"));
+}
+
+#[test]
+fn issue25_cli_binary_legacy_report_emits_exemption_warning() {
+    let dir = TempDirGuard::new("legacy_warn");
+    let sk = SigningKey::from_bytes(&[44u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    let txid = "cc".repeat(32);
+    let csv_text = format!(
+        "network,block_height,txid,pool,output_index,amount_zat,amount_zec,detected,sender_identified,classification,limitations,memo_status\nregtest,108,{txid},sapling,0,75000000,0.75000000,true,false,Insufficient information / Unverifiable,Legacy test payment.,empty\n"
+    );
+    let metadata = Metadata {
+        tool_name: "zecaudit".to_string(),
+        tool_version: "0.1.0".to_string(),
+        report_schema_version: "1.0.0".to_string(),
+        report_id: None,
+        signing_key_fingerprint: None,
+        issuer: None,
+        network: "regtest".to_string(),
+        start_height: 1,
+        end_height: 110,
+        scanned_height_range: "1..=110".to_string(),
+        scanned_ranges: Vec::new(),
+        unscanned_gaps: None,
+        coverage_complete: None,
+        min_confirmations_applied: None,
+        excluded_unconfirmed_count: None,
+        end_block_hash: String::new(),
+        transparent_gap_limit: 20,
+        latest_scan_run_id: 1,
+        latest_scan_at_utc: "2026-01-01T00:00:00Z".to_string(),
+        total_scan_runs: 1,
+        memos_included: false,
+        generated_at_utc: "2026-01-01T00:01:00Z".to_string(),
+    };
+    let payment = Payment {
+        network: "regtest".to_string(),
+        txid,
+        pool: "sapling".to_string(),
+        output_index: 0,
+        amount_zat: 75_000_000,
+        amount_zec: "0.75000000".to_string(),
+        block_height: 108,
+        confirmations: None,
+        detected: true,
+        sender_identified: false,
+        verification_status: None,
+        risk_assessment: None,
+        classification: "Insufficient information / Unverifiable".to_string(),
+        limitations: "Legacy test payment.".to_string(),
+        memo_status: "empty".to_string(),
+        memo: None,
+    };
+    let summary = Summary {
+        transparent: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        sapling: PoolSummary {
+            count: 1,
+            total_zat: 75_000_000,
+            total_zec: "0.75000000".to_string(),
+        },
+        orchard: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        ironwood: PoolSummary {
+            count: 0,
+            total_zat: 0,
+            total_zec: "0.00000000".to_string(),
+        },
+        total: PoolSummary {
+            count: 1,
+            total_zat: 75_000_000,
+            total_zec: "0.75000000".to_string(),
+        },
+    };
+    let report = sign_report(
+        &sk,
+        metadata,
+        canonical_methodology(),
+        summary,
+        vec![payment],
+        csv_text.as_bytes(),
+    );
+    let (json_path, _) = write_signed_fixture(dir.path(), &report, csv_text.as_bytes());
+    let output = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            json_path.to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .expect("run legacy verify-report");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "VALID");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: verified legacy v0.1.0 report using compatibility exemptions:"),
+        "expected legacy exemption warning on stderr, got: {stderr}"
+    );
+    assert!(stderr.contains("empty_end_block_hash"));
+    assert!(stderr.contains("legacy_csv_column_layout"));
+}
+
+#[test]
+fn issue15_cli_binary_rejects_conflicting_csv_and_json_only() {
+    let output = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            "audit_report.json",
+            "--csv",
+            "audit_report.csv",
+            "--json-only",
+        ])
+        .output()
+        .expect("run conflicting verify-report args");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--csv"));
+    assert!(stderr.contains("--json-only"));
+}

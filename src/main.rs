@@ -14,7 +14,8 @@ use clap::{Parser, Subcommand};
 use crate::keys::{MAX_GAP_LIMIT, decode_uivk_file, inspect_uivk_file};
 use crate::network::CliNetwork;
 use crate::report::{
-    DEFAULT_MIN_CONFIRMATIONS, VerifyOptions, export_public_key, export_reports, verify_report_file,
+    DEFAULT_MIN_CONFIRMATIONS, EXIT_CODE_VALID, EXIT_CODE_VALID_UNPINNED, VerificationResult,
+    VerifyOptions, VerifyVerdict, export_public_key, export_reports, verify_report_file,
 };
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
@@ -148,17 +149,54 @@ enum Commands {
         report: PathBuf,
 
         /// Optional explicit path to audit_report.csv (required by default as sibling audit_report.csv unless --json-only is set).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json_only")]
         csv: Option<PathBuf>,
 
         /// Skip companion audit_report.csv verification explicitly (otherwise missing CSV fails verification).
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "csv")]
         json_only: bool,
 
         /// Expected issuer Ed25519 public key (64-char hex string or path to a file created by 'export-pubkey').
         #[arg(long, value_name = "HEX_OR_FILE")]
         expected_pubkey: Option<String>,
     },
+}
+
+fn format_verify_cli_result(result: &VerificationResult) -> (String, u8) {
+    match result.verdict {
+        VerifyVerdict::ValidPinned => ("VALID".to_string(), EXIT_CODE_VALID),
+        VerifyVerdict::ValidUnpinned => (
+            format!(
+                "VALID_UNPINNED signing_key_fingerprint={}",
+                result.signing_key_fingerprint
+            ),
+            EXIT_CODE_VALID_UNPINNED,
+        ),
+    }
+}
+
+fn execute_verify_report(
+    report: &std::path::Path,
+    options: VerifyOptions<'_>,
+) -> (u8, Option<String>, Vec<String>) {
+    match verify_report_file(report, options) {
+        Ok(result) => {
+            let (verdict_line, exit_code) = format_verify_cli_result(&result);
+            let mut stderr_lines = Vec::new();
+            if let Some(warning) = result.unpinned_warning() {
+                stderr_lines.push(warning);
+            }
+            if let Some(warning) = result.legacy_warning() {
+                stderr_lines.push(warning);
+            }
+            (exit_code, Some(verdict_line), stderr_lines)
+        }
+        Err(err) => (
+            crate::report::EXIT_CODE_INVALID,
+            None,
+            vec![format!("INVALID: {err}")],
+        ),
+    }
 }
 
 #[tokio::main]
@@ -325,16 +363,14 @@ async fn main() -> ExitCode {
                 json_only,
                 expected_pubkey: expected_pubkey.as_deref(),
             };
-            match verify_report_file(&report, options) {
-                Ok(_) => {
-                    println!("VALID");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("INVALID: {err}");
-                    ExitCode::FAILURE
-                }
+            let (exit_code, stdout_line, stderr_lines) = execute_verify_report(&report, options);
+            if let Some(line) = stdout_line {
+                println!("{line}");
             }
+            for line in stderr_lines {
+                eprintln!("{line}");
+            }
+            ExitCode::from(exit_code)
         }
     }
 }
@@ -357,10 +393,11 @@ mod tests {
     };
     use crate::network::CliNetwork;
     use crate::report::{
-        DEFAULT_MIN_CONFIRMATIONS, DONATION_HEADER_MAX_CHARS, ReportError, SignedAuditReport,
-        VerifyOptions, build_signed_report, export_public_key, export_reports,
-        format_donation_header_lines, format_unix_utc, load_or_generate_signing_key,
-        sanitize_csv_cell, verify_report_file, verify_report_json, wrap_words,
+        DEFAULT_MIN_CONFIRMATIONS, DONATION_HEADER_MAX_CHARS, EXIT_CODE_VALID,
+        EXIT_CODE_VALID_UNPINNED, ReportError, SignedAuditReport, VerifyOptions, VerifyVerdict,
+        build_signed_report, export_public_key, export_reports, format_donation_header_lines,
+        format_unix_utc, load_or_generate_signing_key, sanitize_csv_cell, verify_report_file,
+        verify_report_json, wrap_words,
     };
     use crate::scanner::{
         CLASSIFICATION_NO_RISK_INDICATORS, DetectedPayment, DetectedPool, MemoStatus,
@@ -2314,6 +2351,7 @@ mod tests {
         let (sk, _) = load_or_generate_signing_key(&key_path).expect("load signing key");
         let mut legacy_report: SignedAuditReport =
             serde_json::from_str(&json_text).expect("parse struct");
+        legacy_report.metadata.tool_version = "0.1.0".to_string();
         legacy_report.metadata.report_id = None;
         legacy_report.metadata.signing_key_fingerprint = None;
         legacy_report.metadata.scanned_ranges.clear();
@@ -3329,5 +3367,225 @@ mod tests {
             ),
             _ => panic!("expected Scan subcommand"),
         }
+    }
+
+    #[test]
+    fn issue15_cli_verify_report_rejects_conflicting_csv_and_json_only() {
+        use super::Commands;
+
+        let err = Cli::try_parse_from([
+            "zecaudit",
+            "verify-report",
+            "--report",
+            "audit_report.json",
+            "--csv",
+            "audit_report.csv",
+            "--json-only",
+        ])
+        .expect_err("--csv and --json-only must conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let with_csv = Cli::try_parse_from([
+            "zecaudit",
+            "verify-report",
+            "--report",
+            "audit_report.json",
+            "--csv",
+            "audit_report.csv",
+        ])
+        .expect("--csv alone must parse");
+        match with_csv.command {
+            Commands::VerifyReport { csv, json_only, .. } => {
+                assert!(csv.is_some());
+                assert!(!json_only);
+            }
+            _ => panic!("expected VerifyReport subcommand"),
+        }
+
+        let with_json_only = Cli::try_parse_from([
+            "zecaudit",
+            "verify-report",
+            "--report",
+            "audit_report.json",
+            "--json-only",
+        ])
+        .expect("--json-only alone must parse");
+        match with_json_only.command {
+            Commands::VerifyReport { csv, json_only, .. } => {
+                assert!(csv.is_none());
+                assert!(json_only);
+            }
+            _ => panic!("expected VerifyReport subcommand"),
+        }
+    }
+
+    #[test]
+    fn issue9_cli_verify_report_verdict_and_exit_codes_for_pinned_unpinned_and_mismatch() {
+        use ed25519_dalek::Signer;
+        use sha2::{Digest, Sha256};
+
+        use super::execute_verify_report;
+
+        let dir = temp_test_dir("issue9_cli_verdicts");
+        let db_path = dir.join("cli.db");
+        let issuer_key = dir.join(".secrets").join("issuer.key");
+        let other_key = dir.join(".secrets").join("other.key");
+        let pub_file = dir.join("issuer.pub");
+        let other_pub_file = dir.join("other.pub");
+        let out_dir = dir.join("reports_out");
+
+        let mut store = AuditStore::open(&db_path).expect("open db");
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                110,
+                &"aa".repeat(32),
+                20,
+                &sample_payments(),
+            )
+            .expect("seed scan");
+        drop(store);
+
+        let exported = export_reports(
+            &db_path,
+            &issuer_key,
+            &out_dir,
+            false,
+            Some("CLI Verdict Org"),
+            DEFAULT_MIN_CONFIRMATIONS,
+            None,
+        )
+        .expect("export report");
+        export_public_key(&issuer_key, &pub_file).expect("export issuer pubkey");
+        let _ = load_or_generate_signing_key(&other_key).expect("gen other key");
+        export_public_key(&other_key, &other_pub_file).expect("export other pubkey");
+
+        let report_path = out_dir.join("audit_report.json");
+        let pub_str = pub_file.to_str().unwrap();
+        let other_pub_str = other_pub_file.to_str().unwrap();
+
+        // 1. Pinned valid -> stdout "VALID", exit code 0, no stderr warnings.
+        let (code, out, err_lines) = execute_verify_report(
+            &report_path,
+            VerifyOptions {
+                expected_pubkey: Some(pub_str),
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, EXIT_CODE_VALID);
+        assert_eq!(out.as_deref(), Some("VALID"));
+        assert!(err_lines.is_empty(), "expected no stderr: {err_lines:?}");
+
+        // 2. Unpinned valid -> distinct stdout "VALID_UNPINNED signing_key_fingerprint=<fp>", exit code 3, unpinned warning on stderr.
+        let (code, out, err_lines) = execute_verify_report(&report_path, VerifyOptions::default());
+        assert_eq!(code, EXIT_CODE_VALID_UNPINNED);
+        assert_ne!(code, EXIT_CODE_VALID);
+        let expected_line = format!(
+            "VALID_UNPINNED signing_key_fingerprint={}",
+            exported.signing_key_fingerprint
+        );
+        assert_eq!(out.as_deref(), Some(expected_line.as_str()));
+        assert_ne!(out.as_deref(), Some("VALID"));
+        assert!(
+            err_lines
+                .iter()
+                .any(|l| l.contains("--expected-pubkey not supplied")),
+            "expected unpinned warning on stderr: {err_lines:?}"
+        );
+
+        // Confirm library verdict enum directly too.
+        let unpinned_res =
+            verify_report_file(&report_path, VerifyOptions::default()).expect("unpinned ok");
+        assert_eq!(unpinned_res.verdict, VerifyVerdict::ValidUnpinned);
+
+        // 3. Pinned mismatch -> stderr "INVALID: ...", exit code 1, no unpinned warning.
+        let (code, out, err_lines) = execute_verify_report(
+            &report_path,
+            VerifyOptions {
+                expected_pubkey: Some(other_pub_str),
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_none());
+        assert_eq!(err_lines.len(), 1);
+        assert!(
+            err_lines[0].starts_with("INVALID:"),
+            "expected INVALID stderr message, got {err_lines:?}"
+        );
+
+        // 4. Empty csv_sha256 without --json-only -> INVALID, exit code 1, NO unpinned warning even when unpinned.
+        let (sk, _) = load_or_generate_signing_key(&issuer_key).expect("load issuer key");
+        let mut empty_csv_report: SignedAuditReport =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        empty_csv_report.csv_sha256 = String::new();
+        #[derive(serde::Serialize)]
+        struct Payload<'a, M, L, S, P> {
+            metadata: &'a M,
+            methodology_and_limitations: &'a L,
+            summary: &'a S,
+            payments: &'a [P],
+            csv_sha256: &'a str,
+        }
+        let canon = serde_json::to_vec(&Payload {
+            metadata: &empty_csv_report.metadata,
+            methodology_and_limitations: &empty_csv_report.methodology_and_limitations,
+            summary: &empty_csv_report.summary,
+            payments: &empty_csv_report.payments,
+            csv_sha256: &empty_csv_report.csv_sha256,
+        })
+        .unwrap();
+        empty_csv_report.signature.payload_sha256 = hex::encode(Sha256::digest(&canon));
+        empty_csv_report.signature.signature_hex = hex::encode(sk.sign(&canon).to_bytes());
+        let empty_csv_path = dir.join("empty_csv_report.json");
+        fs::write(
+            &empty_csv_path,
+            serde_json::to_string_pretty(&empty_csv_report).unwrap(),
+        )
+        .unwrap();
+
+        let (code, out, err_lines) =
+            execute_verify_report(&empty_csv_path, VerifyOptions::default());
+        assert_eq!(code, 1);
+        assert!(out.is_none());
+        assert_eq!(err_lines.len(), 1);
+        assert!(
+            err_lines[0].contains("empty csv_sha256"),
+            "stderr must explain empty csv_sha256: {err_lines:?}"
+        );
+        assert!(
+            !err_lines[0].contains("--expected-pubkey not supplied"),
+            "unpinned warning must not be emitted on invalid report: {err_lines:?}"
+        );
+
+        let (code, out, err_lines) = execute_verify_report(
+            &empty_csv_path,
+            VerifyOptions {
+                expected_pubkey: Some(pub_str),
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_none());
+        assert!(
+            err_lines.iter().any(|msg| msg.contains("empty csv_sha256")),
+            "stderr must explain empty csv_sha256: {err_lines:?}"
+        );
+
+        let (code, out, err_lines) = execute_verify_report(
+            &empty_csv_path,
+            VerifyOptions {
+                json_only: true,
+                expected_pubkey: Some(pub_str),
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, EXIT_CODE_VALID);
+        assert_eq!(out.as_deref(), Some("VALID"));
+        assert!(err_lines.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
