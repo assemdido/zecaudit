@@ -1,0 +1,129 @@
+name: Scheduled Live Integration
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live-integration:
+    name: Read-Only Live Mainnet and Testnet Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run read-only live Mainnet and Testnet checks
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked issue18_live_network_ -- --ignored --test-threads=1 --nocapture 2>&1 | tee "${RUNNER_TEMP}/live-integration.log"
+
+      - name: Write live integration step summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          runner_temp = os.environ.get("RUNNER_TEMP", "")
+          if not summary_path:
+              raise SystemExit(0)
+
+          log_path = pathlib.Path(runner_temp) / "live-integration.log"
+          ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+          results = {}
+
+          if log_path.is_file():
+              raw = log_path.read_text(encoding="utf-8", errors="replace")
+              for line in raw.splitlines():
+                  clean = ansi_re.sub("", line).strip()
+                  if clean.startswith("LIVE_CHECK_PASS "):
+                      fields = {}
+                      for tok in clean.split()[1:]:
+                          if "=" in tok:
+                              k, v = tok.split("=", 1)
+                              fields[k] = v
+                      net = fields.get("network")
+                      if net in ("mainnet", "testnet"):
+                          fields["status"] = "PASS"
+                          results[net] = fields
+                  elif clean.startswith("LIVE_CHECK_FAIL "):
+                      prefix, _, _detail = clean.partition(" detail=")
+                      fields = {}
+                      for tok in prefix.split()[1:]:
+                          if "=" in tok:
+                              k, v = tok.split("=", 1)
+                              fields[k] = v
+                      net = fields.get("network")
+                      if net in ("mainnet", "testnet"):
+                          fields["status"] = "FAIL"
+                          results[net] = fields
+
+          def cell(value):
+              if not value:
+                  return "-"
+              return str(value).replace("|", "\\|").replace("`", "").replace("\r", " ").replace("\n", " ")
+
+          lines = [
+              "## Scheduled Live Integration Summary",
+              "",
+              "Read-only checks: `GetLightdInfo` (no Sapling override) and bounded 10-block `GetBlockRange` continuity.",
+              "",
+              "| Network | Result | Failure Class | Endpoint | chain_name | Tip Height | Sapling Activation Height | Blocks Checked |",
+              "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+          ]
+
+          for net in ("mainnet", "testnet"):
+              r = results.get(net)
+              if not r:
+                  lines.append(
+                      f"| {net} | FAIL | HARNESS_OR_BUILD_FAILURE | - | - | - | - | - |"
+                  )
+              elif r["status"] == "PASS":
+                  rng = r.get("range", "")
+                  blk = r.get("blocks_checked", "")
+                  checked = f"{blk} ({rng})" if rng else blk
+                  lines.append(
+                      f"| {net} | PASS | - | {cell(r.get('endpoint'))} | {cell(r.get('chain_name'))} | {cell(r.get('tip_height'))} | {cell(r.get('sapling_activation_height'))} | {cell(checked)} |"
+                  )
+              else:
+                  lines.append(
+                      f"| {net} | FAIL | {cell(r.get('class', 'UNKNOWN'))} | - | - | - | - | - |"
+                  )
+
+          lines.extend([
+              "",
+              "Failure classes:",
+              "- `LIVE_NETWORK_UNREACHABLE`: connection, TLS, timeout, or transient outage (retried up to 3 attempts).",
+              "- `LIVE_PROTOCOL_INCOMPATIBLE`: reachable server returned incompatible metadata or malformed/discontinuous blocks (failed immediately without retry).",
+              "- `HARNESS_OR_BUILD_FAILURE`: build or test harness failed before emitting a per-network result.",
+          ])
+
+          with open(summary_path, "a", encoding="ascii", errors="replace") as out:
+              out.write("\n".join(lines) + "\n")
+          PY

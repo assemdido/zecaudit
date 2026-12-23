@@ -6631,35 +6631,792 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    #[ignore = "Requires live network access to public Zcash Mainnet TLS endpoint"]
-    async fn mainnet_tls_lightd_info_live_check() {
-        let endpoint = std::env::var("ZECAUDIT_MAINNET_ENDPOINT")
-            .unwrap_or_else(|_| "https://zec.rocks:443".to_string());
-        let (grpc_ep, uses_tls) =
-            build_grpc_endpoint(&endpoint).expect("build Mainnet TLS endpoint");
-        assert!(uses_tls);
+    const LIVE_MAINNET_DEFAULT_ENDPOINT: &str = "https://zec.rocks:443";
+    const LIVE_TESTNET_DEFAULT_ENDPOINT: &str = "https://testnet.zec.rocks:443";
+    const LIVE_MAINNET_MIN_TIP_HEIGHT: u64 = 2_500_000;
+    const LIVE_TESTNET_MIN_TIP_HEIGHT: u64 = super::TESTNET_SAPLING_ACTIVATION_HEIGHT;
+    const LIVE_CONNECT_TIMEOUT_SECS: u64 = 30;
+    const LIVE_RPC_TIMEOUT_SECS: u64 = 60;
+    const LIVE_STREAM_MSG_TIMEOUT_SECS: u64 = 30;
+    const LIVE_BLOCK_RANGE_LEN: u64 = 10;
+    const LIVE_MAX_ATTEMPTS: usize = 3;
+    const LIVE_RETRY_BACKOFF_BASE_SECS: u64 = 2;
 
-        let channel = grpc_ep
-            .connect()
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LiveFailureClass {
+        NetworkUnreachable,
+        ProtocolIncompatible,
+    }
+
+    impl LiveFailureClass {
+        fn prefix(self) -> &'static str {
+            match self {
+                Self::NetworkUnreachable => "LIVE_NETWORK_UNREACHABLE",
+                Self::ProtocolIncompatible => "LIVE_PROTOCOL_INCOMPATIBLE",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct LiveCheckError {
+        class: LiveFailureClass,
+        detail: String,
+    }
+
+    impl LiveCheckError {
+        fn network_unreachable(detail: impl Into<String>) -> Self {
+            Self {
+                class: LiveFailureClass::NetworkUnreachable,
+                detail: sanitize_live_detail(&detail.into()),
+            }
+        }
+
+        fn protocol_incompatible(detail: impl Into<String>) -> Self {
+            Self {
+                class: LiveFailureClass::ProtocolIncompatible,
+                detail: sanitize_live_detail(&detail.into()),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct LiveNetworkSpec {
+        network: CliNetwork,
+        env_var: &'static str,
+        default_endpoint: &'static str,
+        expected_chain_name: &'static str,
+        min_tip_height: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct LiveCheckReport {
+        endpoint: String,
+        chain_name: String,
+        tip_height: u64,
+        sapling_activation_height: u64,
+        range_start: u64,
+        range_end: u64,
+        blocks_checked: u64,
+    }
+
+    fn sanitize_live_detail(raw: &str) -> String {
+        let mut out = String::new();
+        let mut last_was_space = true;
+        for ch in raw.chars() {
+            if ch.is_ascii_whitespace() {
+                if !last_was_space && !out.is_empty() {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            } else if ch.is_ascii_graphic() {
+                out.push(ch);
+                last_was_space = false;
+            }
+            if out.len() >= 240 {
+                break;
+            }
+        }
+        let trimmed = out.trim_end();
+        if trimmed.is_empty() {
+            "no-detail".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn classify_live_grpc_status(rpc_name: &str, status: &Status) -> LiveCheckError {
+        let detail = format!(
+            "{rpc_name} failed with gRPC {:?}: {}",
+            status.code(),
+            sanitize_live_detail(status.message())
+        );
+        match status.code() {
+            tonic::Code::Unavailable
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::Aborted
+            | tonic::Code::Cancelled
+            | tonic::Code::Unknown => LiveCheckError::network_unreachable(detail),
+            _ => LiveCheckError::protocol_incompatible(detail),
+        }
+    }
+
+    fn validate_live_endpoint(
+        raw_endpoint: &str,
+    ) -> Result<tonic::transport::Endpoint, LiveCheckError> {
+        let (grpc_ep, uses_tls) = build_grpc_endpoint(raw_endpoint).map_err(|err| {
+            LiveCheckError::protocol_incompatible(format!("invalid endpoint: {err}"))
+        })?;
+        if !uses_tls {
+            return Err(LiveCheckError::protocol_incompatible(
+                "live integration endpoints must use https:// TLS",
+            ));
+        }
+        Ok(grpc_ep.connect_timeout(std::time::Duration::from_secs(LIVE_CONNECT_TIMEOUT_SECS)))
+    }
+
+    fn validate_live_lightd_info(
+        spec: &LiveNetworkSpec,
+        chain_name: &str,
+        sapling_activation_height: u64,
+        block_height: u64,
+    ) -> Result<(), LiveCheckError> {
+        validate_lightd_info(spec.network, chain_name, sapling_activation_height).map_err(
+            |err| {
+                LiveCheckError::protocol_incompatible(format!(
+                    "GetLightdInfo validation failed: {err}"
+                ))
+            },
+        )?;
+        if chain_name.trim() != spec.expected_chain_name {
+            return Err(LiveCheckError::protocol_incompatible(format!(
+                "unexpected chain_name '{}', expected '{}'",
+                super::sanitize_chain_name(chain_name),
+                spec.expected_chain_name
+            )));
+        }
+        if block_height <= spec.min_tip_height {
+            return Err(LiveCheckError::protocol_incompatible(format!(
+                "unexpected tip height {block_height}, expected > {}",
+                spec.min_tip_height
+            )));
+        }
+        Ok(())
+    }
+
+    fn compute_bounded_live_block_range(
+        tip_height: u64,
+        max_blocks: u64,
+    ) -> Result<(u64, u64), LiveCheckError> {
+        if tip_height == 0 || max_blocks == 0 {
+            return Err(LiveCheckError::protocol_incompatible(format!(
+                "invalid block range inputs tip_height={tip_height} max_blocks={max_blocks}"
+            )));
+        }
+        let span = max_blocks
+            .checked_sub(1)
+            .ok_or_else(|| LiveCheckError::protocol_incompatible("block range span underflow"))?;
+        let start = if tip_height > span {
+            tip_height.checked_sub(span).ok_or_else(|| {
+                LiveCheckError::protocol_incompatible("block range start underflow")
+            })?
+        } else {
+            1
+        };
+        let count = tip_height
+            .checked_sub(start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| LiveCheckError::protocol_incompatible("block range count overflow"))?;
+        if count == 0 || count > max_blocks {
+            return Err(LiveCheckError::protocol_incompatible(format!(
+                "computed block range count {count} out of bounds 1..={max_blocks}"
+            )));
+        }
+        Ok((start, tip_height))
+    }
+
+    fn validate_live_compact_block(
+        validator: &mut CompactChunkStreamValidator,
+        block: &CompactBlock,
+    ) -> Result<(), LiveCheckError> {
+        if block.hash.len() != 32 {
+            return Err(LiveCheckError::protocol_incompatible(format!(
+                "compact block at height {} has hash length {}, expected 32",
+                block.height,
+                block.hash.len()
+            )));
+        }
+        validator.validate_block(block).map_err(|err| {
+            LiveCheckError::protocol_incompatible(format!("compact block continuity failed: {err}"))
+        })?;
+        Ok(())
+    }
+
+    async fn run_live_with_bounded_retry<T, F, Fut>(
+        max_attempts: usize,
+        backoff_base: std::time::Duration,
+        mut op: F,
+    ) -> Result<(T, usize), (LiveCheckError, usize)>
+    where
+        F: FnMut(usize) -> Fut,
+        Fut: std::future::Future<Output = Result<T, LiveCheckError>>,
+    {
+        let attempts = max_attempts.max(1);
+        for attempt in 1..=attempts {
+            match op(attempt).await {
+                Ok(val) => return Ok((val, attempt)),
+                Err(err)
+                    if err.class == LiveFailureClass::NetworkUnreachable && attempt < attempts =>
+                {
+                    if !backoff_base.is_zero() {
+                        let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0);
+                        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+                        let delay = backoff_base.saturating_mul(mult);
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                Err(err) => return Err((err, attempt)),
+            }
+        }
+        unreachable!("retry loop always returns on final attempt")
+    }
+
+    async fn run_live_check_once(
+        spec: &LiveNetworkSpec,
+        raw_endpoint: &str,
+    ) -> Result<LiveCheckReport, LiveCheckError> {
+        let grpc_ep = validate_live_endpoint(raw_endpoint)?;
+        let connect_timeout = std::time::Duration::from_secs(LIVE_CONNECT_TIMEOUT_SECS);
+        let rpc_timeout = std::time::Duration::from_secs(LIVE_RPC_TIMEOUT_SECS);
+        let msg_timeout = std::time::Duration::from_secs(LIVE_STREAM_MSG_TIMEOUT_SECS);
+
+        let channel = tokio::time::timeout(connect_timeout, grpc_ep.connect())
             .await
-            .expect("connect over WebPKI TLS to Mainnet");
-        let mut client = zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient::new(channel)
-            .max_decoding_message_size(super::GRPC_MAX_RAW_TX_DECODING_SIZE);
-        let info = client
-            .get_lightd_info(Empty {})
+            .map_err(|_| {
+                LiveCheckError::network_unreachable(format!(
+                    "connect timed out after {LIVE_CONNECT_TIMEOUT_SECS}s"
+                ))
+            })?
+            .map_err(|err| {
+                LiveCheckError::network_unreachable(format!("TLS/transport connect failed: {err}"))
+            })?;
+
+        let mut meta_client = zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient::new(channel.clone())
+            .max_decoding_message_size(GRPC_MAX_RAW_TX_DECODING_SIZE);
+        let mut compact_client = zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient::new(channel)
+            .max_decoding_message_size(GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE);
+
+        let mut info_req = Request::new(Empty {});
+        info_req.set_timeout(rpc_timeout);
+        let info = tokio::time::timeout(rpc_timeout, meta_client.get_lightd_info(info_req))
             .await
-            .expect("GetLightdInfo on Mainnet")
+            .map_err(|_| {
+                LiveCheckError::network_unreachable(format!(
+                    "GetLightdInfo timed out after {LIVE_RPC_TIMEOUT_SECS}s"
+                ))
+            })?
+            .map_err(|status| classify_live_grpc_status("GetLightdInfo", &status))?
             .into_inner();
 
-        assert_eq!(info.chain_name, "main");
-        assert!(info.block_height > 2_500_000);
-        validate_lightd_info(
-            CliNetwork::Mainnet,
+        validate_live_lightd_info(
+            spec,
             &info.chain_name,
             info.sapling_activation_height,
+            info.block_height,
+        )?;
+
+        let (range_start, range_end) =
+            compute_bounded_live_block_range(info.block_height, LIVE_BLOCK_RANGE_LEN)?;
+        let expected_count = range_end
+            .checked_sub(range_start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| {
+                LiveCheckError::protocol_incompatible("expected block count overflow")
+            })?;
+
+        let mut range_req = Request::new(BlockRange {
+            start: Some(BlockId {
+                height: range_start,
+                hash: Vec::new(),
+            }),
+            end: Some(BlockId {
+                height: range_end,
+                hash: Vec::new(),
+            }),
+            pool_types: Vec::new(),
+        });
+        range_req.set_timeout(rpc_timeout);
+        let mut stream =
+            tokio::time::timeout(rpc_timeout, compact_client.get_block_range(range_req))
+                .await
+                .map_err(|_| {
+                    LiveCheckError::network_unreachable(format!(
+                        "GetBlockRange open timed out after {LIVE_RPC_TIMEOUT_SECS}s"
+                    ))
+                })?
+                .map_err(|status| classify_live_grpc_status("GetBlockRange", &status))?
+                .into_inner();
+
+        let mut validator = CompactChunkStreamValidator::new(
+            range_start,
+            range_end,
+            max_compact_chunk_bytes(expected_count),
+            None,
         )
-        .expect("Mainnet GetLightdInfo validation must succeed");
+        .map_err(|err| {
+            LiveCheckError::protocol_incompatible(format!("validator init failed: {err}"))
+        })?;
+
+        tokio::time::timeout(rpc_timeout, async {
+            loop {
+                let next_msg = tokio::time::timeout(msg_timeout, stream.message())
+                    .await
+                    .map_err(|_| {
+                        LiveCheckError::network_unreachable(format!(
+                            "GetBlockRange message timed out after {LIVE_STREAM_MSG_TIMEOUT_SECS}s"
+                        ))
+                    })?
+                    .map_err(|status| classify_live_grpc_status("GetBlockRange stream", &status))?;
+                match next_msg {
+                    Some(block) => validate_live_compact_block(&mut validator, &block)?,
+                    None => break,
+                }
+            }
+            Ok::<(), LiveCheckError>(())
+        })
+        .await
+        .map_err(|_| {
+            LiveCheckError::network_unreachable(format!(
+                "GetBlockRange stream timed out after {LIVE_RPC_TIMEOUT_SECS}s"
+            ))
+        })??;
+
+        let (blocks_checked, _bytes) = validator.finish().map_err(|err| {
+            LiveCheckError::protocol_incompatible(format!("GetBlockRange incomplete: {err}"))
+        })?;
+        if blocks_checked != expected_count {
+            return Err(LiveCheckError::protocol_incompatible(format!(
+                "received {blocks_checked} blocks, expected {expected_count}"
+            )));
+        }
+
+        Ok(LiveCheckReport {
+            endpoint: raw_endpoint.to_string(),
+            chain_name: super::sanitize_chain_name(&info.chain_name),
+            tip_height: info.block_height,
+            sapling_activation_height: info.sapling_activation_height,
+            range_start,
+            range_end,
+            blocks_checked,
+        })
+    }
+
+    async fn execute_live_network_check(spec: LiveNetworkSpec) {
+        let raw_endpoint =
+            std::env::var(spec.env_var).unwrap_or_else(|_| spec.default_endpoint.to_string());
+        match run_live_with_bounded_retry(
+            LIVE_MAX_ATTEMPTS,
+            std::time::Duration::from_secs(LIVE_RETRY_BACKOFF_BASE_SECS),
+            |_| run_live_check_once(&spec, &raw_endpoint),
+        )
+        .await
+        {
+            Ok((report, attempts)) => {
+                println!(
+                    "LIVE_CHECK_PASS network={} endpoint={} chain_name={} tip_height={} sapling_activation_height={} blocks_checked={} range={}..={} attempts={}",
+                    spec.network.as_str(),
+                    report.endpoint,
+                    report.chain_name,
+                    report.tip_height,
+                    report.sapling_activation_height,
+                    report.blocks_checked,
+                    report.range_start,
+                    report.range_end,
+                    attempts
+                );
+            }
+            Err((err, attempts)) => {
+                println!(
+                    "LIVE_CHECK_FAIL network={} class={} attempts={} detail={}",
+                    spec.network.as_str(),
+                    err.class.prefix(),
+                    attempts,
+                    err.detail
+                );
+                panic!(
+                    "{}: network={} attempts={} detail={}",
+                    err.class.prefix(),
+                    spec.network.as_str(),
+                    attempts,
+                    err.detail
+                );
+            }
+        }
+    }
+
+    fn live_mainnet_spec() -> LiveNetworkSpec {
+        LiveNetworkSpec {
+            network: CliNetwork::Mainnet,
+            env_var: "ZECAUDIT_MAINNET_ENDPOINT",
+            default_endpoint: LIVE_MAINNET_DEFAULT_ENDPOINT,
+            expected_chain_name: "main",
+            min_tip_height: LIVE_MAINNET_MIN_TIP_HEIGHT,
+        }
+    }
+
+    fn live_testnet_spec() -> LiveNetworkSpec {
+        LiveNetworkSpec {
+            network: CliNetwork::Testnet,
+            env_var: "ZECAUDIT_TESTNET_ENDPOINT",
+            default_endpoint: LIVE_TESTNET_DEFAULT_ENDPOINT,
+            expected_chain_name: "test",
+            min_tip_height: LIVE_TESTNET_MIN_TIP_HEIGHT,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live network access to public Zcash Mainnet TLS endpoint (ZECAUDIT_MAINNET_ENDPOINT)"]
+    async fn issue18_live_network_mainnet() {
+        execute_live_network_check(live_mainnet_spec()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live network access to public Zcash Testnet TLS endpoint (ZECAUDIT_TESTNET_ENDPOINT)"]
+    async fn issue18_live_network_testnet() {
+        execute_live_network_check(live_testnet_spec()).await;
+    }
+
+    #[test]
+    fn issue18_live_error_classification_and_endpoint_validation() {
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Aborted,
+            tonic::Code::Cancelled,
+            tonic::Code::Unknown,
+        ] {
+            let err = classify_live_grpc_status("GetLightdInfo", &Status::new(code, "transient"));
+            assert_eq!(err.class, LiveFailureClass::NetworkUnreachable);
+            assert_eq!(err.class.prefix(), "LIVE_NETWORK_UNREACHABLE");
+        }
+
+        for code in [
+            tonic::Code::Unimplemented,
+            tonic::Code::InvalidArgument,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::OutOfRange,
+            tonic::Code::DataLoss,
+            tonic::Code::Internal,
+            tonic::Code::NotFound,
+            tonic::Code::PermissionDenied,
+            tonic::Code::Unauthenticated,
+        ] {
+            let err = classify_live_grpc_status("GetBlockRange", &Status::new(code, "protocol"));
+            assert_eq!(err.class, LiveFailureClass::ProtocolIncompatible);
+            assert_eq!(err.class.prefix(), "LIVE_PROTOCOL_INCOMPATIBLE");
+        }
+
+        for bad in [
+            "https://alice:s3cr3t@zec.rocks:443",
+            "https://zec.rocks:443?api_key=s3cr3t",
+            "https://zec.rocks:443#s3cr3tfrag",
+            "http://zec.rocks:443",
+        ] {
+            let err = validate_live_endpoint(bad).expect_err("must reject invalid live endpoint");
+            assert_eq!(err.class, LiveFailureClass::ProtocolIncompatible);
+            for secret in ["alice", "s3cr3t", "api_key", "s3cr3tfrag"] {
+                assert!(
+                    !err.detail.contains(secret),
+                    "error leaked '{secret}': {}",
+                    err.detail
+                );
+            }
+        }
+        assert!(validate_live_endpoint(LIVE_MAINNET_DEFAULT_ENDPOINT).is_ok());
+        assert!(validate_live_endpoint(LIVE_TESTNET_DEFAULT_ENDPOINT).is_ok());
+
+        let mainnet = live_mainnet_spec();
+        let testnet = live_testnet_spec();
+        assert!(validate_live_lightd_info(&mainnet, "main", 419_200, 3_000_000).is_ok());
+        assert!(validate_live_lightd_info(&testnet, "test", 280_000, 3_500_000).is_ok());
+
+        assert_eq!(
+            validate_live_lightd_info(&mainnet, "test", 419_200, 3_000_000)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+        assert_eq!(
+            validate_live_lightd_info(&mainnet, "main", 419_201, 3_000_000)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+        assert_eq!(
+            validate_live_lightd_info(&mainnet, "main", 419_200, 2_500_000)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+        assert_eq!(
+            validate_live_lightd_info(&testnet, "main", 280_000, 3_500_000)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+        assert_eq!(
+            validate_live_lightd_info(&testnet, "test", 1, 3_500_000)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+        assert_eq!(
+            validate_live_lightd_info(&testnet, "test", 280_000, 280_000)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+    }
+
+    #[tokio::test]
+    async fn issue18_live_retry_policy_retries_only_unreachable() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = calls.clone();
+        let err = run_live_with_bounded_retry(3, std::time::Duration::ZERO, move |_| {
+            let c = calls_ref.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(LiveCheckError::protocol_incompatible("bad chain"))
+            }
+        })
+        .await
+        .expect_err("protocol incompatibility must fail immediately");
+        assert_eq!(err.0.class, LiveFailureClass::ProtocolIncompatible);
+        assert_eq!(err.1, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = calls.clone();
+        let ok = run_live_with_bounded_retry(3, std::time::Duration::ZERO, move |attempt| {
+            let c = calls_ref.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                if attempt < 3 {
+                    Err(LiveCheckError::network_unreachable("flapped"))
+                } else {
+                    Ok("ok")
+                }
+            }
+        })
+        .await
+        .expect("transient outage must succeed within retry budget");
+        assert_eq!(ok, ("ok", 3));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = calls.clone();
+        let err = run_live_with_bounded_retry(3, std::time::Duration::ZERO, move |_| {
+            let c = calls_ref.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(LiveCheckError::network_unreachable("still down"))
+            }
+        })
+        .await
+        .expect_err("exhausted retries must fail");
+        assert_eq!(err.0.class, LiveFailureClass::NetworkUnreachable);
+        assert_eq!(err.1, 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn issue18_live_block_range_bounds_and_continuity() {
+        assert_eq!(
+            compute_bounded_live_block_range(3_000_000, 10).unwrap(),
+            (2_999_991, 3_000_000)
+        );
+        assert_eq!(compute_bounded_live_block_range(10, 10).unwrap(), (1, 10));
+        assert_eq!(compute_bounded_live_block_range(5, 10).unwrap(), (1, 5));
+        assert_eq!(
+            compute_bounded_live_block_range(0, 10).unwrap_err().class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+        assert_eq!(
+            compute_bounded_live_block_range(100, 0).unwrap_err().class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+
+        let make_chain = |start: u64, count: u64| -> Vec<CompactBlock> {
+            let mut blocks = Vec::new();
+            let mut prev = vec![0xaa; 32];
+            for offset in 0..count {
+                let height = start.checked_add(offset).unwrap();
+                let hash = vec![u8::try_from(height % 251).unwrap(); 32];
+                blocks.push(CompactBlock {
+                    height,
+                    hash: hash.clone(),
+                    prev_hash: prev,
+                    ..Default::default()
+                });
+                prev = hash;
+            }
+            blocks
+        };
+
+        let start = 100u64;
+        let end = 109u64;
+        let chain = make_chain(start, 10);
+        let mut validator =
+            CompactChunkStreamValidator::new(start, end, max_compact_chunk_bytes(10), None)
+                .expect("init validator");
+        for block in &chain {
+            validate_live_compact_block(&mut validator, block).expect("valid block");
+        }
+        assert_eq!(validator.finish().unwrap().0, 10);
+
+        // Non-32-byte hash and empty hash must fail as ProtocolIncompatible.
+        let mut v_short_hash =
+            CompactChunkStreamValidator::new(start, end, max_compact_chunk_bytes(10), None)
+                .unwrap();
+        let mut short_hash = chain[0].clone();
+        short_hash.hash.pop();
+        assert_eq!(
+            validate_live_compact_block(&mut v_short_hash, &short_hash)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+        let mut empty_hash = chain[0].clone();
+        empty_hash.hash.clear();
+        assert_eq!(
+            validate_live_compact_block(&mut v_short_hash, &empty_hash)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+
+        // Broken prev_hash between block 4 and block 5.
+        let mut v_broken_prev =
+            CompactChunkStreamValidator::new(start, end, max_compact_chunk_bytes(10), None)
+                .unwrap();
+        for block in &chain[..4] {
+            validate_live_compact_block(&mut v_broken_prev, block).unwrap();
+        }
+        let mut bad_prev = chain[4].clone();
+        bad_prev.prev_hash[0] ^= 0xff;
+        assert_eq!(
+            validate_live_compact_block(&mut v_broken_prev, &bad_prev)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+
+        // Missing prev_hash.
+        let mut v_missing_prev =
+            CompactChunkStreamValidator::new(start, end, max_compact_chunk_bytes(10), None)
+                .unwrap();
+        let mut missing_prev = chain[0].clone();
+        missing_prev.prev_hash.clear();
+        assert_eq!(
+            validate_live_compact_block(&mut v_missing_prev, &missing_prev)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+
+        // Out-of-order / skipped height.
+        let mut v_skip =
+            CompactChunkStreamValidator::new(start, end, max_compact_chunk_bytes(10), None)
+                .unwrap();
+        validate_live_compact_block(&mut v_skip, &chain[0]).unwrap();
+        assert_eq!(
+            validate_live_compact_block(&mut v_skip, &chain[2])
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+
+        // Truncated range (9 of 10 blocks).
+        let mut v_trunc =
+            CompactChunkStreamValidator::new(start, end, max_compact_chunk_bytes(10), None)
+                .unwrap();
+        for block in &chain[..9] {
+            validate_live_compact_block(&mut v_trunc, block).unwrap();
+        }
+        assert!(v_trunc.finish().is_err());
+
+        // Excess block (11th block).
+        let mut v_excess =
+            CompactChunkStreamValidator::new(start, end, max_compact_chunk_bytes(10), None)
+                .unwrap();
+        for block in &chain {
+            validate_live_compact_block(&mut v_excess, block).unwrap();
+        }
+        let extra = CompactBlock {
+            height: 110,
+            hash: vec![0xbb; 32],
+            prev_hash: chain[9].hash.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_live_compact_block(&mut v_excess, &extra)
+                .unwrap_err()
+                .class,
+            LiveFailureClass::ProtocolIncompatible
+        );
+    }
+
+    #[test]
+    fn issue18_live_integration_workflow() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let wf_path = root.join(".github/workflows/live-integration.yml");
+        let ci_path = root.join(".github/workflows/ci.yml");
+        let wf_bytes = std::fs::read(&wf_path).expect("read live-integration.yml");
+        assert!(
+            wf_bytes.iter().all(|&b| b < 128),
+            "live-integration.yml must be pure ASCII"
+        );
+        let wf = String::from_utf8(wf_bytes).expect("utf8 live-integration.yml");
+        let ci = std::fs::read_to_string(&ci_path).expect("read ci.yml");
+
+        let strip_comments = |src: &str| -> String {
+            src.lines()
+                .map(|line| {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with('#') {
+                        ""
+                    } else {
+                        line.split(" #").next().unwrap_or(line)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let wf_no_comments = strip_comments(&wf);
+
+        assert!(wf_no_comments.contains("schedule:"));
+        assert!(wf_no_comments.contains("cron:"));
+        assert!(wf_no_comments.contains("workflow_dispatch:"));
+        assert!(
+            !wf_no_comments
+                .lines()
+                .any(|l| matches!(l.trim(), "push:" | "pull_request:")),
+            "live-integration.yml must not trigger on push or pull_request"
+        );
+        assert!(wf_no_comments.contains("contents: read"));
+        assert!(
+            !wf_no_comments.contains(": write"),
+            "live-integration.yml must not request write permissions"
+        );
+        assert!(wf_no_comments.contains("cancel-in-progress: false"));
+        assert!(wf_no_comments.contains("timeout-minutes: 15"));
+        assert!(wf_no_comments.contains("persist-credentials: false"));
+        assert!(wf_no_comments.contains("issue18_live_network_"));
+        assert!(wf_no_comments.contains("--ignored"));
+        assert!(wf_no_comments.contains("--test-threads=1"));
+        assert!(wf_no_comments.contains("GITHUB_STEP_SUMMARY"));
+        assert!(wf_no_comments.contains("LIVE_NETWORK_UNREACHABLE"));
+        assert!(wf_no_comments.contains("LIVE_PROTOCOL_INCOMPATIBLE"));
+
+        for prefix in [
+            "actions/checkout@",
+            "dtolnay/rust-toolchain@",
+            "Swatinem/rust-cache@",
+        ] {
+            let ci_pin = ci
+                .lines()
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("uses: ")
+                        .filter(|u| u.starts_with(prefix))
+                })
+                .unwrap_or_else(|| panic!("ci.yml missing pinned action {prefix}"));
+            assert!(
+                wf.contains(ci_pin),
+                "live-integration.yml must reuse exact pinned action '{ci_pin}' from ci.yml"
+            );
+        }
     }
 
     #[tokio::test]
