@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::keys::MAX_KEY_FILE_BYTES;
+use crate::memo_crypto::{MEMO_AEAD_ALGORITHM, MEMO_KEY_LEN, MemoKey};
 use crate::scanner::{
     CLASSIFICATION_NO_RISK_INDICATORS, CLASSIFICATION_UNVERIFIABLE, DetectedPool, MemoStatus,
     PaymentClassification, PoolSummary, RiskAssessment, VerificationStatus, derive_risk_assessment,
@@ -295,6 +296,15 @@ pub struct SigningKeyInitResult {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MemoKeyInitResult {
+    pub memo_key_path: String,
+    pub algorithm: &'static str,
+    pub key_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PublicKeyExportResult {
     pub public_key_path: String,
     pub algorithm: &'static str,
@@ -386,6 +396,8 @@ pub enum ReportError {
     AmountOverflow,
     SigningKeyNotFound(String),
     SigningKeyAlreadyExists(String),
+    MemoKeyNotFound(String),
+    MemoKeyAlreadyExists(String),
     InsecureKeyDirectory(String),
     KeyPermissionFailed,
     SymlinkNotAllowed(String),
@@ -404,6 +416,7 @@ pub enum ReportError {
     },
     KeyIoFailed,
     InvalidSigningKey,
+    InvalidMemoKey,
     OutDirCreateFailed(String),
     OutDirNotDedicatedBundleDir(String),
     WriteReportFailed(String),
@@ -629,16 +642,28 @@ impl fmt::Display for ReportError {
                     "refusing to overwrite existing Ed25519 signing key file at '{path}'"
                 )
             }
+            ReportError::MemoKeyNotFound(path) => {
+                write!(
+                    f,
+                    "memo encryption key file not found at '{path}'; run 'zecaudit init-memo-key --memo-key {path}' to create a new memo encryption key"
+                )
+            }
+            ReportError::MemoKeyAlreadyExists(path) => {
+                write!(
+                    f,
+                    "refusing to overwrite existing memo encryption key file at '{path}'"
+                )
+            }
             ReportError::InsecureKeyDirectory(path) => {
                 write!(
                     f,
-                    "refusing to create or read Ed25519 signing key inside world-writable non-sticky directory '{path}'; move the key to a private directory (0700)"
+                    "refusing to create or read secret key inside world-writable non-sticky directory '{path}'; move the key to a private directory (0700)"
                 )
             }
             ReportError::KeyPermissionFailed => {
                 write!(
                     f,
-                    "failed to set restrictive Unix permissions (0600/0700) on Ed25519 signing key path"
+                    "failed to set restrictive Unix permissions (0600/0700) on secret key path"
                 )
             }
             ReportError::SymlinkNotAllowed(path) => {
@@ -672,12 +697,18 @@ impl fmt::Display for ReportError {
                 )
             }
             ReportError::KeyIoFailed => {
-                write!(f, "failed to read or write Ed25519 signing key file")
+                write!(f, "failed to read or write secret key file")
             }
             ReportError::InvalidSigningKey => {
                 write!(
                     f,
                     "signing key file does not contain a valid 32-byte Ed25519 key"
+                )
+            }
+            ReportError::InvalidMemoKey => {
+                write!(
+                    f,
+                    "memo encryption key file does not contain a valid 32-byte hex key"
                 )
             }
             ReportError::OutDirCreateFailed(msg) => {
@@ -1023,13 +1054,62 @@ pub(crate) fn reject_symlinked_path_and_parents(path: &Path) -> Result<(), Repor
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum SecretKeyKind {
+    Signing,
+    Memo,
+}
+
+impl SecretKeyKind {
+    fn label(self) -> &'static str {
+        match self {
+            SecretKeyKind::Signing => "Ed25519 signing key",
+            SecretKeyKind::Memo => "memo encryption key",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            SecretKeyKind::Signing => "signing-key",
+            SecretKeyKind::Memo => "memo-key",
+        }
+    }
+
+    fn not_found(self, path: &Path) -> ReportError {
+        let s = path.display().to_string();
+        match self {
+            SecretKeyKind::Signing => ReportError::SigningKeyNotFound(s),
+            SecretKeyKind::Memo => ReportError::MemoKeyNotFound(s),
+        }
+    }
+
+    fn already_exists(self, path: &Path) -> ReportError {
+        let s = path.display().to_string();
+        match self {
+            SecretKeyKind::Signing => ReportError::SigningKeyAlreadyExists(s),
+            SecretKeyKind::Memo => ReportError::MemoKeyAlreadyExists(s),
+        }
+    }
+
+    fn invalid(self) -> ReportError {
+        match self {
+            SecretKeyKind::Signing => ReportError::InvalidSigningKey,
+            SecretKeyKind::Memo => ReportError::InvalidMemoKey,
+        }
+    }
+}
+
 #[cfg(unix)]
 fn is_world_writable_sticky(mode: u32) -> bool {
     (mode & 0o002) != 0 && (mode & 0o1000) != 0
 }
 
 #[cfg(unix)]
-fn check_key_parent_dir_mode(dir_display: &Path, mode: u32) -> Result<Option<String>, ReportError> {
+fn check_key_parent_dir_mode_for(
+    dir_display: &Path,
+    mode: u32,
+    kind: SecretKeyKind,
+) -> Result<Option<String>, ReportError> {
     if is_world_writable_non_sticky(mode) {
         return Err(ReportError::InsecureKeyDirectory(
             dir_display.display().to_string(),
@@ -1037,19 +1117,23 @@ fn check_key_parent_dir_mode(dir_display: &Path, mode: u32) -> Result<Option<Str
     }
     if is_world_writable_sticky(mode) {
         return Ok(Some(format!(
-            "warning: Ed25519 signing key directory '{}' is world-writable with the sticky bit set; store signing keys in a private directory (0700) instead",
+            "warning: {} directory '{}' is world-writable with the sticky bit set; store keys in a private directory (0700) instead",
+            kind.label(),
             dir_display.display()
         )));
     }
     Ok(None)
 }
 
-/// Validates ALL existing ancestor directories for a signing key path without creating directories.
+/// Validates ALL existing ancestor directories for a secret key path without creating directories.
 /// Refuses any world-writable non-sticky directory (`0o0777`) anywhere above the key file on Unix.
 /// When the full parent already exists and is world-writable with the sticky bit (`0o1777`), returns
 /// a warning message; when the key lives inside a private (`0o0700`) subdirectory beneath a sticky
 /// ancestor (such as `/tmp`), no warning is emitted.
-fn check_key_parent_dir_before_access(key_file: &Path) -> Result<Option<String>, ReportError> {
+fn check_key_parent_dir_before_access_for(
+    key_file: &Path,
+    kind: SecretKeyKind,
+) -> Result<Option<String>, ReportError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1110,7 +1194,8 @@ fn check_key_parent_dir_before_access(key_file: &Path) -> Result<Option<String>,
             && is_world_writable_sticky(mode)
         {
             return Ok(Some(format!(
-                "warning: Ed25519 signing key directory '{}' is world-writable with the sticky bit set; store signing keys in a private directory (0700) instead",
+                "warning: {} directory '{}' is world-writable with the sticky bit set; store keys in a private directory (0700) instead",
+                kind.label(),
                 dir_path.display()
             )));
         }
@@ -1118,9 +1203,13 @@ fn check_key_parent_dir_before_access(key_file: &Path) -> Result<Option<String>,
     }
     #[cfg(not(unix))]
     {
-        let _ = key_file;
+        let _ = (key_file, kind);
         Ok(None)
     }
+}
+
+fn check_key_parent_dir_before_access(key_file: &Path) -> Result<Option<String>, ReportError> {
+    check_key_parent_dir_before_access_for(key_file, SecretKeyKind::Signing)
 }
 
 /// Anchored `openat`/`O_NOFOLLOW` directory operations on Linux and macOS (zero external crates).
@@ -1796,7 +1885,11 @@ fn is_signing_key_temp_name(entry_name: &str, key_file_name: &str) -> Option<u32
     pid_str.parse::<u32>().ok()
 }
 
-fn detect_stale_signing_key_temp_files(parent: &Path, key_file_name: &str) -> Vec<String> {
+fn detect_stale_key_temp_files(
+    parent: &Path,
+    key_file_name: &str,
+    kind: SecretKeyKind,
+) -> Vec<String> {
     #[allow(unused_mut)]
     let mut warnings = Vec::new();
     let current_pid = std::process::id();
@@ -1818,11 +1911,13 @@ fn detect_stale_signing_key_temp_files(parent: &Path, key_file_name: &str) -> Ve
         let path = entry.path();
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => warnings.push(format!(
-                "warning: detected stale signing-key temp entry '{}' (symlink; not followed or removed). Inspect and remove it manually if unused.",
+                "warning: detected stale {} temp entry '{}' (symlink; not followed or removed). Inspect and remove it manually if unused.",
+                kind.slug(),
                 path.display()
             )),
             Ok(_) => warnings.push(format!(
-                "warning: detected stale signing-key temp file '{}' left by an interrupted process (pid {pid}). Inspect and securely remove it manually if unused.",
+                "warning: detected stale {} temp file '{}' left by an interrupted process (pid {pid}). Inspect and securely remove it manually if unused.",
+                kind.slug(),
                 path.display()
             )),
             Err(_) => {}
@@ -1858,10 +1953,12 @@ fn random_hex_16() -> Result<String, ReportError> {
 /// directories on Unix and emits a warning for world-writable sticky key directories.
 /// Returns `Ok((true, warnings))` if this call created `key_file`, or `Ok((false, warnings))` if
 /// another writer won the race and `exclusive` is `false`.
-fn write_signing_key_atomic_with_hooks<FD, FF, FR>(
+#[allow(clippy::too_many_arguments)]
+fn write_secret_key_atomic_with_hooks<FD, FF, FR>(
     key_file: &Path,
     key_hex: &str,
     exclusive: bool,
+    kind: SecretKeyKind,
     set_dir_mode: FD,
     mut set_file_mode: FF,
     fill_random: FR,
@@ -1872,7 +1969,7 @@ where
     FR: FnMut(&mut [u8]) -> Result<(), ReportError>,
 {
     reject_symlinked_path_and_parents(key_file)?;
-    let _ = check_key_parent_dir_before_access(key_file)?;
+    let _ = check_key_parent_dir_before_access_for(key_file, kind)?;
     let parent = normalized_parent_dir(key_file);
     let file_name = key_file
         .file_name()
@@ -1907,10 +2004,10 @@ where
             .mode();
         #[allow(unused_mut)]
         let mut warnings = Vec::new();
-        if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
+        if let Some(dir_warn) = check_key_parent_dir_mode_for(parent, parent_mode, kind)? {
             warnings.push(dir_warn);
         }
-        warnings.extend(detect_stale_signing_key_temp_files(parent, file_name));
+        warnings.extend(detect_stale_key_temp_files(parent, file_name, kind));
 
         let write_res: Result<(), ReportError> = (|| {
             let mut file = dirfd_ops::create_new_file_at(&parent_dir, &tmp_name, 0o600)
@@ -1940,9 +2037,7 @@ where
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 let _ = dirfd_ops::unlink_file_at(&parent_dir, &tmp_name);
                 if exclusive {
-                    Err(ReportError::SigningKeyAlreadyExists(
-                        key_file.display().to_string(),
-                    ))
+                    Err(kind.already_exists(key_file))
                 } else {
                     Ok((false, warnings))
                 }
@@ -1978,11 +2073,11 @@ where
                 .map_err(|_| ReportError::KeyIoFailed)?
                 .permissions()
                 .mode();
-            if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
+            if let Some(dir_warn) = check_key_parent_dir_mode_for(parent, parent_mode, kind)? {
                 warnings.push(dir_warn);
             }
         }
-        warnings.extend(detect_stale_signing_key_temp_files(parent, file_name));
+        warnings.extend(detect_stale_key_temp_files(parent, file_name, kind));
         let tmp_path = parent.join(&tmp_name);
 
         let write_res: Result<(), ReportError> = (|| {
@@ -2021,9 +2116,7 @@ where
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(&tmp_path);
                 if exclusive {
-                    Err(ReportError::SigningKeyAlreadyExists(
-                        key_file.display().to_string(),
-                    ))
+                    Err(kind.already_exists(key_file))
                 } else {
                     Ok((false, warnings))
                 }
@@ -2036,20 +2129,46 @@ where
     }
 }
 
+#[cfg(test)]
+fn write_signing_key_atomic_with_hooks<FD, FF, FR>(
+    key_file: &Path,
+    key_hex: &str,
+    exclusive: bool,
+    set_dir_mode: FD,
+    set_file_mode: FF,
+    fill_random: FR,
+) -> Result<(bool, Vec<String>), ReportError>
+where
+    FD: FnMut(&DirModeTarget) -> std::io::Result<()>,
+    FF: FnMut(&File) -> std::io::Result<()>,
+    FR: FnMut(&mut [u8]) -> Result<(), ReportError>,
+{
+    write_secret_key_atomic_with_hooks(
+        key_file,
+        key_hex,
+        exclusive,
+        SecretKeyKind::Signing,
+        set_dir_mode,
+        set_file_mode,
+        fill_random,
+    )
+}
+
 /// Reads a secret key file with symlink rejection on the path and all parent directories,
 /// world-writable key directory enforcement on Unix, non-blocking regular-file validation
 /// (pre-check + `O_NONBLOCK` + `fstat`), permissive-mode warning on Unix (inspected on the open
 /// handle), and strict byte bounds into `Zeroizing<String>`.
-fn read_secret_file_bounded_with_warnings_and_hook<F>(
+fn read_secret_file_bounded_with_warnings_and_hook_for<F>(
     path: &Path,
     max_bytes: u64,
+    kind: SecretKeyKind,
     before_open: F,
 ) -> Result<(Zeroizing<String>, Vec<String>), ReportError>
 where
     F: FnOnce(),
 {
     reject_symlinked_path_and_parents(path)?;
-    let _ = check_key_parent_dir_before_access(path)?;
+    let _ = check_key_parent_dir_before_access_for(path, kind)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(ReportError::SymlinkNotAllowed(path.display().to_string()));
@@ -2059,7 +2178,7 @@ where
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ReportError::SigningKeyNotFound(path.display().to_string()));
+            return Err(kind.not_found(path));
         }
         Err(_) => return Err(ReportError::KeyIoFailed),
     }
@@ -2090,7 +2209,7 @@ where
             Ok(d) => d,
             Err(ReportError::KeyIoFailed) => match fs::symlink_metadata(path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(ReportError::SigningKeyNotFound(path.display().to_string()));
+                    return Err(kind.not_found(path));
                 }
                 _ => return Err(ReportError::KeyIoFailed),
             },
@@ -2101,7 +2220,7 @@ where
             .map_err(|_| ReportError::KeyIoFailed)?
             .permissions()
             .mode();
-        if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
+        if let Some(dir_warn) = check_key_parent_dir_mode_for(parent, parent_mode, kind)? {
             warnings.push(dir_warn);
         }
         before_open();
@@ -2109,7 +2228,7 @@ where
             if dirfd_ops::is_symlink_open_err(&err, path) {
                 ReportError::SymlinkNotAllowed(path.display().to_string())
             } else if err.kind() == std::io::ErrorKind::NotFound {
-                ReportError::SigningKeyNotFound(path.display().to_string())
+                kind.not_found(path)
             } else {
                 ReportError::KeyIoFailed
             }
@@ -2138,7 +2257,7 @@ where
                 .map_err(|_| ReportError::KeyIoFailed)?
                 .permissions()
                 .mode();
-            if let Some(dir_warn) = check_key_parent_dir_mode(parent, parent_mode)? {
+            if let Some(dir_warn) = check_key_parent_dir_mode_for(parent, parent_mode, kind)? {
                 warnings.push(dir_warn);
             }
         }
@@ -2168,7 +2287,8 @@ where
         use std::os::unix::fs::PermissionsExt;
         if (meta.permissions().mode() & 0o077) != 0 {
             warnings.push(format!(
-                "warning: Ed25519 signing key file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect key material",
+                "warning: {} file '{}' has overly permissive permissions (group/other accessible); run 'chmod 600' to protect key material",
+                kind.label(),
                 path.display()
             ));
         }
@@ -2186,16 +2306,38 @@ where
         Ok(s) => Ok((Zeroizing::new(s), warnings)),
         Err(err) => {
             let _zeroed = Zeroizing::new(err.into_bytes());
-            Err(ReportError::InvalidSigningKey)
+            Err(kind.invalid())
         }
     }
+}
+
+#[cfg(test)]
+fn read_secret_file_bounded_with_warnings_and_hook<F>(
+    path: &Path,
+    max_bytes: u64,
+    before_open: F,
+) -> Result<(Zeroizing<String>, Vec<String>), ReportError>
+where
+    F: FnOnce(),
+{
+    read_secret_file_bounded_with_warnings_and_hook_for(
+        path,
+        max_bytes,
+        SecretKeyKind::Signing,
+        before_open,
+    )
 }
 
 fn read_secret_file_bounded_with_warnings(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(Zeroizing<String>, Vec<String>), ReportError> {
-    read_secret_file_bounded_with_warnings_and_hook(path, max_bytes, || {})
+    read_secret_file_bounded_with_warnings_and_hook_for(
+        path,
+        max_bytes,
+        SecretKeyKind::Signing,
+        || {},
+    )
 }
 
 #[cfg(test)]
@@ -2271,10 +2413,11 @@ where
     let signing_key = SigningKey::from_bytes(&seed);
     let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
-    let (_won, warnings) = write_signing_key_atomic_with_hooks(
+    let (_won, warnings) = write_secret_key_atomic_with_hooks(
         key_file,
         &key_hex,
         true,
+        SecretKeyKind::Signing,
         apply_dir_mode_0700,
         apply_file_mode_0600,
         fill_random,
@@ -2291,6 +2434,81 @@ where
         signing_key_fingerprint: fingerprint,
         warnings,
     })
+}
+
+/// Explicitly generates a new 32-byte XChaCha20-Poly1305 memo encryption key atomically at
+/// `memo_key_file` with 0600 permissions on Unix (and 0700 on newly created parent directories).
+/// Fails closed if the file already exists, if the path or any parent directory is a symlink,
+/// if the parent directory is world-writable without the sticky bit, or if OS entropy fails.
+pub fn init_memo_key(memo_key_file: &Path) -> Result<MemoKeyInitResult, ReportError> {
+    init_memo_key_with_rng(memo_key_file, fill_random_bytes)
+}
+
+fn init_memo_key_with_rng<FR>(
+    memo_key_file: &Path,
+    mut fill_random: FR,
+) -> Result<MemoKeyInitResult, ReportError>
+where
+    FR: FnMut(&mut [u8]) -> Result<(), ReportError>,
+{
+    reject_symlinked_path_and_parents(memo_key_file)?;
+    let _ = check_key_parent_dir_before_access_for(memo_key_file, SecretKeyKind::Memo)?;
+    match fs::symlink_metadata(memo_key_file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ReportError::SymlinkNotAllowed(
+                memo_key_file.display().to_string(),
+            ));
+        }
+        Ok(_) => {
+            return Err(ReportError::MemoKeyAlreadyExists(
+                memo_key_file.display().to_string(),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ReportError::KeyIoFailed),
+    }
+
+    let mut raw_key = Zeroizing::new([0u8; MEMO_KEY_LEN]);
+    fill_random(&mut *raw_key)?;
+    let memo_key = MemoKey::from_bytes(*raw_key);
+    let key_hex = Zeroizing::new(format!("{}\n", hex::encode(memo_key.as_bytes())));
+
+    let (_won, warnings) = write_secret_key_atomic_with_hooks(
+        memo_key_file,
+        &key_hex,
+        true,
+        SecretKeyKind::Memo,
+        apply_dir_mode_0700,
+        apply_file_mode_0600,
+        fill_random,
+    )?;
+
+    Ok(MemoKeyInitResult {
+        memo_key_path: memo_key_file.display().to_string(),
+        algorithm: MEMO_AEAD_ALGORITHM,
+        key_fingerprint: memo_key.fingerprint(),
+        warnings,
+    })
+}
+
+/// Loads an existing 32-byte hex memo encryption key from `memo_key_file`, zeroizing intermediate
+/// secret buffers. Never prints or includes raw key bytes in errors or logs.
+pub fn load_memo_key_with_warnings(
+    memo_key_file: &Path,
+) -> Result<(MemoKey, Vec<String>), ReportError> {
+    let (raw, warnings) = read_secret_file_bounded_with_warnings_and_hook_for(
+        memo_key_file,
+        MAX_KEY_FILE_BYTES,
+        SecretKeyKind::Memo,
+        || {},
+    )?;
+    let decoded = Zeroizing::new(hex::decode(raw.trim()).map_err(|_| ReportError::InvalidMemoKey)?);
+    if decoded.len() != MEMO_KEY_LEN {
+        return Err(ReportError::InvalidMemoKey);
+    }
+    let mut key_bytes = Zeroizing::new([0u8; MEMO_KEY_LEN]);
+    key_bytes.copy_from_slice(&decoded);
+    Ok((MemoKey::from_bytes(*key_bytes), warnings))
 }
 
 fn load_or_generate_signing_key_with_warnings(
@@ -2329,10 +2547,11 @@ where
     let signing_key = SigningKey::from_bytes(&seed);
     let key_hex = Zeroizing::new(format!("{}\n", hex::encode(signing_key.to_bytes())));
 
-    let (won, mut warnings) = write_signing_key_atomic_with_hooks(
+    let (won, mut warnings) = write_secret_key_atomic_with_hooks(
         key_file,
         &key_hex,
         false,
+        SecretKeyKind::Signing,
         apply_dir_mode_0700,
         apply_file_mode_0600,
         fill_random,
@@ -4154,13 +4373,15 @@ fn prepare_unsigned_report(
     min_confirmations: u64,
     network: Option<&str>,
 ) -> Result<PreparedUnsignedReport, ReportError> {
-    let snapshot = store.load_report_snapshot(network)?.ok_or_else(|| {
-        if let Some(net) = network {
-            ReportError::NoScanRunsForNetwork(net.to_string())
-        } else {
-            ReportError::NoScanRunsFound
-        }
-    })?;
+    let snapshot = store
+        .load_report_snapshot_for_export(network, include_memos)?
+        .ok_or_else(|| {
+            if let Some(net) = network {
+                ReportError::NoScanRunsForNetwork(net.to_string())
+            } else {
+                ReportError::NoScanRunsFound
+            }
+        })?;
 
     if let Some(rollback_height) = snapshot.network_state.pending_rollback_height {
         return Err(ReportError::PendingRollbackRecovery {
@@ -4458,6 +4679,7 @@ fn export_reports_inner(
     network: Option<&str>,
     generate_signing_key: bool,
     allow_immutable_db: bool,
+    memo_key_file: Option<&Path>,
     #[cfg(test)] crash_point: Option<BundleCrashPoint>,
 ) -> Result<ExportResult, ReportError> {
     // Validate key path, key directory permissions, --min-confirmations, and bundle output directory
@@ -4467,7 +4689,18 @@ fn export_reports_inner(
     let _ = check_key_parent_dir_before_access(key_file)?;
     let _ = normalize_and_validate_bundle_out_dir(out_dir)?;
 
-    let store = AuditStore::open_read_only_with_options(db_path, allow_immutable_db)?;
+    let (memo_key_opt, memo_key_warnings) = match memo_key_file {
+        Some(mk_path) => {
+            let (mk, mk_warnings) = load_memo_key_with_warnings(mk_path)?;
+            (Some(mk), mk_warnings)
+        }
+        None => (None, Vec::new()),
+    };
+
+    let mut store = AuditStore::open_read_only_with_options(db_path, allow_immutable_db)?;
+    if let Some(mk) = memo_key_opt {
+        store.set_memo_key(mk);
+    }
     let prepared =
         prepare_unsigned_report(&store, include_memos, issuer, min_confirmations, network)?;
 
@@ -4477,6 +4710,7 @@ fn export_reports_inner(
         let (sk, load_warnings) = load_existing_signing_key_with_warnings(key_file)?;
         (sk, false, load_warnings)
     };
+    warnings.splice(0..0, memo_key_warnings);
 
     let bundle = sign_prepared_report(prepared, &signing_key)?;
     let published = publish_report_bundle_inner(
@@ -4538,6 +4772,7 @@ pub fn export_reports_with_options(
     network: Option<&str>,
     generate_signing_key: bool,
     allow_immutable_db: bool,
+    memo_key_file: Option<&Path>,
 ) -> Result<ExportResult, ReportError> {
     export_reports_inner(
         db_path,
@@ -4549,6 +4784,7 @@ pub fn export_reports_with_options(
         network,
         generate_signing_key,
         allow_immutable_db,
+        memo_key_file,
         #[cfg(test)]
         None,
     )
@@ -4576,6 +4812,7 @@ pub fn export_reports(
         network,
         generate_signing_key,
         false,
+        None,
     )
 }
 
@@ -12686,6 +12923,7 @@ mod tests {
             None,
             true,
             false,
+            None,
             Some(BundleCrashPoint::CsvWrite),
         )
         .expect_err("simulated publish failure must return error");
@@ -14321,6 +14559,451 @@ mod tests {
                 "lowercase hex only"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue13_init_memo_key_lifecycle_0600_no_overwrite_symlink_insecure_dir_and_failing_rng() {
+        let dir = make_isolated_temp_dir("issue13_memo_key_life");
+        let memo_key_path = dir.join("private_keys").join("memo.key");
+
+        // 1. Failing RNG on key fill creates neither file nor parent dir.
+        let err_rng =
+            init_memo_key_with_rng(&memo_key_path, |_| Err(ReportError::RandomSourceFailed))
+                .expect_err("failing RNG must fail init_memo_key");
+        assert!(matches!(err_rng, ReportError::RandomSourceFailed));
+        assert!(!memo_key_path.exists());
+        assert!(!memo_key_path.parent().unwrap().exists());
+
+        // 2. Failing RNG on temp-suffix fill creates nothing.
+        let mut calls = 0usize;
+        let err_suffix = init_memo_key_with_rng(&memo_key_path, |buf| {
+            calls += 1;
+            if calls == 1 {
+                buf.fill(0x31);
+                Ok(())
+            } else {
+                Err(ReportError::RandomSourceFailed)
+            }
+        })
+        .expect_err("failing temp-suffix RNG must fail init_memo_key");
+        assert!(matches!(err_suffix, ReportError::RandomSourceFailed));
+        assert_eq!(calls, 2);
+        assert!(!memo_key_path.exists());
+        assert!(!memo_key_path.parent().unwrap().exists());
+
+        // 3. Normal init creates 0600 file in 0700 parent dir and never echoes raw key bytes.
+        let init = init_memo_key(&memo_key_path).expect("init memo key");
+        assert_eq!(init.algorithm, MEMO_AEAD_ALGORITHM);
+        assert_eq!(init.key_fingerprint.len(), 16);
+        let init_json = serde_json::to_string(&init).unwrap();
+        let raw_hex = fs::read_to_string(&memo_key_path).unwrap();
+        assert_eq!(raw_hex.trim().len(), 64);
+        assert!(!init_json.contains(raw_hex.trim()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let f_mode = fs::metadata(&memo_key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(f_mode, 0o600);
+            let d_mode = fs::metadata(memo_key_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(d_mode, 0o700);
+        }
+
+        // 4. Re-init refuses overwrite and preserves original key bytes.
+        let dup_err = init_memo_key(&memo_key_path).expect_err("overwrite must fail");
+        assert!(matches!(dup_err, ReportError::MemoKeyAlreadyExists(_)));
+        assert_eq!(fs::read_to_string(&memo_key_path).unwrap(), raw_hex);
+
+        // 5. Loading round-trips exact fingerprint; invalid length/hex/missing fail closed.
+        let (loaded, warnings) =
+            load_memo_key_with_warnings(&memo_key_path).expect("load memo key");
+        assert_eq!(loaded.fingerprint(), init.key_fingerprint);
+        assert!(warnings.is_empty());
+
+        let missing = dir.join("missing.key");
+        assert!(matches!(
+            load_memo_key_with_warnings(&missing),
+            Err(ReportError::MemoKeyNotFound(_))
+        ));
+
+        let bad_key = dir.join("bad.key");
+        fs::write(&bad_key, "not-hex\n").unwrap();
+        assert!(matches!(
+            load_memo_key_with_warnings(&bad_key),
+            Err(ReportError::InvalidMemoKey)
+        ));
+        let short_key = dir.join("short.key");
+        fs::write(&short_key, "aabbccdd\n").unwrap();
+        assert!(matches!(
+            load_memo_key_with_warnings(&short_key),
+            Err(ReportError::InvalidMemoKey)
+        ));
+
+        // 6. Unix symlink and directory-permission checks.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let sym_key = dir.join("sym_memo.key");
+            symlink(&memo_key_path, &sym_key).unwrap();
+            assert!(matches!(
+                init_memo_key(&sym_key),
+                Err(ReportError::SymlinkNotAllowed(_))
+            ));
+            assert!(matches!(
+                load_memo_key_with_warnings(&sym_key),
+                Err(ReportError::SymlinkNotAllowed(_))
+            ));
+
+            let dangling_sym = dir.join("dangling_memo.key");
+            symlink(dir.join("never_created.key"), &dangling_sym).unwrap();
+            assert!(matches!(
+                init_memo_key(&dangling_sym),
+                Err(ReportError::SymlinkNotAllowed(_))
+            ));
+
+            let sym_parent = dir.join("sym_parent");
+            symlink(memo_key_path.parent().unwrap(), &sym_parent).unwrap();
+            assert!(matches!(
+                init_memo_key(&sym_parent.join("new.key")),
+                Err(ReportError::SymlinkNotAllowed(_))
+            ));
+
+            // Permissive 0644 key file emits warning.
+            let perm_key = dir.join("perm.key");
+            fs::write(&perm_key, &raw_hex).unwrap();
+            fs::set_permissions(&perm_key, fs::Permissions::from_mode(0o644)).unwrap();
+            let (_k, perm_warns) = load_memo_key_with_warnings(&perm_key).expect("load 0644 key");
+            assert!(
+                perm_warns
+                    .iter()
+                    .any(|w| w.contains("memo encryption key") && w.contains("chmod 600")),
+                "expected permissive warning, got: {perm_warns:?}"
+            );
+
+            // World-writable non-sticky dir refused.
+            let ww_dir = dir.join("ww");
+            fs::create_dir_all(&ww_dir).unwrap();
+            fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(matches!(
+                init_memo_key(&ww_dir.join("memo.key")),
+                Err(ReportError::InsecureKeyDirectory(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue13_encrypted_vs_plaintext_exports_produce_identical_reports_and_verify() {
+        let dir = make_isolated_temp_dir("issue13_parity_export");
+        let plain_db = dir.join("plain.db");
+        let enc_db = dir.join("enc.db");
+        let sk_path = dir.join("keys").join("signing.key");
+        let mk_path = dir.join("keys").join("memo.key");
+        let wrong_mk_path = dir.join("keys").join("wrong_memo.key");
+        let out_plain_inc = dir.join("out_plain_inc");
+        let out_enc_inc = dir.join("out_enc_inc");
+        let out_plain_red = dir.join("out_plain_red");
+        let out_enc_red = dir.join("out_enc_red");
+        let out_enc_fail = dir.join("out_enc_fail");
+
+        let sk_init = init_signing_key(&sk_path).expect("init signing key");
+        let _mk_init = init_memo_key(&mk_path).expect("init memo key");
+        let _wrong_init = init_memo_key(&wrong_mk_path).expect("init wrong memo key");
+        let (memo_key, _) = load_memo_key_with_warnings(&mk_path).unwrap();
+
+        let memo_text = "DONOR_PARITY_SECRET_MEMO_2026";
+        let payments = vec![
+            crate::scanner::DetectedPayment {
+                network: "regtest",
+                txid: "aa".repeat(32),
+                pool: DetectedPool::Sapling,
+                output_index: 0,
+                amount_zat: 75_000_000,
+                block_height: 5,
+                detected: true,
+                sender_identified: false,
+                classification: PaymentClassification::Unverifiable,
+                limitations: crate::scanner::shielded_limitations(DetectedPool::Sapling, true),
+                memo_status: MemoStatus::Text,
+                memo_text: Some(memo_text.to_string()),
+            },
+            crate::scanner::DetectedPayment {
+                network: "regtest",
+                txid: "bb".repeat(32),
+                pool: DetectedPool::Transparent,
+                output_index: 1,
+                amount_zat: 25_000_000,
+                block_height: 6,
+                detected: true,
+                sender_identified: false,
+                classification: PaymentClassification::Unverifiable,
+                limitations: "Transparent output funded from a shielded pool.",
+                memo_status: MemoStatus::NotApplicable,
+                memo_text: None,
+            },
+        ];
+
+        // Seed plaintext DB and encrypted DB with identical logical payments.
+        {
+            let mut s_plain = AuditStore::open(&plain_db).unwrap();
+            s_plain
+                .record_scan_run(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    10,
+                    &"cc".repeat(32),
+                    20,
+                    &payments,
+                )
+                .unwrap();
+        }
+        {
+            let mut s_enc = AuditStore::open(&enc_db).unwrap();
+            s_enc.set_memo_key(memo_key);
+            s_enc
+                .record_scan_run(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    10,
+                    &"cc".repeat(32),
+                    20,
+                    &payments,
+                )
+                .unwrap();
+        }
+
+        // Export --include-memos from both DBs.
+        export_reports_with_options(
+            &plain_db,
+            &sk_path,
+            &out_plain_inc,
+            true,
+            Some("Parity Org"),
+            1,
+            None,
+            false,
+            false,
+            None,
+        )
+        .expect("export plain include-memos");
+        export_reports_with_options(
+            &enc_db,
+            &sk_path,
+            &out_enc_inc,
+            true,
+            Some("Parity Org"),
+            1,
+            None,
+            false,
+            false,
+            Some(&mk_path),
+        )
+        .expect("export enc include-memos");
+
+        // CSV bytes are strictly identical.
+        let plain_csv = fs::read(out_plain_inc.join("audit_report.csv")).unwrap();
+        let enc_csv = fs::read(out_enc_inc.join("audit_report.csv")).unwrap();
+        assert_eq!(plain_csv, enc_csv);
+        assert!(
+            String::from_utf8_lossy(&enc_csv).contains(memo_text),
+            "include-memos CSV must contain exact memo text"
+        );
+
+        // JSON payloads (excluding report_id, generated_at_utc, latest_scan_at_utc, signatures,
+        // and bundle_manifest) are identical and stay on schema 1.2.0.
+        let normalize = |path: &Path| -> serde_json::Value {
+            let mut v: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(v["metadata"]["report_schema_version"], "1.2.0");
+            let meta = v["metadata"].as_object_mut().unwrap();
+            meta.remove("report_id");
+            meta.remove("generated_at_utc");
+            meta.remove("latest_scan_at_utc");
+            let obj = v.as_object_mut().unwrap();
+            obj.remove("signature");
+            obj.remove("bundle_manifest");
+            v
+        };
+        assert_eq!(
+            normalize(&out_plain_inc.join("audit_report.json")),
+            normalize(&out_enc_inc.join("audit_report.json"))
+        );
+
+        // Both exported bundles verify ValidPinned.
+        for out in [&out_plain_inc, &out_enc_inc] {
+            let v = verify_report_file(
+                &out.join("audit_report.json"),
+                VerifyOptions {
+                    expected_pubkey: Some(&sk_init.public_key_hex),
+                    ..Default::default()
+                },
+            )
+            .expect("verify exported bundle");
+            assert_eq!(v.verdict, VerifyVerdict::ValidPinned);
+        }
+
+        // Deterministic PDF parity: render from identical Stage-1 SignedAuditReport structs
+        // (same report_id, timestamps, signature) built from plaintext vs encrypted snapshots.
+        let sk = load_existing_signing_key(&sk_path).unwrap();
+        let mut s_plain_ro = AuditStore::open_read_only(&plain_db).unwrap();
+        let mut s_enc_ro = AuditStore::open_read_only(&enc_db).unwrap();
+        let (mk2, _) = load_memo_key_with_warnings(&mk_path).unwrap();
+        s_enc_ro.set_memo_key(mk2);
+        let p_plain = prepare_unsigned_report(&s_plain_ro, true, Some("Parity Org"), 1, None)
+            .expect("prepare plain");
+        let mut p_enc = prepare_unsigned_report(&s_enc_ro, true, Some("Parity Org"), 1, None)
+            .expect("prepare enc");
+        p_enc.now_unix = p_plain.now_unix;
+        p_enc.latest_scan_at_utc = p_plain.latest_scan_at_utc.clone();
+        assert_eq!(p_plain.payments, p_enc.payments);
+        assert_eq!(p_plain.csv_bytes, p_enc.csv_bytes);
+        let make_stage1 = |p: PreparedUnsignedReport| -> SignedAuditReport {
+            let meth = default_methodology_for_schema(REPORT_SCHEMA_VERSION, &p.unscanned_gaps);
+            let meta = ReportMetadata {
+                tool_name: env!("CARGO_PKG_NAME").to_string(),
+                tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
+                report_id: Some("zecaudit-00000000-0000-4000-8000-000000000099".to_string()),
+                signing_key_fingerprint: Some(signing_key_fingerprint(&sk.verifying_key())),
+                issuer: p.issuer,
+                network: p.network,
+                start_height: p.cum_start,
+                end_height: p.cum_end,
+                scanned_height_range: p.scanned_height_range,
+                scanned_ranges: p.scanned_ranges,
+                unscanned_gaps: Some(p.unscanned_gaps),
+                coverage_complete: Some(p.coverage_complete),
+                min_confirmations_applied: Some(p.effective_min_conf),
+                excluded_unconfirmed_count: Some(p.excluded_unconfirmed_count),
+                end_block_hash: p.end_block_hash,
+                transparent_gap_limit: p.effective_transparent_gap_limit,
+                latest_scan_run_id: p.latest_scan_run_id,
+                latest_scan_at_utc: p.latest_scan_at_utc,
+                total_scan_runs: p.total_scan_runs,
+                memos_included: p.include_memos,
+                generated_at_utc: format_unix_utc(p.now_unix),
+                pool_coverage: Some(p.pool_coverage),
+                missing_prev_hash_override: p.missing_prev_hash_override,
+                scan_integrity: p.scan_integrity,
+            };
+            let canon =
+                canonical_payload_bytes(&meta, &meth, &p.summary, &p.payments, &p.csv_sha256)
+                    .unwrap();
+            let sig = sk.sign(&canon);
+            SignedAuditReport {
+                metadata: meta,
+                methodology_and_limitations: meth,
+                summary: p.summary,
+                payments: p.payments,
+                csv_sha256: p.csv_sha256,
+                signature: ReportSignature {
+                    algorithm: SIGNATURE_ALGORITHM.to_string(),
+                    public_key_hex: hex::encode(sk.verifying_key().to_bytes()),
+                    payload_sha256: sha256_hex(&canon),
+                    signature_hex: hex::encode(sig.to_bytes()),
+                },
+                bundle_manifest: None,
+            }
+        };
+        assert_eq!(
+            render_audit_report_pdf(&make_stage1(p_plain)),
+            render_audit_report_pdf(&make_stage1(p_enc))
+        );
+        s_plain_ro.clear_memo_key();
+        s_enc_ro.clear_memo_key();
+
+        // Redacted export works WITHOUT --memo-key and produces identical CSV/JSON.
+        export_reports_with_options(
+            &plain_db,
+            &sk_path,
+            &out_plain_red,
+            false,
+            Some("Parity Org"),
+            1,
+            None,
+            false,
+            false,
+            None,
+        )
+        .expect("redacted plain export");
+        export_reports_with_options(
+            &enc_db,
+            &sk_path,
+            &out_enc_red,
+            false,
+            Some("Parity Org"),
+            1,
+            None,
+            false,
+            false,
+            None,
+        )
+        .expect("redacted enc export without key");
+        assert_eq!(
+            fs::read(out_plain_red.join("audit_report.csv")).unwrap(),
+            fs::read(out_enc_red.join("audit_report.csv")).unwrap()
+        );
+        assert_eq!(
+            normalize(&out_plain_red.join("audit_report.json")),
+            normalize(&out_enc_red.join("audit_report.json"))
+        );
+        assert!(
+            !fs::read_to_string(out_enc_red.join("audit_report.json"))
+                .unwrap()
+                .contains(memo_text)
+        );
+
+        // Export --include-memos on encrypted DB without key or with wrong key fails closed
+        // with zero partial output directory created and zero memo leakage.
+        let no_key_err = export_reports_with_options(
+            &enc_db,
+            &sk_path,
+            &out_enc_fail,
+            true,
+            Some("Parity Org"),
+            1,
+            None,
+            false,
+            false,
+            None,
+        )
+        .expect_err("include-memos without key must fail");
+        assert!(matches!(
+            no_key_err,
+            ReportError::Store(StoreError::MemoKeyRequired { .. })
+        ));
+        assert!(!no_key_err.to_string().contains(memo_text));
+        assert!(!out_enc_fail.exists());
+
+        let wrong_key_err = export_reports_with_options(
+            &enc_db,
+            &sk_path,
+            &out_enc_fail,
+            true,
+            Some("Parity Org"),
+            1,
+            None,
+            false,
+            false,
+            Some(&wrong_mk_path),
+        )
+        .expect_err("include-memos with wrong key must fail");
+        assert!(matches!(
+            wrong_key_err,
+            ReportError::Store(StoreError::MemoDecryptionFailed { .. })
+        ));
+        assert!(!wrong_key_err.to_string().contains(memo_text));
+        assert!(!out_enc_fail.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

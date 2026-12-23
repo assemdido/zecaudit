@@ -7,6 +7,7 @@ license = "AGPL-3.0-only"
 description = "Local-first verifiable donation accounting and selective disclosure CLI for Zcash"
 
 [dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }

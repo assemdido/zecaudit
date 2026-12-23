@@ -652,6 +652,8 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
             limitations TEXT NOT NULL,
             memo_status TEXT NOT NULL DEFAULT 'not_fetched',
             memo_text TEXT,
+            memo_ciphertext BLOB,
+            memo_nonce BLOB,
             first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
             UNIQUE(network, txid, pool, output_index)
         );
@@ -666,7 +668,7 @@ fn issue11_14_cli_binary_init_key_missing_key_refusal_and_pdf_verification() {
             block_hash TEXT NOT NULL,
             PRIMARY KEY (network, height)
         );
-        PRAGMA user_version = 7;",
+        PRAGMA user_version = 8;",
     )
     .expect("create schema");
     conn.execute(
@@ -824,6 +826,8 @@ fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
             limitations TEXT NOT NULL,
             memo_status TEXT NOT NULL DEFAULT 'not_fetched',
             memo_text TEXT,
+            memo_ciphertext BLOB,
+            memo_nonce BLOB,
             first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
             UNIQUE(network, txid, pool, output_index)
         );
@@ -838,7 +842,7 @@ fn issue14_cli_binary_pdf_absence_warnings_and_json_only_present_pdf() {
             block_hash TEXT NOT NULL,
             PRIMARY KEY (network, height)
         );
-        PRAGMA user_version = 7;",
+        PRAGMA user_version = 8;",
     )
     .expect("create schema");
     conn.execute(
@@ -1444,6 +1448,8 @@ fn issue8_issue22_cli_binary_schema120_verdict_exit_codes_and_compat() {
                 limitations TEXT NOT NULL,
                 memo_status TEXT NOT NULL DEFAULT 'not_fetched',
                 memo_text TEXT,
+                memo_ciphertext BLOB,
+                memo_nonce BLOB,
                 first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
                 UNIQUE(network, txid, pool, output_index)
             );
@@ -1458,9 +1464,9 @@ fn issue8_issue22_cli_binary_schema120_verdict_exit_codes_and_compat() {
                 block_hash TEXT NOT NULL,
                 PRIMARY KEY (network, height)
             );
-            PRAGMA user_version = 7;",
+            PRAGMA user_version = 8;",
         )
-        .expect("create v7 schema");
+        .expect("create v8 schema");
         conn.execute_batch(sql_insert).expect("insert rows");
         db_path
     };
@@ -1775,4 +1781,274 @@ fn issue8_issue22_cli_binary_schema120_verdict_exit_codes_and_compat() {
         "stderr: {}",
         String::from_utf8_lossy(&v_bad110.stderr)
     );
+}
+
+#[test]
+fn issue13_cli_binary_init_memo_key_encrypt_memos_and_export_matrix() {
+    let dir = TempDirGuard::new("issue13_cli_memo_enc");
+    let db_path = dir.path().join("legacy_v7.db");
+    let signing_key = dir.path().join("keys").join("signing.key");
+    let memo_key = dir.path().join("keys").join("memo.key");
+    let wrong_memo_key = dir.path().join("keys").join("wrong_memo.key");
+    let secret_memo = "CLI_SECRET_DONATION_MEMO_4291";
+
+    // Seed a v7 database with one plaintext memo row.
+    let conn = rusqlite::Connection::open(&db_path).expect("open v7 db");
+    conn.execute_batch(
+        "PRAGMA secure_delete = ON;
+        CREATE TABLE scan_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            network TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            start_height INTEGER NOT NULL,
+            end_height INTEGER NOT NULL,
+            end_block_hash TEXT NOT NULL DEFAULT '',
+            transparent_gap_limit INTEGER NOT NULL,
+            detected_count INTEGER NOT NULL,
+            newly_inserted INTEGER NOT NULL,
+            already_recorded INTEGER NOT NULL,
+            scanned_at_unix INTEGER NOT NULL,
+            allow_missing_prev_hash INTEGER,
+            missing_prev_hash_blocks INTEGER,
+            scanned_transparent INTEGER,
+            scanned_sapling INTEGER,
+            scanned_orchard INTEGER,
+            scanned_ironwood INTEGER,
+            quarantined_transparent_txs INTEGER,
+            sapling_activation_override_used INTEGER,
+            sapling_expected_activation_height INTEGER,
+            sapling_reported_activation_height INTEGER
+        );
+        CREATE TABLE donations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            network TEXT NOT NULL,
+            txid TEXT NOT NULL,
+            pool TEXT NOT NULL,
+            output_index INTEGER NOT NULL,
+            amount_zat INTEGER NOT NULL,
+            block_height INTEGER NOT NULL,
+            detected INTEGER NOT NULL,
+            sender_identified INTEGER NOT NULL,
+            classification TEXT NOT NULL,
+            limitations TEXT NOT NULL,
+            memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+            memo_text TEXT,
+            first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+            UNIQUE(network, txid, pool, output_index)
+        );
+        CREATE TABLE network_state (
+            network TEXT PRIMARY KEY,
+            pending_rollback_height INTEGER,
+            max_used_transparent_index INTEGER
+        );
+        CREATE TABLE block_checkpoints (
+            network TEXT NOT NULL,
+            height INTEGER NOT NULL,
+            block_hash TEXT NOT NULL,
+            PRIMARY KEY (network, height)
+        );
+        PRAGMA user_version = 7;",
+    )
+    .expect("create v7 schema");
+    conn.execute(
+        "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks, scanned_transparent, scanned_sapling, scanned_orchard, scanned_ironwood, quarantined_transparent_txs, sapling_activation_override_used)
+         VALUES ('regtest', 'http://127.0.0.1:28137', 1, 10, ?1, 20, 1, 1, 0, 1700000000, 0, 0, 1, 1, 1, 1, 0, 0)",
+        rusqlite::params!["aa".repeat(32)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO donations (network, txid, pool, output_index, amount_zat, block_height, detected, sender_identified, classification, limitations, memo_status, memo_text, first_seen_run_id)
+         VALUES ('regtest', ?1, 'sapling', 0, 50000000, 5, 1, 0, 'Insufficient information / Unverifiable', 'Sapling shielded transaction (memo decrypted locally; self-declared free text, not cryptographic proof of sender identity).', 'text', ?2, 1)",
+        rusqlite::params!["bb".repeat(32), secret_memo],
+    )
+    .unwrap();
+    drop(conn);
+
+    // 1. init-signing-key and init-memo-key (no raw key in stdout; refuse overwrite).
+    let init_sk = Command::new(BIN)
+        .args([
+            "init-signing-key",
+            "--key-file",
+            signing_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(init_sk.status.code(), Some(0));
+    let sk_json: serde_json::Value = serde_json::from_slice(&init_sk.stdout).unwrap();
+    let pub_hex = sk_json["public_key_hex"].as_str().unwrap().to_string();
+
+    let init_mk = Command::new(BIN)
+        .args(["init-memo-key", "--memo-key", memo_key.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(init_mk.status.code(), Some(0));
+    let raw_mk = fs::read_to_string(&memo_key).unwrap();
+    assert!(!String::from_utf8_lossy(&init_mk.stdout).contains(raw_mk.trim()));
+
+    let reinit_mk = Command::new(BIN)
+        .args(["init-memo-key", "--memo-key", memo_key.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(reinit_mk.status.code(), Some(1));
+
+    let init_wrong_mk = Command::new(BIN)
+        .args([
+            "init-memo-key",
+            "--memo-key",
+            wrong_memo_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(init_wrong_mk.status.code(), Some(0));
+
+    // 2. encrypt-memos without existing key file fails closed.
+    let enc_missing = Command::new(BIN)
+        .args([
+            "encrypt-memos",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--memo-key",
+            dir.path().join("missing.key").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(enc_missing.status.code(), Some(1));
+
+    // 3. encrypt-memos migrates v7 -> v8, prints counts only, erases plaintext from DB bytes.
+    let enc_ok = Command::new(BIN)
+        .args([
+            "encrypt-memos",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--memo-key",
+            memo_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        enc_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&enc_ok.stderr)
+    );
+    let enc_stdout = String::from_utf8_lossy(&enc_ok.stdout);
+    let enc_stderr = String::from_utf8_lossy(&enc_ok.stderr);
+    assert!(!enc_stdout.contains(secret_memo));
+    assert!(!enc_stderr.contains(secret_memo));
+    assert!(!enc_stdout.contains(raw_mk.trim()));
+    let enc_json: serde_json::Value = serde_json::from_str(&enc_stdout).unwrap();
+    assert_eq!(enc_json["schema_version"], 8);
+    assert_eq!(enc_json["encrypted_memos"], 1);
+    assert_eq!(enc_json["wal_checkpoint_truncated"], true);
+
+    let db_bytes = fs::read(&db_path).unwrap();
+    assert!(
+        !db_bytes
+            .windows(secret_memo.len())
+            .any(|w| w == secret_memo.as_bytes()),
+        "encrypted DB file must not contain plaintext memo bytes"
+    );
+
+    // 4. Redacted export works without --memo-key.
+    let out_red = dir.path().join("out_red");
+    let exp_red = Command::new(BIN)
+        .args([
+            "export-report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--key-file",
+            signing_key.to_str().unwrap(),
+            "--out-dir",
+            out_red.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp_red.status.code(), Some(0));
+    assert!(
+        !fs::read_to_string(out_red.join("audit_report.json"))
+            .unwrap()
+            .contains(secret_memo)
+    );
+
+    // 5. --include-memos without key fails closed with no output dir and no memo leak.
+    let out_no_key = dir.path().join("out_no_key");
+    let exp_no_key = Command::new(BIN)
+        .args([
+            "export-report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--key-file",
+            signing_key.to_str().unwrap(),
+            "--out-dir",
+            out_no_key.to_str().unwrap(),
+            "--include-memos",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp_no_key.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&exp_no_key.stderr).contains(secret_memo));
+    assert!(!out_no_key.exists());
+
+    // 6. --include-memos with wrong key fails closed with no output dir and no memo leak.
+    let out_wrong = dir.path().join("out_wrong");
+    let exp_wrong = Command::new(BIN)
+        .args([
+            "export-report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--key-file",
+            signing_key.to_str().unwrap(),
+            "--out-dir",
+            out_wrong.to_str().unwrap(),
+            "--include-memos",
+            "--memo-key",
+            wrong_memo_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp_wrong.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&exp_wrong.stderr).contains(secret_memo));
+    assert!(!out_wrong.exists());
+
+    // 7. --include-memos with right key succeeds, reproduces memo, and verifies VALID.
+    let out_inc = dir.path().join("out_inc");
+    let exp_inc = Command::new(BIN)
+        .args([
+            "export-report",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--key-file",
+            signing_key.to_str().unwrap(),
+            "--out-dir",
+            out_inc.to_str().unwrap(),
+            "--include-memos",
+            "--memo-key",
+            memo_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exp_inc.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&exp_inc.stderr)
+    );
+    let rep_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_inc.join("audit_report.json")).unwrap())
+            .unwrap();
+    assert_eq!(rep_json["metadata"]["report_schema_version"], "1.2.0");
+    assert_eq!(rep_json["payments"][0]["memo"], secret_memo);
+
+    let verify = Command::new(BIN)
+        .args([
+            "verify-report",
+            "--report",
+            out_inc.join("audit_report.json").to_str().unwrap(),
+            "--expected-pubkey",
+            &pub_hex,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(verify.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&verify.stdout).trim(), "VALID");
 }
