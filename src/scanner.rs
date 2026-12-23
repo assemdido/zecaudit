@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::error::Error as _;
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
@@ -643,6 +644,27 @@ pub enum ScanError {
     TransparentGapLimitExceeded {
         max_addresses: u32,
     },
+    VerifyEndpointSameAsPrimary,
+    VerifyEndpointIncompatibleWithMissingPrevHash,
+    VerifyEndpointChainMismatch {
+        expected: &'static str,
+        actual: String,
+    },
+    IndependentChainMismatch {
+        height: u64,
+        primary_hash: String,
+        verify_hash: String,
+    },
+    VerifyEndpointTipBehind {
+        height: u64,
+        verify_tip: u64,
+    },
+    VerifyEndpointUnreachable {
+        detail: String,
+    },
+    VerifyEndpointProtocolError {
+        detail: String,
+    },
     SerializeFailed,
 }
 
@@ -904,6 +926,38 @@ impl fmt::Display for ScanError {
                     "transparent dynamic gap expansion exceeded maximum limit of {max_addresses} derived addresses"
                 )
             }
+            ScanError::VerifyEndpointSameAsPrimary => write!(
+                f,
+                "refusing --verify-endpoint: verify endpoint resolves to the same server as --endpoint; pass an independent second Zaino/Lightwalletd server"
+            ),
+            ScanError::VerifyEndpointIncompatibleWithMissingPrevHash => write!(
+                f,
+                "--verify-endpoint cannot be combined with --allow-missing-prev-hash: independent verification anchors range endpoints and relies on continuous prev_hash linkage across interior blocks"
+            ),
+            ScanError::VerifyEndpointChainMismatch { expected, actual } => write!(
+                f,
+                "verify endpoint (--verify-endpoint) network mismatch: expected '{expected}', but verify server reported chain_name '{actual}'"
+            ),
+            ScanError::IndependentChainMismatch {
+                height,
+                primary_hash,
+                verify_hash,
+            } => write!(
+                f,
+                "independent chain verification FAILED at block height {height}: primary endpoint (--endpoint) returned block hash '{primary_hash}', but verify endpoint (--verify-endpoint) returned '{verify_hash}'; the two servers disagree on the chain and the scan was aborted before writing to the database"
+            ),
+            ScanError::VerifyEndpointTipBehind { height, verify_tip } => write!(
+                f,
+                "verify endpoint (--verify-endpoint) has not reached block height {height} yet (verify server tip is {verify_tip}); this is common when a local node is slightly ahead of a public server -- wait for the verify server to catch up and rerun the scan"
+            ),
+            ScanError::VerifyEndpointUnreachable { detail } => write!(
+                f,
+                "verify endpoint (--verify-endpoint) is unreachable ({detail}); independent verification cannot be skipped -- wait for the verify server to become available (or specify another independent server) and rerun the scan"
+            ),
+            ScanError::VerifyEndpointProtocolError { detail } => write!(
+                f,
+                "verify endpoint (--verify-endpoint) protocol error: {detail}; scan aborted before writing to the database"
+            ),
             ScanError::SerializeFailed => write!(f, "failed to serialize scan output"),
         }
     }
@@ -1389,6 +1443,40 @@ pub enum PlaintextHttpOutcome {
     WarnRemoteAllowed,
 }
 
+/// Identifies which configured endpoint a plaintext HTTP warning refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointRole {
+    Primary,
+    Verify,
+}
+
+/// Formats the plaintext `http://` warning message naming the specific endpoint role.
+pub fn format_plaintext_http_warning(
+    role: EndpointRole,
+    outcome: PlaintextHttpOutcome,
+    network: CliNetwork,
+) -> Option<String> {
+    match (role, outcome) {
+        (_, PlaintextHttpOutcome::AllowSilently) => None,
+        (EndpointRole::Primary, PlaintextHttpOutcome::WarnPrivateLan) => Some(format!(
+            "warning: connecting over unencrypted http:// to a private/link-local LAN {} primary endpoint; plaintext http:// exposes transparent addresses and (with --fetch-memos) shielded txids to LAN eavesdroppers or MITM attackers -- prefer https:// (TLS) or an encrypted tunnel",
+            network.as_str()
+        )),
+        (EndpointRole::Primary, PlaintextHttpOutcome::WarnRemoteAllowed) => Some(format!(
+            "warning: --allow-insecure-remote is enabled; connecting over unencrypted http:// to a remote {} primary endpoint exposes transparent addresses, scan height ranges, and (with --fetch-memos) shielded txids and permits MITM omissions -- strongly prefer https:// (TLS)",
+            network.as_str()
+        )),
+        (EndpointRole::Verify, PlaintextHttpOutcome::WarnPrivateLan) => Some(format!(
+            "warning: connecting over unencrypted http:// to a private/link-local LAN {} verify (--verify-endpoint) endpoint; plaintext http:// exposes queried block heights and permits MITM tampering with block-hash cross-checks -- prefer https:// (TLS) or an encrypted tunnel",
+            network.as_str()
+        )),
+        (EndpointRole::Verify, PlaintextHttpOutcome::WarnRemoteAllowed) => Some(format!(
+            "warning: --allow-insecure-remote is enabled; connecting over unencrypted http:// to a remote {} verify (--verify-endpoint) endpoint exposes queried block heights and permits MITM tampering with block-hash cross-checks -- strongly prefer https:// (TLS)",
+            network.as_str()
+        )),
+    }
+}
+
 /// Classifies a plaintext `http://` endpoint according to network and host locality:
 /// - `regtest` and `https://` return `Allowed`.
 /// - `mainnet` / `testnet` loopback `http://` returns `Allowed`.
@@ -1525,6 +1613,105 @@ pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError
     Ok((grpc_endpoint, uses_tls))
 }
 
+fn build_verify_grpc_endpoint(verify_endpoint: &str) -> Result<(Endpoint, bool), ScanError> {
+    build_grpc_endpoint(verify_endpoint).map_err(|err| match err {
+        ScanError::TlsConfigFailed(msg) => ScanError::VerifyEndpointUnreachable {
+            detail: format!(
+                "TLS configuration failed: {}",
+                sanitize_decode_error_detail(&msg)
+            ),
+        },
+        other => other,
+    })
+}
+
+/// Canonicalized endpoint identity used solely to reject configuring `--verify-endpoint`
+/// to the same server as `--endpoint`.
+///
+/// Honest limit: two different hostnames or IP addresses that secretly route to the same
+/// operator cannot be detected locally by URL normalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedEndpoint {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+/// Validates and normalizes an endpoint URL for same-server comparison.
+/// Normalization covers:
+/// - scheme and host ASCII case-insensitivity,
+/// - explicit default port vs omitted port (`443` for `https`, `80` for `http`),
+/// - a single trailing slash on the path (`""` == `"/"`, `"/rpc/"` == `"/rpc"`),
+/// - loopback aliases (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`) as the same host,
+/// - canonical IPv6 text formatting.
+///
+/// Honest limit: two different hostnames or IP addresses that secretly reach the same
+/// operator cannot be detected by URL normalization.
+pub fn normalize_endpoint_identity(endpoint: &str) -> Result<NormalizedEndpoint, ScanError> {
+    let (_grpc_endpoint, uses_tls) = build_grpc_endpoint(endpoint)?;
+    let parsed_uri: Uri = endpoint
+        .parse()
+        .map_err(|_| ScanError::InvalidEndpoint("malformed URL".to_string()))?;
+    let scheme = if uses_tls {
+        "https".to_string()
+    } else {
+        "http".to_string()
+    };
+    let default_port = if uses_tls { 443 } else { 80 };
+    let port = parsed_uri.port_u16().unwrap_or(default_port);
+    let raw_host = parsed_uri
+        .host()
+        .ok_or_else(|| ScanError::InvalidEndpoint("missing host in endpoint URL".to_string()))?;
+    let bare = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let host = if is_loopback_host(bare) {
+        "<loopback>".to_string()
+    } else if let Ok(ip) = bare.parse::<IpAddr>() {
+        ip.to_string()
+    } else {
+        bare.to_ascii_lowercase()
+    };
+    let raw_path = parsed_uri.path();
+    let path = raw_path.strip_suffix('/').unwrap_or(raw_path).to_string();
+    Ok(NormalizedEndpoint {
+        scheme,
+        host,
+        port,
+        path,
+    })
+}
+
+/// Performs pre-connection, pre-DB validation for `--verify-endpoint`:
+/// 1. Rejects combining `--verify-endpoint` with `--allow-missing-prev-hash`.
+/// 2. Validates both URLs with `build_grpc_endpoint` (query/fragment/userinfo/scheme/host).
+/// 3. Rejects identical primary and verify endpoints after URL normalization.
+/// 4. Enforces the same plaintext `http://` policy on the verify endpoint for `network`.
+pub fn preflight_verify_endpoint(
+    primary_endpoint: &str,
+    verify_endpoint: &str,
+    network: CliNetwork,
+    allow_insecure_remote: bool,
+    allow_missing_prev_hash: bool,
+) -> Result<(), ScanError> {
+    if allow_missing_prev_hash {
+        return Err(ScanError::VerifyEndpointIncompatibleWithMissingPrevHash);
+    }
+    let _ = build_grpc_endpoint(primary_endpoint)?;
+    let (_verify_ep, verify_uses_tls) = build_verify_grpc_endpoint(verify_endpoint)?;
+    let primary_norm = normalize_endpoint_identity(primary_endpoint)?;
+    let verify_norm = normalize_endpoint_identity(verify_endpoint)?;
+    if primary_norm == verify_norm {
+        return Err(ScanError::VerifyEndpointSameAsPrimary);
+    }
+    if !verify_uses_tls {
+        let _ = enforce_plaintext_http_policy(verify_endpoint, network, allow_insecure_remote)?;
+    }
+    Ok(())
+}
+
 fn sanitize_chain_name(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -1593,29 +1780,74 @@ pub fn validate_lightd_info_for_params(
     tip_height: u64,
     allow_sapling_activation_mismatch: bool,
 ) -> Result<LightdInfoValidation, ScanError> {
+    validate_lightd_info_inner(
+        params,
+        server_chain_name,
+        sapling_activation_height,
+        consensus_branch_id,
+        tip_height,
+        allow_sapling_activation_mismatch,
+        false,
+    )
+}
+
+fn chain_mismatch_err(
+    is_verify_endpoint: bool,
+    expected: &'static str,
+    actual: String,
+) -> ScanError {
+    if is_verify_endpoint {
+        ScanError::VerifyEndpointChainMismatch { expected, actual }
+    } else {
+        ScanError::ChainMismatch { expected, actual }
+    }
+}
+
+fn validate_lightd_info_inner(
+    params: NetworkParams,
+    server_chain_name: &str,
+    sapling_activation_height: u64,
+    consensus_branch_id: &str,
+    tip_height: u64,
+    allow_sapling_activation_mismatch: bool,
+    is_verify_endpoint: bool,
+) -> Result<LightdInfoValidation, ScanError> {
     params
         .regtest_activations
         .validate()
         .map_err(ScanError::InvalidRegtestActivations)?;
+    let allow_sapling_override = !is_verify_endpoint && allow_sapling_activation_mismatch;
     let expected = params.network;
     let normalized = server_chain_name.trim().to_ascii_lowercase();
     match expected {
         CliNetwork::Mainnet | CliNetwork::Testnet => {
-            validate_lightd_chain_name(expected, server_chain_name)?;
+            if validate_lightd_chain_name(expected, server_chain_name).is_err() {
+                return Err(chain_mismatch_err(
+                    is_verify_endpoint,
+                    expected.as_str(),
+                    sanitize_chain_name(server_chain_name),
+                ));
+            }
             let expected_sapling = expected_sapling_activation_height(expected);
             if let Some(expected_h) = expected_sapling
                 && sapling_activation_height != expected_h
             {
-                if !allow_sapling_activation_mismatch {
-                    return Err(ScanError::ChainMismatch {
-                        expected: expected.as_str(),
-                        actual: format!(
-                            "{} (sapling_activation_height={}, expected {}; pass --allow-sapling-activation-mismatch to override)",
+                if !allow_sapling_override {
+                    let hint = if is_verify_endpoint {
+                        "--allow-sapling-activation-mismatch applies to --endpoint only and does not override --verify-endpoint"
+                    } else {
+                        "pass --allow-sapling-activation-mismatch to override"
+                    };
+                    return Err(chain_mismatch_err(
+                        is_verify_endpoint,
+                        expected.as_str(),
+                        format!(
+                            "{} (sapling_activation_height={}, expected {}; {hint})",
                             sanitize_chain_name(server_chain_name),
                             sapling_activation_height,
                             expected_h
                         ),
-                    });
+                    ));
                 }
                 let warning = format!(
                     "warning: --allow-sapling-activation-mismatch is enabled on {} (chain_name='{}'); server reported sapling_activation_height={}, expected {}. Proceeding with override (recorded in SQLite and signed schema 1.2.0 audit reports; pre-1.2.0 reports do not record this override).",
@@ -1645,23 +1877,25 @@ pub fn validate_lightd_info_for_params(
                 || (matches!(normalized.as_str(), "test" | "testnet")
                     && sapling_activation_height < testnet_sapling);
             if !chain_ok {
-                return Err(ScanError::ChainMismatch {
-                    expected: expected.as_str(),
-                    actual: sanitize_chain_name(server_chain_name),
-                });
+                return Err(chain_mismatch_err(
+                    is_verify_endpoint,
+                    expected.as_str(),
+                    sanitize_chain_name(server_chain_name),
+                ));
             }
             let expected_sapling = u64::from(params.regtest_activations.sapling);
             if sapling_activation_height != expected_sapling {
-                return Err(ScanError::ChainMismatch {
-                    expected: expected.as_str(),
-                    actual: format!(
+                return Err(chain_mismatch_err(
+                    is_verify_endpoint,
+                    expected.as_str(),
+                    format!(
                         "{} (sapling_activation_height={}, expected {}; pass --regtest-sapling-activation-height {} to match the local node)",
                         sanitize_chain_name(server_chain_name),
                         sapling_activation_height,
                         expected_sapling,
                         sapling_activation_height
                     ),
-                });
+                ));
             }
             let trimmed_branch = consensus_branch_id.trim();
             if !trimmed_branch.is_empty() && tip_height >= 1 {
@@ -1669,27 +1903,30 @@ pub fn validate_lightd_info_for_params(
                     .strip_prefix("0x")
                     .or_else(|| trimmed_branch.strip_prefix("0X"))
                     .unwrap_or(trimmed_branch);
-                let parsed_id =
-                    u32::from_str_radix(hex_str, 16).map_err(|_| ScanError::ChainMismatch {
-                        expected: expected.as_str(),
-                        actual: format!(
+                let parsed_id = u32::from_str_radix(hex_str, 16).map_err(|_| {
+                    chain_mismatch_err(
+                        is_verify_endpoint,
+                        expected.as_str(),
+                        format!(
                             "{} (invalid consensus_branch_id '{}')",
                             sanitize_chain_name(server_chain_name),
                             sanitize_chain_name(trimmed_branch)
                         ),
-                    })?;
+                    )
+                })?;
                 if let Ok(tip_u32) = u32::try_from(tip_height) {
                     let expected_branch =
                         BranchId::for_height(&params, BlockHeight::from_u32(tip_u32));
                     let expected_id = u32::from(expected_branch);
                     if parsed_id != expected_id {
-                        return Err(ScanError::ChainMismatch {
-                            expected: expected.as_str(),
-                            actual: format!(
+                        return Err(chain_mismatch_err(
+                            is_verify_endpoint,
+                            expected.as_str(),
+                            format!(
                                 "{} (consensus_branch_id=0x{parsed_id:08x} at tip {tip_height}, expected 0x{expected_id:08x} [{expected_branch:?}]; adjust --regtest-sapling/canopy/nu5/nu6-3-activation-height flags to match your local node)",
                                 sanitize_chain_name(server_chain_name),
                             ),
-                        });
+                        ));
                     }
                 }
             }
@@ -1876,20 +2113,11 @@ pub async fn connect_and_validate_zaino_with_params(
     let (grpc_endpoint, uses_tls) = build_grpc_endpoint(endpoint)?;
 
     if !uses_tls {
-        match enforce_plaintext_http_policy(endpoint, network, allow_insecure_remote)? {
-            PlaintextHttpOutcome::AllowSilently => {}
-            PlaintextHttpOutcome::WarnPrivateLan => {
-                eprintln!(
-                    "warning: connecting over unencrypted http:// to a private/link-local LAN {} endpoint; plaintext http:// exposes transparent addresses and (with --fetch-memos) shielded txids to LAN eavesdroppers or MITM attackers -- prefer https:// (TLS) or an encrypted tunnel",
-                    network.as_str()
-                );
-            }
-            PlaintextHttpOutcome::WarnRemoteAllowed => {
-                eprintln!(
-                    "warning: --allow-insecure-remote is enabled; connecting over unencrypted http:// to a remote {} endpoint exposes transparent addresses, scan height ranges, and (with --fetch-memos) shielded txids and permits MITM omissions -- strongly prefer https:// (TLS)",
-                    network.as_str()
-                );
-            }
+        let outcome = enforce_plaintext_http_policy(endpoint, network, allow_insecure_remote)?;
+        if let Some(warning) =
+            format_plaintext_http_warning(EndpointRole::Primary, outcome, network)
+        {
+            eprintln!("{warning}");
         }
     }
 
@@ -2048,6 +2276,402 @@ async fn fetch_block_hash_hex(
     .map_err(|e| ScanError::GrpcFailed(format!("GetBlock({height}): {}", e.message())))?
     .into_inner();
     extract_compact_block_hash_hex(&block)
+}
+
+fn format_timeout_label(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn classify_verify_grpc_status(
+    rpc_name: &str,
+    height: Option<u64>,
+    verify_tip: Option<u64>,
+    status: tonic::Status,
+) -> ScanError {
+    let target = match height {
+        Some(h) => format!("{rpc_name}({h})"),
+        None => rpc_name.to_string(),
+    };
+    let msg = sanitize_decode_error_detail(&status.message());
+    match status.code() {
+        Code::Unavailable | Code::DeadlineExceeded => ScanError::VerifyEndpointUnreachable {
+            detail: format!("{target}: {} ({msg})", status.code()),
+        },
+        // In tonic 0.14, client-side `Request::set_timeout` expiration surfaces as
+        // `Code::Cancelled` with message "Timeout expired" (or a timeout source error).
+        Code::Cancelled
+            if status.message().eq_ignore_ascii_case("timeout expired")
+                || status.source().is_some() =>
+        {
+            ScanError::VerifyEndpointUnreachable {
+                detail: format!("{target}: timed out ({msg})"),
+            }
+        }
+        Code::Unknown if status.source().is_some() => ScanError::VerifyEndpointUnreachable {
+            detail: format!("{target}: transport error ({msg})"),
+        },
+        Code::NotFound => match (height, verify_tip) {
+            (Some(h), Some(tip)) => ScanError::VerifyEndpointProtocolError {
+                detail: format!(
+                    "{target}: server returned NOT_FOUND at height {h}, which is at or below its reported tip {tip} ({msg})"
+                ),
+            },
+            _ => ScanError::VerifyEndpointProtocolError {
+                detail: format!("{target}: server returned NOT_FOUND ({msg})"),
+            },
+        },
+        code => ScanError::VerifyEndpointProtocolError {
+            detail: format!("{target}: unexpected gRPC status {code} ({msg})"),
+        },
+    }
+}
+
+/// Validated connection handle to an independent second Zaino/Lightwalletd server used only
+/// for `GetLightdInfo` and anchored `GetBlock` hash cross-checks.
+pub struct VerifiedPeerConnection {
+    client: CompactTxStreamerClient<Channel>,
+    verify_tip_height: u64,
+    verify_rpcs: u64,
+}
+
+impl VerifiedPeerConnection {
+    pub fn verify_tip_height(&self) -> u64 {
+        self.verify_tip_height
+    }
+}
+
+/// Summary of a completed scan-time independent chain verification cross-check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndependentVerificationSummary {
+    pub checked_heights: Vec<u64>,
+    pub verify_tip_height: u64,
+    pub primary_rpcs: u64,
+    pub verify_rpcs: u64,
+}
+
+impl IndependentVerificationSummary {
+    /// Formats a conservative single-line stderr confirmation containing only checked heights
+    /// (never endpoint URLs).
+    pub fn format_stderr_line(&self) -> String {
+        let heights_csv = self
+            .checked_heights
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "independent chain verification passed: primary and verify endpoints agree on block hash(es) at height(s) [{heights_csv}]"
+        )
+    }
+}
+
+/// Connects to the independent `--verify-endpoint`, enforces the same URL and plaintext HTTP
+/// security rules, issues a single `GetLightdInfo` (60s timeout, no retries), validates
+/// `chain_name` and exact Sapling activation height (never extending the primary's
+/// `--allow-sapling-activation-mismatch`), and records the verify server tip height.
+pub async fn connect_and_validate_verify_endpoint(
+    verify_endpoint: &str,
+    params: NetworkParams,
+    allow_insecure_remote: bool,
+) -> Result<VerifiedPeerConnection, ScanError> {
+    connect_and_validate_verify_endpoint_with_timeouts(
+        verify_endpoint,
+        params,
+        allow_insecure_remote,
+        Duration::from_secs(GRPC_CONNECT_TIMEOUT_SECS),
+        Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS),
+    )
+    .await
+}
+
+async fn connect_and_validate_verify_endpoint_with_timeouts(
+    verify_endpoint: &str,
+    params: NetworkParams,
+    allow_insecure_remote: bool,
+    connect_timeout: Duration,
+    rpc_timeout: Duration,
+) -> Result<VerifiedPeerConnection, ScanError> {
+    let (grpc_endpoint, uses_tls) = build_verify_grpc_endpoint(verify_endpoint)?;
+    let grpc_endpoint = grpc_endpoint.connect_timeout(connect_timeout);
+
+    if !uses_tls {
+        let outcome =
+            enforce_plaintext_http_policy(verify_endpoint, params.network, allow_insecure_remote)?;
+        if let Some(warning) =
+            format_plaintext_http_warning(EndpointRole::Verify, outcome, params.network)
+        {
+            eprintln!("{warning}");
+        }
+    }
+
+    let channel = tokio::time::timeout(connect_timeout, grpc_endpoint.connect())
+        .await
+        .map_err(|_| ScanError::VerifyEndpointUnreachable {
+            detail: format!(
+                "connection timed out after {}",
+                format_timeout_label(connect_timeout)
+            ),
+        })?
+        .map_err(|e| ScanError::VerifyEndpointUnreachable {
+            detail: format!("connection failed: {}", sanitize_decode_error_detail(&e)),
+        })?;
+
+    let mut client = CompactTxStreamerClient::new(channel)
+        .max_decoding_message_size(GRPC_MAX_COMPACT_BLOCK_DECODING_SIZE);
+
+    let mut req = Request::new(Empty {});
+    req.set_timeout(rpc_timeout);
+    let info = tokio::time::timeout(rpc_timeout, client.get_lightd_info(req))
+        .await
+        .map_err(|_| ScanError::VerifyEndpointUnreachable {
+            detail: format!(
+                "GetLightdInfo timed out after {}",
+                format_timeout_label(rpc_timeout)
+            ),
+        })?
+        .map_err(|status| classify_verify_grpc_status("GetLightdInfo", None, None, status))?
+        .into_inner();
+
+    let _ = validate_lightd_info_inner(
+        params,
+        &info.chain_name,
+        info.sapling_activation_height,
+        &info.consensus_branch_id,
+        info.block_height,
+        false,
+        true,
+    )?;
+
+    if u32::try_from(info.block_height).is_err() {
+        return Err(ScanError::VerifyEndpointProtocolError {
+            detail: format!(
+                "GetLightdInfo reported block_height {} exceeding supported u32 range",
+                info.block_height
+            ),
+        });
+    }
+
+    Ok(VerifiedPeerConnection {
+        client,
+        verify_tip_height: info.block_height,
+        verify_rpcs: 1,
+    })
+}
+
+/// Computes the minimal sorted, deduplicated set of 1 to 3 anchored block heights to cross-check
+/// against the independent verify endpoint:
+/// - `start_height` (first block of the requested scan range),
+/// - `end_height` (last block / primary tip),
+/// - `latest_checkpoint_height` (latest stored block checkpoint for the network `<= end_height`).
+///
+/// Rationale: `CompactChunkStreamValidator` enforces continuous `prev_hash` linkage across every
+/// interior block of the primary scan (and `--verify-endpoint` cannot be combined with
+/// `--allow-missing-prev-hash`), so anchoring both range ends plus the checkpoint trusted by reorg
+/// logic binds the entire scanned range while minimizing height/timing metadata leaked to the
+/// second server.
+pub fn compute_independent_verification_heights(
+    start_height: u64,
+    end_height: u64,
+    latest_checkpoint_height: Option<u64>,
+) -> Result<Vec<u64>, ScanError> {
+    if start_height == 0 || u32::try_from(start_height).is_err() {
+        return Err(ScanError::InvalidStartHeight {
+            value: start_height,
+        });
+    }
+    if end_height == 0 || u32::try_from(end_height).is_err() {
+        return Err(ScanError::InvalidBlockHeight(end_height));
+    }
+    if start_height > end_height {
+        return Err(ScanError::StartHeightExceedsTip {
+            start_height,
+            tip_height: end_height,
+        });
+    }
+
+    let mut heights = BTreeSet::new();
+    heights.insert(start_height);
+    heights.insert(end_height);
+    if let Some(cp_height) = latest_checkpoint_height {
+        if cp_height == 0 || u32::try_from(cp_height).is_err() {
+            return Err(ScanError::InvalidBlockHeight(cp_height));
+        }
+        if cp_height <= end_height {
+            heights.insert(cp_height);
+        }
+    }
+    Ok(heights.into_iter().collect())
+}
+
+async fn fetch_verify_block_hash_hex(
+    client: &mut CompactTxStreamerClient<Channel>,
+    height: u64,
+    verify_tip: u64,
+    rpc_timeout: Duration,
+) -> Result<String, ScanError> {
+    let mut req = Request::new(BlockId {
+        height,
+        hash: Vec::new(),
+    });
+    req.set_timeout(rpc_timeout);
+    let block = tokio::time::timeout(rpc_timeout, client.get_block(req))
+        .await
+        .map_err(|_| ScanError::VerifyEndpointUnreachable {
+            detail: format!(
+                "GetBlock({height}) timed out after {}",
+                format_timeout_label(rpc_timeout)
+            ),
+        })?
+        .map_err(|status| {
+            classify_verify_grpc_status("GetBlock", Some(height), Some(verify_tip), status)
+        })?
+        .into_inner();
+
+    if block.height != height {
+        return Err(ScanError::VerifyEndpointProtocolError {
+            detail: format!(
+                "GetBlock({height}) returned unexpected block height {}",
+                block.height
+            ),
+        });
+    }
+    if !block.header.is_empty() && block.header().is_none() {
+        return Err(ScanError::VerifyEndpointProtocolError {
+            detail: format!("GetBlock({height}) returned malformed block header"),
+        });
+    }
+    let hash_hex = extract_compact_block_hash_hex(&block).map_err(|err| match err {
+        ScanError::MalformedBlockHash(_) => ScanError::VerifyEndpointProtocolError {
+            detail: format!("GetBlock({height}) returned malformed block hash"),
+        },
+        ScanError::BlockHashMismatch {
+            expected_hash,
+            actual_hash,
+            ..
+        } => ScanError::VerifyEndpointProtocolError {
+            detail: format!(
+                "GetBlock({height}) header hash '{expected_hash}' disagrees with hash field '{actual_hash}'"
+            ),
+        },
+        other => ScanError::VerifyEndpointProtocolError {
+            detail: format!(
+                "GetBlock({height}) returned invalid block data: {}",
+                sanitize_decode_error_detail(&other)
+            ),
+        },
+    })?;
+    if !is_lower_hex_64(&hash_hex) {
+        return Err(ScanError::VerifyEndpointProtocolError {
+            detail: format!("GetBlock({height}) returned non-canonical block hash format"),
+        });
+    }
+    Ok(hash_hex)
+}
+
+/// Cross-checks exact lowercase block hashes at `checked_heights` (1..=3 strictly ascending
+/// heights) between the primary client and the already-validated independent verify peer.
+///
+/// Fails closed without issuing any `GetBlock` request if any requested height exceeds the
+/// verify server's reported tip height (`VerifyEndpointTipBehind`). Total verify-endpoint RPCs
+/// across the session are strictly `1` (`GetLightdInfo`) plus at most `3` (`GetBlock`).
+pub async fn cross_check_anchored_block_hashes(
+    primary_client: &mut CompactTxStreamerClient<Channel>,
+    verify_peer: &mut VerifiedPeerConnection,
+    checked_heights: &[u64],
+) -> Result<IndependentVerificationSummary, ScanError> {
+    cross_check_anchored_block_hashes_with_timeout(
+        primary_client,
+        verify_peer,
+        checked_heights,
+        Duration::from_secs(GRPC_REQUEST_TIMEOUT_SECS),
+    )
+    .await
+}
+
+async fn cross_check_anchored_block_hashes_with_timeout(
+    primary_client: &mut CompactTxStreamerClient<Channel>,
+    verify_peer: &mut VerifiedPeerConnection,
+    checked_heights: &[u64],
+    rpc_timeout: Duration,
+) -> Result<IndependentVerificationSummary, ScanError> {
+    if checked_heights.is_empty() || checked_heights.len() > 3 {
+        return Err(ScanError::VerifyEndpointProtocolError {
+            detail: format!(
+                "internal error: expected 1..=3 anchored verification heights, got {}",
+                checked_heights.len()
+            ),
+        });
+    }
+    let mut prev: Option<u64> = None;
+    for &height in checked_heights {
+        if height == 0 || u32::try_from(height).is_err() {
+            return Err(ScanError::InvalidBlockHeight(height));
+        }
+        if let Some(p) = prev
+            && height <= p
+        {
+            return Err(ScanError::VerifyEndpointProtocolError {
+                detail: "internal error: anchored verification heights must be strictly ascending"
+                    .to_string(),
+            });
+        }
+        prev = Some(height);
+    }
+
+    if let Some(&highest) = checked_heights.last()
+        && highest > verify_peer.verify_tip_height
+    {
+        return Err(ScanError::VerifyEndpointTipBehind {
+            height: highest,
+            verify_tip: verify_peer.verify_tip_height,
+        });
+    }
+
+    let mut primary_rpcs = 0u64;
+    for &height in checked_heights {
+        let primary_hash = fetch_block_hash_hex(primary_client, height).await?;
+        primary_rpcs = primary_rpcs
+            .checked_add(1)
+            .ok_or(ScanError::AmountOverflow)?;
+
+        let verify_hash = fetch_verify_block_hash_hex(
+            &mut verify_peer.client,
+            height,
+            verify_peer.verify_tip_height,
+            rpc_timeout,
+        )
+        .await?;
+        verify_peer.verify_rpcs = verify_peer
+            .verify_rpcs
+            .checked_add(1)
+            .ok_or(ScanError::AmountOverflow)?;
+
+        if primary_hash != verify_hash {
+            return Err(ScanError::IndependentChainMismatch {
+                height,
+                primary_hash,
+                verify_hash,
+            });
+        }
+    }
+
+    Ok(IndependentVerificationSummary {
+        checked_heights: checked_heights.to_vec(),
+        verify_tip_height: verify_peer.verify_tip_height,
+        primary_rpcs,
+        verify_rpcs: verify_peer.verify_rpcs,
+    })
 }
 
 fn is_transient_grpc_code(code: Code) -> bool {
@@ -11429,5 +12053,1044 @@ mod tests {
             crate::store::SaplingActivationOverrideRecord::NOT_USED
         );
         s2.abort();
+    }
+
+    #[derive(Clone)]
+    struct MockVerifyStreamer {
+        chain_name: Arc<std::sync::Mutex<String>>,
+        sapling_activation_height: Arc<AtomicU64>,
+        tip_height: Arc<AtomicU64>,
+        fork_from_height: Arc<AtomicU64>,
+        lightd_info_delay_ms: Arc<AtomicU64>,
+        get_block_delay_ms: Arc<AtomicU64>,
+        lightd_info_status: Arc<std::sync::Mutex<Option<Status>>>,
+        get_block_status: Arc<std::sync::Mutex<Option<Status>>>,
+        malformed_hash_at_height: Arc<AtomicU64>,
+        wrong_response_height_at: Arc<AtomicU64>,
+        get_lightd_info_calls: Arc<AtomicU64>,
+        get_latest_block_calls: Arc<AtomicU64>,
+        get_block_heights: Arc<std::sync::Mutex<Vec<u64>>>,
+        get_block_range_calls: Arc<AtomicU64>,
+        taddr_calls: Arc<AtomicU64>,
+        get_tx_calls: Arc<AtomicU64>,
+    }
+
+    impl MockVerifyStreamer {
+        fn new(chain_name: &str, sapling_activation_height: u64, tip_height: u64) -> Self {
+            Self {
+                chain_name: Arc::new(std::sync::Mutex::new(chain_name.to_string())),
+                sapling_activation_height: Arc::new(AtomicU64::new(sapling_activation_height)),
+                tip_height: Arc::new(AtomicU64::new(tip_height)),
+                fork_from_height: Arc::new(AtomicU64::new(u64::MAX)),
+                lightd_info_delay_ms: Arc::new(AtomicU64::new(0)),
+                get_block_delay_ms: Arc::new(AtomicU64::new(0)),
+                lightd_info_status: Arc::new(std::sync::Mutex::new(None)),
+                get_block_status: Arc::new(std::sync::Mutex::new(None)),
+                malformed_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
+                wrong_response_height_at: Arc::new(AtomicU64::new(u64::MAX)),
+                get_lightd_info_calls: Arc::new(AtomicU64::new(0)),
+                get_latest_block_calls: Arc::new(AtomicU64::new(0)),
+                get_block_heights: Arc::new(std::sync::Mutex::new(Vec::new())),
+                get_block_range_calls: Arc::new(AtomicU64::new(0)),
+                taddr_calls: Arc::new(AtomicU64::new(0)),
+                get_tx_calls: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn block_hash_for_height(&self, height: u64) -> Vec<u8> {
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&height.to_le_bytes());
+            if height >= self.fork_from_height.load(Ordering::Relaxed) {
+                hash[31] = 0xFF;
+            }
+            hash.to_vec()
+        }
+
+        fn recorded_get_block_heights(&self) -> Vec<u64> {
+            self.get_block_heights.lock().expect("lock").clone()
+        }
+
+        fn total_rpcs(&self) -> u64 {
+            self.get_lightd_info_calls.load(Ordering::Relaxed)
+                + self.get_latest_block_calls.load(Ordering::Relaxed)
+                + (self.recorded_get_block_heights().len() as u64)
+                + self.get_block_range_calls.load(Ordering::Relaxed)
+                + self.taddr_calls.load(Ordering::Relaxed)
+                + self.get_tx_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl NamedService for MockVerifyStreamer {
+        const NAME: &'static str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
+    }
+
+    struct VerifyLightdInfoSvc(MockVerifyStreamer);
+    impl UnaryService<Empty> for VerifyLightdInfoSvc {
+        type Response = LightdInfo;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
+        fn call(&mut self, _req: Request<Empty>) -> Self::Future {
+            let state = self.0.clone();
+            Box::pin(async move {
+                state.get_lightd_info_calls.fetch_add(1, Ordering::Relaxed);
+                let delay = state.lightd_info_delay_ms.load(Ordering::Relaxed);
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                if let Some(status) = state.lightd_info_status.lock().expect("lock").clone() {
+                    return Err(status);
+                }
+                let chain_name = state.chain_name.lock().expect("lock").clone();
+                Ok(Response::new(LightdInfo {
+                    chain_name,
+                    sapling_activation_height: state
+                        .sapling_activation_height
+                        .load(Ordering::Relaxed),
+                    block_height: state.tip_height.load(Ordering::Relaxed),
+                    ..Default::default()
+                }))
+            })
+        }
+    }
+
+    struct VerifyGetBlockSvc(MockVerifyStreamer);
+    impl UnaryService<BlockId> for VerifyGetBlockSvc {
+        type Response = CompactBlock;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
+        fn call(&mut self, req: Request<BlockId>) -> Self::Future {
+            let state = self.0.clone();
+            let height = req.into_inner().height;
+            Box::pin(async move {
+                state.get_block_heights.lock().expect("lock").push(height);
+                let delay = state.get_block_delay_ms.load(Ordering::Relaxed);
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                if let Some(status) = state.get_block_status.lock().expect("lock").clone() {
+                    return Err(status);
+                }
+                let hash = if height == state.malformed_hash_at_height.load(Ordering::Relaxed) {
+                    vec![0xAB; 16]
+                } else {
+                    state.block_hash_for_height(height)
+                };
+                let resp_height =
+                    if height == state.wrong_response_height_at.load(Ordering::Relaxed) {
+                        height.saturating_add(1)
+                    } else {
+                        height
+                    };
+                Ok(Response::new(CompactBlock {
+                    height: resp_height,
+                    hash,
+                    prev_hash: if height > 0 {
+                        state.block_hash_for_height(height - 1)
+                    } else {
+                        vec![0u8; 32]
+                    },
+                    ..Default::default()
+                }))
+            })
+        }
+    }
+
+    impl Service<http::Request<TonicBody>> for MockVerifyStreamer {
+        type Response = http::Response<TonicBody>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+            let state = self.clone();
+            match req.uri().path() {
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo" => Box::pin(async move {
+                    let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(VerifyLightdInfoSvc(state), req).await)
+                }),
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock" => Box::pin(async move {
+                    state.get_latest_block_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(Status::unimplemented("GetLatestBlock must not be called").into_http())
+                }),
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock" => Box::pin(async move {
+                    let mut grpc = Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(VerifyGetBlockSvc(state), req).await)
+                }),
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange" => Box::pin(async move {
+                    state.get_block_range_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(Status::unimplemented("GetBlockRange must not be called").into_http())
+                }),
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTransactions"
+                | "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTxids" => {
+                    Box::pin(async move {
+                        state.taddr_calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(Status::unimplemented("taddr RPC must not be called").into_http())
+                    })
+                }
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction" => Box::pin(async move {
+                    state.get_tx_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(Status::unimplemented("GetTransaction must not be called").into_http())
+                }),
+                _ => Box::pin(async move {
+                    Ok(Status::unimplemented("unimplemented verify mock RPC").into_http())
+                }),
+            }
+        }
+    }
+
+    async fn spawn_verify_mock(state: MockVerifyStreamer) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind verify mock port");
+        let addr = listener.local_addr().expect("verify mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn spawn_primary_mock_state(
+        state: MockStreamerState,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind primary mock port");
+        let addr = listener.local_addr().expect("primary mock local addr");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(state)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn snapshot_store_state(
+        store: &AuditStore,
+        network: &str,
+    ) -> (
+        usize,
+        usize,
+        Option<(u64, String)>,
+        crate::store::NetworkState,
+    ) {
+        (
+            store.scan_run_count().expect("scan_run_count"),
+            store.donation_count().expect("donation_count"),
+            store
+                .latest_block_checkpoint_at_or_below(network, u64::from(u32::MAX))
+                .expect("latest cp"),
+            store.get_network_state(network).expect("network state"),
+        )
+    }
+
+    fn hash_hex_for_height(height: u64, forked: bool) -> String {
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&height.to_le_bytes());
+        if forked {
+            raw[31] = 0xFF;
+        }
+        raw.reverse();
+        hex::encode(raw)
+    }
+
+    #[test]
+    fn issue3_verify_endpoint_rejects_same_as_primary_after_normalization() {
+        let identical_pairs = [
+            (
+                "https://zec.rocks:443",
+                "HTTPS://ZEC.ROCKS/",
+                CliNetwork::Mainnet,
+            ),
+            (
+                "https://zec.rocks",
+                "https://zec.rocks:443/",
+                CliNetwork::Mainnet,
+            ),
+            (
+                "http://example.invalid:80/rpc",
+                "HTTP://EXAMPLE.INVALID/rpc/",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://127.0.0.1:28137",
+                "http://localhost:28137/",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://127.0.0.1:28137",
+                "http://[::1]:28137",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://localhost:28137",
+                "http://[0:0:0:0:0:0:0:1]:28137",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://127.0.0.2:28137",
+                "http://127.0.0.1:28137",
+                CliNetwork::Regtest,
+            ),
+        ];
+
+        for (primary, verify, net) in identical_pairs {
+            let err = super::preflight_verify_endpoint(primary, verify, net, false, false)
+                .expect_err(&format!(
+                    "expected same-endpoint rejection for ({primary}, {verify})"
+                ));
+            assert!(
+                matches!(err, ScanError::VerifyEndpointSameAsPrimary),
+                "unexpected error for ({primary}, {verify}): {err}"
+            );
+            assert!(
+                err.to_string().contains("independent"),
+                "error should tell user verify endpoint must be independent: {err}"
+            );
+        }
+
+        // Distinct ports on loopback and distinct hosts are accepted.
+        super::preflight_verify_endpoint(
+            "http://127.0.0.1:28137",
+            "http://127.0.0.1:28138",
+            CliNetwork::Regtest,
+            false,
+            false,
+        )
+        .expect("different loopback ports must be accepted");
+
+        super::preflight_verify_endpoint(
+            "https://node-a.example:443",
+            "https://node-b.example:443",
+            CliNetwork::Mainnet,
+            false,
+            false,
+        )
+        .expect("different hostnames must be accepted");
+    }
+
+    #[test]
+    fn issue3_verify_endpoint_security_parity_and_sanitized_errors() {
+        let secret = "SUP3R_S3CR3T_V3R1FY_T0K3N";
+        let invalid_verify_urls = [
+            format!("https://verify.example:443/?token={secret}"),
+            format!("https://verify.example:443/#{secret}"),
+            format!("https://user:{secret}@verify.example:443"),
+            "ftp://verify.example:21".to_string(),
+            "https://".to_string(),
+        ];
+        for bad_url in invalid_verify_urls {
+            let err = super::preflight_verify_endpoint(
+                "https://primary.example:443",
+                &bad_url,
+                CliNetwork::Mainnet,
+                false,
+                false,
+            )
+            .expect_err(&format!("expected rejection for {bad_url}"));
+            assert!(
+                matches!(err, ScanError::InvalidEndpoint(_)),
+                "unexpected error for {bad_url}: {err}"
+            );
+            assert!(
+                !err.to_string().contains(secret),
+                "error leaked secret substring: {err}"
+            );
+        }
+
+        // Remote plaintext http verify endpoint rejected without --allow-insecure-remote on mainnet & testnet.
+        for net in [CliNetwork::Mainnet, CliNetwork::Testnet] {
+            let err = super::preflight_verify_endpoint(
+                "https://primary.example:443",
+                "http://198.51.100.2:9067",
+                net,
+                false,
+                false,
+            )
+            .expect_err("remote plaintext verify endpoint must be rejected");
+            assert!(
+                matches!(err, ScanError::InsecureRemoteEndpoint { .. }),
+                "expected InsecureRemoteEndpoint, got: {err}"
+            );
+
+            // With --allow-insecure-remote, preflight passes and warning names verify side.
+            super::preflight_verify_endpoint(
+                "https://primary.example:443",
+                "http://198.51.100.2:9067",
+                net,
+                true,
+                false,
+            )
+            .expect("remote plaintext verify endpoint allowed with override");
+        }
+
+        let primary_remote_warn = super::format_plaintext_http_warning(
+            super::EndpointRole::Primary,
+            PlaintextHttpOutcome::WarnRemoteAllowed,
+            CliNetwork::Mainnet,
+        )
+        .expect("primary remote warning");
+        let verify_remote_warn = super::format_plaintext_http_warning(
+            super::EndpointRole::Verify,
+            PlaintextHttpOutcome::WarnRemoteAllowed,
+            CliNetwork::Mainnet,
+        )
+        .expect("verify remote warning");
+        assert!(primary_remote_warn.contains("primary endpoint"));
+        assert!(verify_remote_warn.contains("verify (--verify-endpoint)"));
+        assert_ne!(primary_remote_warn, verify_remote_warn);
+
+        let primary_lan_warn = super::format_plaintext_http_warning(
+            super::EndpointRole::Primary,
+            PlaintextHttpOutcome::WarnPrivateLan,
+            CliNetwork::Testnet,
+        )
+        .expect("primary LAN warning");
+        let verify_lan_warn = super::format_plaintext_http_warning(
+            super::EndpointRole::Verify,
+            PlaintextHttpOutcome::WarnPrivateLan,
+            CliNetwork::Testnet,
+        )
+        .expect("verify LAN warning");
+        assert!(primary_lan_warn.contains("primary endpoint"));
+        assert!(verify_lan_warn.contains("verify (--verify-endpoint)"));
+    }
+
+    #[test]
+    fn issue3_verify_endpoint_rejects_allow_missing_prev_hash_before_connecting() {
+        let err = super::preflight_verify_endpoint(
+            "http://127.0.0.1:28137",
+            "http://127.0.0.1:28138",
+            CliNetwork::Regtest,
+            false,
+            true,
+        )
+        .expect_err("combining --verify-endpoint with --allow-missing-prev-hash must fail");
+        assert!(
+            matches!(
+                err,
+                ScanError::VerifyEndpointIncompatibleWithMissingPrevHash
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue3_verify_endpoint_wrong_chain_fails_before_get_block() {
+        let verify_state = MockVerifyStreamer::new("main", 419_200, 100);
+        let (verify_ep, handle) = spawn_verify_mock(verify_state.clone()).await;
+
+        let err = super::connect_and_validate_verify_endpoint(
+            &verify_ep,
+            crate::network::NetworkParams::default_for(CliNetwork::Testnet),
+            false,
+        )
+        .await
+        .err()
+        .expect("wrong chain_name on verify endpoint must fail");
+        assert!(
+            matches!(
+                err,
+                ScanError::VerifyEndpointChainMismatch { expected: "testnet", ref actual } if actual == "main"
+            ),
+            "unexpected error: {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("verify endpoint"),
+            "must name verify side: {msg}"
+        );
+        assert_eq!(
+            verify_state.get_lightd_info_calls.load(Ordering::Relaxed),
+            1
+        );
+        assert!(verify_state.recorded_get_block_heights().is_empty());
+        assert_eq!(verify_state.total_rpcs(), 1);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_verify_endpoint_sapling_activation_mismatch_ignores_primary_override() {
+        // Primary succeeds with allow_sapling_activation_mismatch = true.
+        let mut primary_mock = ScriptedTaddrMock::new(100);
+        primary_mock.chain_name_override = Some("test");
+        primary_mock.sapling_activation_height_override = Some(123);
+        let (primary_ep, h_primary) = spawn_scripted_mock(primary_mock).await;
+        let (_primary_client, _tip, _rpcs, ov) = super::connect_and_validate_zaino_with_options(
+            &primary_ep,
+            CliNetwork::Testnet,
+            1,
+            false,
+            true,
+        )
+        .await
+        .expect("primary accepts override");
+        assert!(ov.used);
+
+        // Verify endpoint with non-canonical Sapling activation MUST still fail closed.
+        let verify_state = MockVerifyStreamer::new("test", 123, 100);
+        let (verify_ep, h_verify) = spawn_verify_mock(verify_state.clone()).await;
+        let err = super::connect_and_validate_verify_endpoint(
+            &verify_ep,
+            crate::network::NetworkParams::default_for(CliNetwork::Testnet),
+            false,
+        )
+        .await
+        .err()
+        .expect("verify endpoint must reject Sapling activation mismatch");
+        assert!(
+            matches!(
+                err,
+                ScanError::VerifyEndpointChainMismatch {
+                    expected: "testnet",
+                    ..
+                }
+            ),
+            "unexpected error: {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("applies to --endpoint only"),
+            "error must clarify override does not apply to verify endpoint: {msg}"
+        );
+        assert!(
+            !msg.contains("pass --allow-sapling-activation-mismatch to override"),
+            "error must not suggest passing override for verify endpoint: {msg}"
+        );
+        assert_eq!(
+            verify_state.get_lightd_info_calls.load(Ordering::Relaxed),
+            1
+        );
+        assert!(verify_state.recorded_get_block_heights().is_empty());
+
+        h_primary.abort();
+        h_verify.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_independent_chain_verification_anchored_heights_and_rpc_budget() {
+        // Pure height calculation & deduplication checks.
+        assert_eq!(
+            super::compute_independent_verification_heights(1, 100, None).expect("fresh"),
+            vec![1, 100]
+        );
+        assert_eq!(
+            super::compute_independent_verification_heights(51, 100, Some(50)).expect("inc"),
+            vec![50, 51, 100]
+        );
+        assert_eq!(
+            super::compute_independent_verification_heights(50, 100, Some(50)).expect("dedup cp"),
+            vec![50, 100]
+        );
+        assert_eq!(
+            super::compute_independent_verification_heights(100, 100, Some(100))
+                .expect("dedup all"),
+            vec![100]
+        );
+        // Checkpoint above end_height is excluded.
+        assert_eq!(
+            super::compute_independent_verification_heights(10, 50, Some(99))
+                .expect("cp above end"),
+            vec![10, 50]
+        );
+
+        let primary_state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            ..Default::default()
+        };
+        let (primary_ep, h_primary) = spawn_primary_mock_state(primary_state).await;
+        let verify_state = MockVerifyStreamer::new("regtest", 1, 100);
+        let (verify_ep, h_verify) = spawn_verify_mock(verify_state.clone()).await;
+
+        let (mut primary_client, tip, init_rpcs) =
+            connect_and_validate_zaino(&primary_ep, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect primary");
+        assert_eq!(tip, 100);
+
+        // 1. Fresh scan (start=1, end=100, no checkpoint) -> 1 GetLightdInfo + 2 GetBlock.
+        let mut peer1 = super::connect_and_validate_verify_endpoint(
+            &verify_ep,
+            crate::network::NetworkParams::default_for(CliNetwork::Regtest),
+            false,
+        )
+        .await
+        .expect("connect verify");
+        let heights1 =
+            super::compute_independent_verification_heights(1, 100, None).expect("heights1");
+        let summary1 =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer1, &heights1)
+                .await
+                .expect("matching hashes pass");
+        assert_eq!(summary1.checked_heights, vec![1, 100]);
+        assert_eq!(summary1.verify_rpcs, 3);
+        assert_eq!(
+            verify_state.get_lightd_info_calls.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(verify_state.recorded_get_block_heights(), vec![1, 100]);
+        assert_eq!(
+            verify_state.get_latest_block_calls.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            verify_state.get_block_range_calls.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(verify_state.taddr_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(verify_state.get_tx_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(verify_state.total_rpcs(), 3);
+
+        let stderr_line = summary1.format_stderr_line();
+        assert!(stderr_line.contains("[1, 100]"));
+        assert!(
+            !stderr_line.contains(&verify_ep) && !stderr_line.contains(&primary_ep),
+            "stderr summary must not echo endpoint URLs: {stderr_line}"
+        );
+
+        // Proceed with the actual scan after verification succeeds.
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode uivk");
+        let mut store = AuditStore::open_in_memory().expect("open store");
+        let _out = scan_zaino(
+            &mut store,
+            &mut primary_client,
+            &uivk,
+            CliNetwork::Regtest,
+            &primary_ep,
+            1,
+            100,
+            100,
+            DEFAULT_TRANSPARENT_GAP_LIMIT,
+            10,
+            DEFAULT_SCAN_CHUNK_SIZE,
+            false,
+            false,
+            init_rpcs + summary1.primary_rpcs,
+        )
+        .await
+        .expect("scan succeeds after independent verification");
+
+        // 2. Incremental check with checkpoint at 50 (start=51, end=100) -> 1 GetLightdInfo + 3 GetBlock.
+        let verify_state2 = MockVerifyStreamer::new("regtest", 1, 100);
+        let (verify_ep2, h_verify2) = spawn_verify_mock(verify_state2.clone()).await;
+        let mut peer2 = super::connect_and_validate_verify_endpoint(
+            &verify_ep2,
+            crate::network::NetworkParams::default_for(CliNetwork::Regtest),
+            false,
+        )
+        .await
+        .expect("connect verify2");
+        let heights2 =
+            super::compute_independent_verification_heights(51, 100, Some(50)).expect("heights2");
+        let summary2 =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer2, &heights2)
+                .await
+                .expect("incremental matching hashes pass");
+        assert_eq!(summary2.checked_heights, vec![50, 51, 100]);
+        assert_eq!(summary2.verify_rpcs, 4);
+        assert_eq!(
+            verify_state2.recorded_get_block_heights(),
+            vec![50, 51, 100]
+        );
+        assert_eq!(verify_state2.total_rpcs(), 4);
+
+        // 3. When verify is absent, running scan_zaino makes zero RPCs to an idle verify server.
+        let idle_verify = MockVerifyStreamer::new("regtest", 1, 100);
+        let (_idle_ep, h_idle) = spawn_verify_mock(idle_verify.clone()).await;
+        let _out_no_verify = scan_zaino(
+            &mut store,
+            &mut primary_client,
+            &uivk,
+            CliNetwork::Regtest,
+            &primary_ep,
+            1,
+            100,
+            100,
+            DEFAULT_TRANSPARENT_GAP_LIMIT,
+            10,
+            DEFAULT_SCAN_CHUNK_SIZE,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("scan without verify endpoint succeeds");
+        assert_eq!(idle_verify.total_rpcs(), 0);
+
+        h_primary.abort();
+        h_verify.abort();
+        h_verify2.abort();
+        h_idle.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_independent_chain_mismatch_fails_closed_without_db_writes() {
+        let mut store = AuditStore::open_in_memory().expect("open store");
+        store
+            .record_scan_run_with_recovery_state(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                50,
+                &hash_hex_for_height(50, false),
+                20,
+                &[],
+                &[(50, hash_hex_for_height(50, false))],
+                None,
+                None,
+            )
+            .expect("seed prior run");
+        let before = snapshot_store_state(&store, "regtest");
+
+        let primary_state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            ..Default::default()
+        };
+        let (primary_ep, h_primary) = spawn_primary_mock_state(primary_state).await;
+        let verify_state = MockVerifyStreamer::new("regtest", 1, 100);
+        verify_state.fork_from_height.store(100, Ordering::Relaxed);
+        let (verify_ep, h_verify) = spawn_verify_mock(verify_state).await;
+
+        let (mut primary_client, _tip, _rpcs) =
+            connect_and_validate_zaino(&primary_ep, CliNetwork::Regtest, 51, false)
+                .await
+                .expect("connect primary");
+        let mut peer = super::connect_and_validate_verify_endpoint(
+            &verify_ep,
+            crate::network::NetworkParams::default_for(CliNetwork::Regtest),
+            false,
+        )
+        .await
+        .expect("connect verify");
+        let cp = store
+            .latest_block_checkpoint_at_or_below("regtest", 100)
+            .expect("read cp")
+            .map(|(h, _)| h);
+        let heights =
+            super::compute_independent_verification_heights(51, 100, cp).expect("heights");
+        let err =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer, &heights)
+                .await
+                .expect_err("hash mismatch must fail closed");
+        assert!(
+            matches!(
+                err,
+                ScanError::IndependentChainMismatch { height: 100, ref primary_hash, ref verify_hash }
+                if primary_hash == &hash_hex_for_height(100, false)
+                    && verify_hash == &hash_hex_for_height(100, true)
+            ),
+            "unexpected error: {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("disagree"), "must state disagreement: {msg}");
+        assert!(
+            msg.contains("aborted before writing"),
+            "must state abort: {msg}"
+        );
+        assert_eq!(snapshot_store_state(&store, "regtest"), before);
+
+        h_primary.abort();
+        h_verify.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_verify_endpoint_tip_behind_fails_without_get_block_or_db_writes() {
+        let store = AuditStore::open_in_memory().expect("open store");
+        let before = snapshot_store_state(&store, "regtest");
+
+        let primary_state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            ..Default::default()
+        };
+        let (primary_ep, h_primary) = spawn_primary_mock_state(primary_state).await;
+        let verify_state = MockVerifyStreamer::new("regtest", 1, 98);
+        let (verify_ep, h_verify) = spawn_verify_mock(verify_state.clone()).await;
+
+        let (mut primary_client, _tip, _rpcs) =
+            connect_and_validate_zaino(&primary_ep, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect primary");
+        let mut peer = super::connect_and_validate_verify_endpoint(
+            &verify_ep,
+            crate::network::NetworkParams::default_for(CliNetwork::Regtest),
+            false,
+        )
+        .await
+        .expect("connect verify");
+        let heights =
+            super::compute_independent_verification_heights(1, 100, None).expect("heights");
+        let err =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer, &heights)
+                .await
+                .expect_err("tip behind must fail closed");
+        assert!(
+            matches!(
+                err,
+                ScanError::VerifyEndpointTipBehind {
+                    height: 100,
+                    verify_tip: 98
+                }
+            ),
+            "unexpected error: {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("has not reached"),
+            "must explain tip behind: {msg}"
+        );
+        assert!(
+            msg.contains("wait"),
+            "must give wait-and-rerun remedy: {msg}"
+        );
+        assert!(
+            !msg.contains("disagree") && !msg.contains("mismatch"),
+            "tip-behind must not read like a chain disagreement: {msg}"
+        );
+        assert!(
+            verify_state.recorded_get_block_heights().is_empty(),
+            "must NOT issue any GetBlock when verify tip is behind"
+        );
+        assert_eq!(snapshot_store_state(&store, "regtest"), before);
+
+        h_primary.abort();
+        h_verify.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_verify_endpoint_unreachable_connect_refused_timeout_and_unavailable() {
+        let store = AuditStore::open_in_memory().expect("open store");
+        let before = snapshot_store_state(&store, "regtest");
+        let regtest_params = crate::network::NetworkParams::default_for(CliNetwork::Regtest);
+
+        // 1. Connection refused (bind then drop listener).
+        let dead_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind temp port");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+        let err_refused = super::connect_and_validate_verify_endpoint_with_timeouts(
+            &format!("http://{dead_addr}"),
+            regtest_params,
+            false,
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .err()
+        .expect("connection refused must fail");
+        assert!(
+            matches!(err_refused, ScanError::VerifyEndpointUnreachable { .. }),
+            "unexpected error: {err_refused}"
+        );
+        assert!(err_refused.to_string().contains("wait"));
+
+        // 2. GetLightdInfo timeout.
+        let slow_info = MockVerifyStreamer::new("regtest", 1, 100);
+        slow_info.lightd_info_delay_ms.store(300, Ordering::Relaxed);
+        let (ep_slow_info, h_slow_info) = spawn_verify_mock(slow_info).await;
+        let err_info_timeout = super::connect_and_validate_verify_endpoint_with_timeouts(
+            &ep_slow_info,
+            regtest_params,
+            false,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .err()
+        .expect("GetLightdInfo timeout must fail");
+        assert!(
+            matches!(
+                err_info_timeout,
+                ScanError::VerifyEndpointUnreachable { .. }
+            ),
+            "unexpected error: {err_info_timeout}"
+        );
+        h_slow_info.abort();
+
+        // 3. GetLightdInfo UNAVAILABLE.
+        let unavail_info = MockVerifyStreamer::new("regtest", 1, 100);
+        *unavail_info.lightd_info_status.lock().expect("lock") =
+            Some(Status::unavailable("temporarily down"));
+        let (ep_unavail, h_unavail) = spawn_verify_mock(unavail_info).await;
+        let err_unavail =
+            super::connect_and_validate_verify_endpoint(&ep_unavail, regtest_params, false)
+                .await
+                .err()
+                .expect("UNAVAILABLE must fail");
+        assert!(
+            matches!(err_unavail, ScanError::VerifyEndpointUnreachable { .. }),
+            "unexpected error: {err_unavail}"
+        );
+        h_unavail.abort();
+
+        // 4. GetBlock timeout.
+        let primary_state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            ..Default::default()
+        };
+        let (primary_ep, h_primary) = spawn_primary_mock_state(primary_state).await;
+        let (mut primary_client, _tip, _rpcs) =
+            connect_and_validate_zaino(&primary_ep, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect primary");
+
+        let slow_block = MockVerifyStreamer::new("regtest", 1, 100);
+        slow_block.get_block_delay_ms.store(300, Ordering::Relaxed);
+        let (ep_slow_block, h_slow_block) = spawn_verify_mock(slow_block).await;
+        let mut peer =
+            super::connect_and_validate_verify_endpoint(&ep_slow_block, regtest_params, false)
+                .await
+                .expect("connect slow_block");
+        let err_block_timeout = super::cross_check_anchored_block_hashes_with_timeout(
+            &mut primary_client,
+            &mut peer,
+            &[1, 100],
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("GetBlock timeout must fail");
+        assert!(
+            matches!(
+                err_block_timeout,
+                ScanError::VerifyEndpointUnreachable { .. }
+            ),
+            "unexpected error: {err_block_timeout}"
+        );
+
+        assert_eq!(snapshot_store_state(&store, "regtest"), before);
+        h_primary.abort();
+        h_slow_block.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_verify_endpoint_protocol_errors_fail_closed() {
+        let store = AuditStore::open_in_memory().expect("open store");
+        let before = snapshot_store_state(&store, "regtest");
+        let regtest_params = crate::network::NetworkParams::default_for(CliNetwork::Regtest);
+
+        let primary_state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            ..Default::default()
+        };
+        let (primary_ep, h_primary) = spawn_primary_mock_state(primary_state).await;
+        let (mut primary_client, _tip, _rpcs) =
+            connect_and_validate_zaino(&primary_ep, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect primary");
+
+        // 1. NOT_FOUND at height <= reported verify tip MUST be VerifyEndpointProtocolError, NOT VerifyEndpointTipBehind.
+        let not_found_state = MockVerifyStreamer::new("regtest", 1, 100);
+        *not_found_state.get_block_status.lock().expect("lock") =
+            Some(Status::not_found("missing block below tip"));
+        let (ep_nf, h_nf) = spawn_verify_mock(not_found_state).await;
+        let mut peer_nf =
+            super::connect_and_validate_verify_endpoint(&ep_nf, regtest_params, false)
+                .await
+                .expect("connect not_found");
+        let err_nf =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer_nf, &[1, 100])
+                .await
+                .expect_err("NOT_FOUND below tip must fail");
+        assert!(
+            matches!(err_nf, ScanError::VerifyEndpointProtocolError { .. }),
+            "NOT_FOUND below tip must be protocol error, got: {err_nf}"
+        );
+        assert!(err_nf.to_string().contains("NOT_FOUND"));
+        h_nf.abort();
+
+        // 2. Malformed 16-byte hash.
+        let bad_hash_state = MockVerifyStreamer::new("regtest", 1, 100);
+        bad_hash_state
+            .malformed_hash_at_height
+            .store(1, Ordering::Relaxed);
+        let (ep_bh, h_bh) = spawn_verify_mock(bad_hash_state).await;
+        let mut peer_bh =
+            super::connect_and_validate_verify_endpoint(&ep_bh, regtest_params, false)
+                .await
+                .expect("connect bad_hash");
+        let err_bh =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer_bh, &[1, 100])
+                .await
+                .expect_err("malformed hash must fail");
+        assert!(
+            matches!(err_bh, ScanError::VerifyEndpointProtocolError { .. }),
+            "unexpected error: {err_bh}"
+        );
+        h_bh.abort();
+
+        // 3. Unexpected status (INTERNAL).
+        let internal_state = MockVerifyStreamer::new("regtest", 1, 100);
+        *internal_state.get_block_status.lock().expect("lock") =
+            Some(Status::internal("unexpected server fault"));
+        let (ep_int, h_int) = spawn_verify_mock(internal_state).await;
+        let mut peer_int =
+            super::connect_and_validate_verify_endpoint(&ep_int, regtest_params, false)
+                .await
+                .expect("connect internal");
+        let err_int =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer_int, &[1, 100])
+                .await
+                .expect_err("INTERNAL must fail");
+        assert!(
+            matches!(err_int, ScanError::VerifyEndpointProtocolError { .. }),
+            "unexpected error: {err_int}"
+        );
+        h_int.abort();
+
+        // 4. Response block.height != requested height.
+        let wrong_h_state = MockVerifyStreamer::new("regtest", 1, 100);
+        wrong_h_state
+            .wrong_response_height_at
+            .store(100, Ordering::Relaxed);
+        let (ep_wh, h_wh) = spawn_verify_mock(wrong_h_state).await;
+        let mut peer_wh =
+            super::connect_and_validate_verify_endpoint(&ep_wh, regtest_params, false)
+                .await
+                .expect("connect wrong_h");
+        let err_wh =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer_wh, &[1, 100])
+                .await
+                .expect_err("wrong block height must fail");
+        assert!(
+            matches!(err_wh, ScanError::VerifyEndpointProtocolError { .. }),
+            "unexpected error: {err_wh}"
+        );
+        h_wh.abort();
+
+        // 5. All three named failure classes + protocol error have visibly distinct messages.
+        let msg_mismatch = ScanError::IndependentChainMismatch {
+            height: 100,
+            primary_hash: "aa".repeat(32),
+            verify_hash: "bb".repeat(32),
+        }
+        .to_string();
+        let msg_behind = ScanError::VerifyEndpointTipBehind {
+            height: 100,
+            verify_tip: 98,
+        }
+        .to_string();
+        let msg_unreach = ScanError::VerifyEndpointUnreachable {
+            detail: "connection refused".to_string(),
+        }
+        .to_string();
+        let msg_proto = err_nf.to_string();
+        assert_ne!(msg_mismatch, msg_behind);
+        assert_ne!(msg_mismatch, msg_unreach);
+        assert_ne!(msg_behind, msg_unreach);
+        assert_ne!(msg_unreach, msg_proto);
+        assert_ne!(msg_mismatch, msg_proto);
+        assert_ne!(msg_behind, msg_proto);
+
+        assert_eq!(snapshot_store_state(&store, "regtest"), before);
+        h_primary.abort();
     }
 }
