@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
 use crate::memo_crypto::{
@@ -1773,6 +1773,63 @@ impl AuditStore {
         let detected_count_i64 = usize_to_i64(payments.len(), "detected_count")?;
 
         let tx = self.conn.transaction()?;
+
+        // Prevent silently mixing plaintext/encrypted memo storage modes or
+        // encrypting new text memos under a different key than existing encrypted rows.
+        if payments.iter().any(|p| p.memo_status == MemoStatus::Text) {
+            let existing_encrypted = tx
+                .query_row(
+                    "SELECT network, txid, pool, output_index, memo_status,
+                            memo_text, memo_ciphertext, memo_nonce
+                     FROM donations
+                     WHERE memo_ciphertext IS NOT NULL
+                     ORDER BY id ASC
+                     LIMIT 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<Vec<u8>>>(6)?,
+                            row.get::<_, Option<Vec<u8>>>(7)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            if let Some((
+                existing_network,
+                existing_txid,
+                existing_pool,
+                existing_output_index_i64,
+                existing_status_str,
+                existing_memo_text,
+                existing_memo_ct,
+                existing_memo_nonce,
+            )) = existing_encrypted
+            {
+                let _ = pool_from_str(&existing_pool)?;
+                let existing_output_index = i64_to_u32(existing_output_index_i64, "output_index")?;
+                let existing_memo_status = MemoStatus::from_str_label(&existing_status_str)
+                    .ok_or_else(|| StoreError::InvalidStoredMemoStatus(existing_status_str))?;
+                let _ = decode_stored_memo(
+                    &existing_network,
+                    &existing_txid,
+                    &existing_pool,
+                    existing_output_index,
+                    existing_memo_status,
+                    existing_memo_text,
+                    existing_memo_ct,
+                    existing_memo_nonce,
+                    self.memo_key.as_ref(),
+                    true,
+                )?;
+            }
+        }
 
         tx.execute(
             "INSERT INTO scan_runs (
@@ -8556,6 +8613,184 @@ mod tests {
         assert_eq!(pt_col, None);
         assert!(ct_len >= MEMO_TAG_LEN as i64);
         assert_eq!(nonce_len, MEMO_NONCE_LEN as i64);
+    }
+
+    #[test]
+    fn issue13_scan_refuses_mixed_memo_modes_and_mixed_keys_on_new_text_memos() {
+        let mut store = AuditStore::open_in_memory().expect("open mem db");
+        let key = MemoKey::from_bytes([0x71u8; 32]);
+        let wrong_key = MemoKey::from_bytes([0x72u8; 32]);
+        let existing_memo = "EXISTING_ENCRYPTED_DONOR_NOTE_101";
+        let new_memo = "NEW_DISTINCT_DONOR_NOTE_202";
+
+        let initial_payment = DetectedPayment {
+            network: "regtest",
+            txid: "a1".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 50_000_000,
+            block_height: 10,
+            detected: true,
+            sender_identified: false,
+            classification: PaymentClassification::Unverifiable,
+            limitations: crate::scanner::shielded_limitations(DetectedPool::Sapling, true),
+            memo_status: MemoStatus::Text,
+            memo_text: Some(existing_memo.to_string()),
+        };
+
+        store.set_memo_key(MemoKey::from_bytes(*key.as_bytes()));
+        let first = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                15,
+                &"aa".repeat(32),
+                20,
+                &[initial_payment],
+            )
+            .expect("initial encrypted scan");
+        assert_eq!(first.newly_inserted, 1);
+
+        let new_distinct_text_payment = DetectedPayment {
+            network: "regtest",
+            txid: "b2".repeat(32),
+            pool: DetectedPool::Ironwood,
+            output_index: 1,
+            amount_zat: 75_000_000,
+            block_height: 18,
+            detected: true,
+            sender_identified: false,
+            classification: PaymentClassification::Unverifiable,
+            limitations: crate::scanner::shielded_limitations(DetectedPool::Ironwood, true),
+            memo_status: MemoStatus::Text,
+            memo_text: Some(new_memo.to_string()),
+        };
+
+        let count_rows = |store: &AuditStore| -> (i64, i64) {
+            let donations: i64 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM donations", [], |r| r.get(0))
+                .unwrap();
+            let runs: i64 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM scan_runs", [], |r| r.get(0))
+                .unwrap();
+            (donations, runs)
+        };
+
+        // 1. Encrypted DB + new distinct text memo + no key -> fails closed and inserts nothing.
+        store.clear_memo_key();
+        let no_key_err = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                16,
+                25,
+                &"bb".repeat(32),
+                20,
+                std::slice::from_ref(&new_distinct_text_payment),
+            )
+            .expect_err("scanning new text memo without key into encrypted DB must fail closed");
+        assert!(
+            matches!(no_key_err, StoreError::MemoKeyRequired { .. }),
+            "unexpected error: {no_key_err}"
+        );
+        let no_key_msg = no_key_err.to_string();
+        assert!(no_key_msg.contains("--memo-key"));
+        assert!(!no_key_msg.contains(existing_memo));
+        assert!(!no_key_msg.contains(new_memo));
+        assert_eq!(count_rows(&store), (1, 1));
+
+        // 2. Encrypted DB + new distinct text memo + wrong key -> fails closed and inserts nothing.
+        store.set_memo_key(wrong_key);
+        let wrong_key_err = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                16,
+                25,
+                &"bb".repeat(32),
+                20,
+                std::slice::from_ref(&new_distinct_text_payment),
+            )
+            .expect_err("scanning new text memo with wrong key into encrypted DB must fail closed");
+        assert!(
+            matches!(wrong_key_err, StoreError::MemoDecryptionFailed { .. }),
+            "unexpected error: {wrong_key_err}"
+        );
+        let wrong_key_msg = wrong_key_err.to_string();
+        assert!(!wrong_key_msg.contains(existing_memo));
+        assert!(!wrong_key_msg.contains(new_memo));
+        assert_eq!(count_rows(&store), (1, 1));
+
+        // 3. Encrypted DB + new distinct non-text memo + no key -> still succeeds.
+        store.clear_memo_key();
+        let non_text_payment = DetectedPayment {
+            network: "regtest",
+            txid: "c3".repeat(32),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 12_000_000,
+            block_height: 17,
+            detected: true,
+            sender_identified: false,
+            classification: PaymentClassification::Unverifiable,
+            limitations: crate::scanner::shielded_limitations(DetectedPool::Sapling, false),
+            memo_status: MemoStatus::NotFetched,
+            memo_text: None,
+        };
+        let non_text_res = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                16,
+                17,
+                &"cc".repeat(32),
+                20,
+                &[non_text_payment],
+            )
+            .expect("scanning not_fetched payment without key into encrypted DB must succeed");
+        assert_eq!(non_text_res.newly_inserted, 1);
+        assert_eq!(count_rows(&store), (2, 2));
+
+        // 4. Encrypted DB + new distinct text memo + correct key -> succeeds and both memos decrypt.
+        store.set_memo_key(key);
+        let ok_res = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                18,
+                25,
+                &"dd".repeat(32),
+                20,
+                &[new_distinct_text_payment],
+            )
+            .expect("scanning new text memo with matching key must succeed");
+        assert_eq!(ok_res.newly_inserted, 1);
+        assert_eq!(count_rows(&store), (3, 3));
+
+        let non_null_text: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM donations WHERE memo_text IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_null_text, 0);
+
+        let snap = store
+            .load_report_snapshot(Some("regtest"))
+            .expect("load snapshot with correct key")
+            .expect("snapshot present");
+        let memos: Vec<Option<&str>> = snap
+            .donations
+            .iter()
+            .map(|d| d.memo_text.as_deref())
+            .collect();
+        assert!(memos.contains(&Some(existing_memo)));
+        assert!(memos.contains(&Some(new_memo)));
     }
 
     #[test]
