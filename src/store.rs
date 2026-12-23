@@ -6,10 +6,15 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use serde::Serialize;
 
+use crate::memo_crypto::{
+    MEMO_NONCE_LEN, MEMO_TAG_LEN, MemoCryptoError, MemoKey, decrypt_memo, encrypt_memo,
+    encrypt_memo_with_rng, fill_os_random_bytes,
+};
 use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus, PaymentClassification};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 7;
+pub const CURRENT_SCHEMA_VERSION: i32 = 8;
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +287,18 @@ pub struct ReportSnapshot {
     pub scan_integrity: Option<StoredScanIntegritySummary>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct EncryptMemosResult {
+    pub db_path: String,
+    pub schema_version: i32,
+    pub encrypted_memos: usize,
+    pub already_encrypted_memos: usize,
+    pub skipped_without_memo: usize,
+    pub wal_checkpoint_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     DatabaseNotFound(String),
@@ -365,6 +382,34 @@ pub enum StoreError {
     },
     IntegerOverflow(String),
     TimeError,
+    MemoKeyRequired {
+        network: String,
+        txid: String,
+        pool: String,
+        output_index: u32,
+    },
+    MemoEncryptionFailed {
+        network: String,
+        txid: String,
+        pool: String,
+        output_index: u32,
+        detail: String,
+    },
+    MemoDecryptionFailed {
+        network: String,
+        txid: String,
+        pool: String,
+        output_index: u32,
+        detail: String,
+    },
+    CorruptMemoStorage {
+        network: String,
+        txid: String,
+        pool: String,
+        output_index: u32,
+        detail: String,
+    },
+    RandomSourceFailed,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -558,6 +603,59 @@ impl fmt::Display for StoreError {
                 write!(f, "integer conversion overflow for SQLite field '{field}'")
             }
             StoreError::TimeError => write!(f, "system clock error while recording scan timestamp"),
+            StoreError::MemoKeyRequired {
+                network,
+                txid,
+                pool,
+                output_index,
+            } => {
+                write!(
+                    f,
+                    "memo key required to read encrypted memo for ({network}, {txid}, {pool}, {output_index}); pass --memo-key <PATH>"
+                )
+            }
+            StoreError::MemoEncryptionFailed {
+                network,
+                txid,
+                pool,
+                output_index,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "failed to encrypt memo for ({network}, {txid}, {pool}, {output_index}): {detail}"
+                )
+            }
+            StoreError::MemoDecryptionFailed {
+                network,
+                txid,
+                pool,
+                output_index,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "failed to decrypt encrypted memo for ({network}, {txid}, {pool}, {output_index}): {detail}; verify --memo-key matches the key used to encrypt this database and check database integrity"
+                )
+            }
+            StoreError::CorruptMemoStorage {
+                network,
+                txid,
+                pool,
+                output_index,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "corrupt memo storage invariant for ({network}, {txid}, {pool}, {output_index}): {detail}"
+                )
+            }
+            StoreError::RandomSourceFailed => {
+                write!(
+                    f,
+                    "system random source unavailable; retry on a healthy OS entropy source"
+                )
+            }
         }
     }
 }
@@ -1062,9 +1160,19 @@ pub(crate) fn encode_sqlite_uri_path(path: &Path) -> String {
 
 pub struct AuditStore {
     conn: Connection,
+    memo_key: Option<MemoKey>,
 }
 
 impl AuditStore {
+    /// Configures the optional symmetric key used for XChaCha20-Poly1305 memo encryption at rest.
+    pub fn set_memo_key(&mut self, key: MemoKey) {
+        self.memo_key = Some(key);
+    }
+
+    #[cfg(test)]
+    pub fn clear_memo_key(&mut self) {
+        self.memo_key = None;
+    }
     /// Opens (or creates) a local SQLite audit database at `path` and initializes/migrates schema.
     /// On Unix, newly created parent directories are created with mode `0700` (preserving existing
     /// parent directories), newly created database files are pre-created atomically with `0600`
@@ -1154,7 +1262,10 @@ impl AuditStore {
         }
         tighten_db_file_permissions(path)?;
         let conn = Connection::open(path)?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            memo_key: None,
+        };
         store.init_schema()?;
         tighten_db_file_permissions(path)?;
         Ok(store)
@@ -1311,13 +1422,19 @@ impl AuditStore {
         };
 
         validate_read_only_schema(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            memo_key: None,
+        })
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            memo_key: None,
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -1721,23 +1838,25 @@ impl AuditStore {
                     limitations,
                     memo_status,
                     memo_text,
+                    memo_ciphertext,
+                    memo_nonce,
                     first_seen_run_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
 
             let mut upgrade_memo_stmt = tx.prepare(
                 "UPDATE donations
-                 SET memo_status = ?1, memo_text = ?2, limitations = ?3
-                 WHERE network = ?4
-                   AND txid = ?5
-                   AND pool = ?6
-                   AND output_index = ?7
+                 SET memo_status = ?1, memo_text = ?2, memo_ciphertext = ?3, memo_nonce = ?4, limitations = ?5
+                 WHERE network = ?6
+                   AND txid = ?7
+                   AND pool = ?8
+                   AND output_index = ?9
                    AND memo_status = 'not_fetched'",
             )?;
 
             let mut conflict_check_stmt = tx.prepare(
                 "SELECT amount_zat, block_height, detected, sender_identified, classification,
-                        limitations, memo_status, memo_text
+                        limitations, memo_status, memo_text, memo_ciphertext, memo_nonce
                  FROM donations
                  WHERE network = ?1
                    AND txid = ?2
@@ -1749,6 +1868,15 @@ impl AuditStore {
                 let amount_i64 = u64_to_i64(payment.amount_zat, "amount_zat")?;
                 let height_i64 = u64_to_i64(payment.block_height, "block_height")?;
                 let pool_str = pool_as_str(payment.pool);
+                let (ins_memo_text, ins_memo_ct, ins_memo_nonce) = prepare_memo_storage(
+                    self.memo_key.as_ref(),
+                    payment.network,
+                    &payment.txid,
+                    pool_str,
+                    payment.output_index,
+                    payment.memo_status,
+                    payment.memo_text.as_deref(),
+                )?;
                 let inserted = stmt.execute(params![
                     payment.network,
                     payment.txid,
@@ -1761,31 +1889,27 @@ impl AuditStore {
                     payment.classification.as_str(),
                     payment.limitations,
                     payment.memo_status.as_str(),
-                    payment.memo_text.as_deref(),
+                    ins_memo_text,
+                    ins_memo_ct.as_deref(),
+                    ins_memo_nonce.as_ref().map(|n| n.as_slice()),
                     run_id,
                 ])?;
                 if inserted == 1 {
                     newly_inserted += 1;
                 } else {
-                    let (
-                        existing_amount_i64,
-                        existing_height_i64,
-                        existing_detected_i64,
-                        existing_sender_i64,
-                        existing_classification,
-                        existing_limitations,
-                        existing_memo_status_str,
-                        existing_memo_text,
-                    ): (
-                        i64,
-                        i64,
-                        i64,
-                        i64,
-                        String,
-                        String,
-                        String,
-                        Option<String>,
-                    ) = conflict_check_stmt.query_row(
+                    struct ExistingDonationRow {
+                        amount_zat: i64,
+                        block_height: i64,
+                        detected: i64,
+                        sender_identified: i64,
+                        classification: String,
+                        limitations: String,
+                        memo_status: String,
+                        memo_text: Option<String>,
+                        memo_ciphertext: Option<Vec<u8>>,
+                        memo_nonce: Option<Vec<u8>>,
+                    }
+                    let existing = conflict_check_stmt.query_row(
                         params![
                             payment.network,
                             payment.txid,
@@ -1793,18 +1917,30 @@ impl AuditStore {
                             i64::from(payment.output_index),
                         ],
                         |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
-                                row.get(6)?,
-                                row.get(7)?,
-                            ))
+                            Ok(ExistingDonationRow {
+                                amount_zat: row.get(0)?,
+                                block_height: row.get(1)?,
+                                detected: row.get(2)?,
+                                sender_identified: row.get(3)?,
+                                classification: row.get(4)?,
+                                limitations: row.get(5)?,
+                                memo_status: row.get(6)?,
+                                memo_text: row.get(7)?,
+                                memo_ciphertext: row.get(8)?,
+                                memo_nonce: row.get(9)?,
+                            })
                         },
                     )?;
+                    let existing_amount_i64 = existing.amount_zat;
+                    let existing_height_i64 = existing.block_height;
+                    let existing_detected_i64 = existing.detected;
+                    let existing_sender_i64 = existing.sender_identified;
+                    let existing_classification = existing.classification;
+                    let existing_limitations = existing.limitations;
+                    let existing_memo_status_str = existing.memo_status;
+                    let existing_memo_text = existing.memo_text;
+                    let existing_memo_ct = existing.memo_ciphertext;
+                    let existing_memo_nonce = existing.memo_nonce;
 
                     let existing_amount = i64_to_u64(existing_amount_i64, "amount_zat")?;
                     let existing_height = i64_to_u64(existing_height_i64, "block_height")?;
@@ -1870,6 +2006,15 @@ impl AuditStore {
                                 payment.memo_status.as_str()
                             ));
                         }
+                        if existing_memo_ct.is_some() || existing_memo_nonce.is_some() {
+                            return Err(StoreError::CorruptMemoStorage {
+                                network: payment.network.to_string(),
+                                txid: payment.txid.clone(),
+                                pool: pool_str.to_string(),
+                                output_index: payment.output_index,
+                                detail: "stored row has encrypted memo columns alongside memo_status 'not_fetched'".to_string(),
+                            });
+                        }
                         if existing_memo_text.is_some() {
                             mismatches.push(
                                 "memo_text (stored row has unexpected text alongside memo_status 'not_fetched')"
@@ -1920,9 +2065,20 @@ impl AuditStore {
                             });
                         }
 
+                        let (upg_memo_text, upg_memo_ct, upg_memo_nonce) = prepare_memo_storage(
+                            self.memo_key.as_ref(),
+                            payment.network,
+                            &payment.txid,
+                            pool_str,
+                            payment.output_index,
+                            payment.memo_status,
+                            payment.memo_text.as_deref(),
+                        )?;
                         let updated = upgrade_memo_stmt.execute(params![
                             payment.memo_status.as_str(),
-                            payment.memo_text.as_deref(),
+                            upg_memo_text,
+                            upg_memo_ct.as_deref(),
+                            upg_memo_nonce.as_ref().map(|n| n.as_slice()),
                             payment.limitations,
                             payment.network,
                             payment.txid,
@@ -1940,6 +2096,18 @@ impl AuditStore {
                         }
                         already_recorded += 1;
                     } else {
+                        let existing_memo_plaintext = decode_stored_memo(
+                            payment.network,
+                            &payment.txid,
+                            pool_str,
+                            payment.output_index,
+                            existing_memo_status,
+                            existing_memo_text,
+                            existing_memo_ct,
+                            existing_memo_nonce,
+                            self.memo_key.as_ref(),
+                            true,
+                        )?;
                         if existing_memo_status != payment.memo_status {
                             mismatches.push(format!(
                                 "memo_status (stored '{}', incoming '{}')",
@@ -1947,7 +2115,7 @@ impl AuditStore {
                                 payment.memo_status.as_str()
                             ));
                         }
-                        if existing_memo_text != payment.memo_text {
+                        if existing_memo_plaintext != payment.memo_text {
                             mismatches.push("memo_text (stored differs from incoming)".to_string());
                         }
                         if existing_limitations != payment.limitations {
@@ -2446,11 +2614,25 @@ impl AuditStore {
     }
 
     /// Loads a consistent read snapshot for report generation inside a single `BEGIN DEFERRED`
-    /// transaction. When `requested_network` is `None`, fails with `AmbiguousNetwork` if
+    /// transaction, requiring memo plaintext (and therefore a valid memo key if any encrypted
+    /// memo row exists). When `requested_network` is `None`, fails with `AmbiguousNetwork` if
     /// `scan_runs` contains more than one distinct network.
+    #[cfg(test)]
     pub fn load_report_snapshot(
         &self,
         requested_network: Option<&str>,
+    ) -> Result<Option<ReportSnapshot>, StoreError> {
+        self.load_report_snapshot_for_export(requested_network, true)
+    }
+
+    /// Loads a consistent read snapshot for report export inside a single `BEGIN DEFERRED`
+    /// transaction. When `require_memo_plaintext` is `false` (redacted export), encrypted memo
+    /// rows still undergo structural/XOR/nonce/status checks and are authenticated if a memo key
+    /// was explicitly supplied, but plaintext is not required when no key is supplied.
+    pub fn load_report_snapshot_for_export(
+        &self,
+        requested_network: Option<&str>,
+        require_memo_plaintext: bool,
     ) -> Result<Option<ReportSnapshot>, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
 
@@ -2559,7 +2741,9 @@ impl AuditStore {
                     classification,
                     limitations,
                     memo_status,
-                    memo_text
+                    memo_text,
+                    memo_ciphertext,
+                    memo_nonce
                  FROM donations
                  WHERE network = ?1
                  ORDER BY block_height ASC, txid ASC, pool ASC, output_index ASC",
@@ -2567,19 +2751,34 @@ impl AuditStore {
             let mut rows = stmt.query(params![target_network])?;
             let mut list = Vec::new();
             while let Some(row) = rows.next()? {
+                let d_network: String = row.get(0)?;
+                let d_txid: String = row.get(1)?;
                 let pool_str: String = row.get(2)?;
                 let pool = pool_from_str(&pool_str)?;
+                let output_index = i64_to_u32(row.get::<_, i64>(3)?, "output_index")?;
                 let classification_str: String = row.get(8)?;
                 let classification = PaymentClassification::from_str_label(&classification_str)
                     .ok_or_else(|| StoreError::InvalidStoredClassification(classification_str))?;
                 let memo_status_str: String = row.get(10)?;
                 let memo_status = MemoStatus::from_str_label(&memo_status_str)
                     .ok_or_else(|| StoreError::InvalidStoredMemoStatus(memo_status_str))?;
+                let memo_text = decode_stored_memo(
+                    &d_network,
+                    &d_txid,
+                    &pool_str,
+                    output_index,
+                    memo_status,
+                    row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
+                    self.memo_key.as_ref(),
+                    require_memo_plaintext,
+                )?;
                 list.push(StoredDonation {
-                    network: row.get(0)?,
-                    txid: row.get(1)?,
+                    network: d_network,
+                    txid: d_txid,
                     pool,
-                    output_index: i64_to_u32(row.get::<_, i64>(3)?, "output_index")?,
+                    output_index,
                     amount_zat: i64_to_u64(row.get::<_, i64>(4)?, "amount_zat")?,
                     block_height: i64_to_u64(row.get::<_, i64>(5)?, "block_height")?,
                     detected: row.get::<_, i64>(6)? != 0,
@@ -2587,7 +2786,7 @@ impl AuditStore {
                     classification,
                     limitations: row.get(9)?,
                     memo_status,
-                    memo_text: row.get(11)?,
+                    memo_text,
                 });
             }
             list
@@ -3151,7 +3350,9 @@ impl AuditStore {
                 classification,
                 limitations,
                 memo_status,
-                memo_text
+                memo_text,
+                memo_ciphertext,
+                memo_nonce
              FROM donations
              WHERE network = ?1
              ORDER BY block_height ASC, txid ASC, pool ASC, output_index ASC",
@@ -3160,19 +3361,34 @@ impl AuditStore {
         let mut rows = stmt.query(params![network])?;
         let mut donations = Vec::new();
         while let Some(row) = rows.next()? {
+            let d_network: String = row.get(0)?;
+            let d_txid: String = row.get(1)?;
             let pool_str: String = row.get(2)?;
             let pool = pool_from_str(&pool_str)?;
+            let output_index = i64_to_u32(row.get::<_, i64>(3)?, "output_index")?;
             let classification_str: String = row.get(8)?;
             let classification = PaymentClassification::from_str_label(&classification_str)
                 .ok_or_else(|| StoreError::InvalidStoredClassification(classification_str))?;
             let memo_status_str: String = row.get(10)?;
             let memo_status = MemoStatus::from_str_label(&memo_status_str)
                 .ok_or_else(|| StoreError::InvalidStoredMemoStatus(memo_status_str))?;
+            let memo_text = decode_stored_memo(
+                &d_network,
+                &d_txid,
+                &pool_str,
+                output_index,
+                memo_status,
+                row.get(11)?,
+                row.get(12)?,
+                row.get(13)?,
+                self.memo_key.as_ref(),
+                true,
+            )?;
             donations.push(StoredDonation {
-                network: row.get(0)?,
-                txid: row.get(1)?,
+                network: d_network,
+                txid: d_txid,
                 pool,
-                output_index: i64_to_u32(row.get::<_, i64>(3)?, "output_index")?,
+                output_index,
                 amount_zat: i64_to_u64(row.get::<_, i64>(4)?, "amount_zat")?,
                 block_height: i64_to_u64(row.get::<_, i64>(5)?, "block_height")?,
                 detected: row.get::<_, i64>(6)? != 0,
@@ -3180,11 +3396,361 @@ impl AuditStore {
                 classification,
                 limitations: row.get(9)?,
                 memo_status,
-                memo_text: row.get(11)?,
+                memo_text,
             });
         }
 
         Ok(donations)
+    }
+
+    /// Migrates an existing database to the current schema and encrypts all plaintext
+    /// `donations.memo_text` rows in place inside a single `BEGIN IMMEDIATE` transaction,
+    /// NULLing plaintext columns and running `PRAGMA wal_checkpoint(TRUNCATE)` afterward.
+    /// Reports counts only, never memo content.
+    pub fn encrypt_memos_file(
+        path: &Path,
+        memo_key: &MemoKey,
+    ) -> Result<EncryptMemosResult, StoreError> {
+        Self::encrypt_memos_file_with_rng(path, memo_key, fill_os_random_bytes)
+    }
+
+    fn encrypt_memos_file_with_rng<FR>(
+        path: &Path,
+        memo_key: &MemoKey,
+        mut fill_random: FR,
+    ) -> Result<EncryptMemosResult, StoreError>
+    where
+        FR: FnMut(&mut [u8]) -> Result<(), MemoCryptoError>,
+    {
+        reject_db_and_sidecar_symlinks(path)?;
+
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::SymlinkNotAllowed(path.display().to_string()));
+                }
+                if !meta.is_file() {
+                    return Err(StoreError::NotRegularFile(path.display().to_string()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::DatabaseNotFound(path.display().to_string()));
+            }
+            Err(err) => {
+                return Err(StoreError::SidecarInspectionFailed {
+                    path: path.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
+        }
+
+        // Read-only preflight before any chmod, RW open, or WAL switch so foreign or future
+        // databases are never modified before rejection.
+        {
+            let ro_conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            ro_conn.busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS))?;
+            let user_version: i32 = ro_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if !(0..=CURRENT_SCHEMA_VERSION).contains(&user_version) {
+                return Err(StoreError::UnsupportedSchemaVersion {
+                    found: user_version,
+                    max_supported: CURRENT_SCHEMA_VERSION,
+                });
+            }
+            let tables = list_user_tables(&ro_conn)?;
+            if user_version == 0 && tables.is_empty() {
+                return Err(StoreError::InvalidSchema(
+                    "database contains no ZecAudit tables".to_string(),
+                ));
+            }
+            validate_pre_migration_schema(&ro_conn, &tables, user_version)?;
+            check_foreign_key_integrity(&ro_conn)?;
+        }
+
+        tighten_db_file_permissions(path)?;
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS))?;
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            PRAGMA secure_delete = ON;
+            PRAGMA journal_mode = WAL;
+            ",
+        )?;
+
+        let mut encrypted_memos = 0usize;
+        let mut already_encrypted_memos = 0usize;
+        let mut skipped_without_memo = 0usize;
+
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let user_version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if !(0..=CURRENT_SCHEMA_VERSION).contains(&user_version) {
+                return Err(StoreError::UnsupportedSchemaVersion {
+                    found: user_version,
+                    max_supported: CURRENT_SCHEMA_VERSION,
+                });
+            }
+            let tables = list_user_tables(&tx)?;
+            if user_version == 0 && tables.is_empty() {
+                return Err(StoreError::InvalidSchema(
+                    "database contains no ZecAudit tables".to_string(),
+                ));
+            }
+            validate_pre_migration_schema(&tx, &tables, user_version)?;
+            run_numbered_migrations(&tx, &tables, user_version)?;
+            validate_post_migration_schema(&tx)?;
+
+            struct PendingMemoRow {
+                id: i64,
+                network: String,
+                txid: String,
+                pool_str: String,
+                output_index: u32,
+                memo_status: MemoStatus,
+                memo_text: Option<String>,
+                memo_ct: Option<Vec<u8>>,
+                memo_nonce: Option<Vec<u8>>,
+            }
+            let pending_rows: Vec<PendingMemoRow> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, network, txid, pool, output_index, memo_status,
+                            memo_text, memo_ciphertext, memo_nonce
+                     FROM donations
+                     ORDER BY id ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut list = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let network: String = row.get(1)?;
+                    let txid: String = row.get(2)?;
+                    let pool_str: String = row.get(3)?;
+                    let _ = pool_from_str(&pool_str)?;
+                    let output_index = i64_to_u32(row.get::<_, i64>(4)?, "output_index")?;
+                    let status_str: String = row.get(5)?;
+                    let memo_status = MemoStatus::from_str_label(&status_str)
+                        .ok_or_else(|| StoreError::InvalidStoredMemoStatus(status_str))?;
+                    list.push(PendingMemoRow {
+                        id,
+                        network,
+                        txid,
+                        pool_str,
+                        output_index,
+                        memo_status,
+                        memo_text: row.get(6)?,
+                        memo_ct: row.get(7)?,
+                        memo_nonce: row.get(8)?,
+                    });
+                }
+                list
+            };
+
+            let mut update_stmt = tx.prepare(
+                "UPDATE donations
+                 SET memo_text = NULL, memo_ciphertext = ?1, memo_nonce = ?2
+                 WHERE id = ?3",
+            )?;
+
+            for PendingMemoRow {
+                id,
+                network,
+                txid,
+                pool_str,
+                output_index,
+                memo_status,
+                memo_text,
+                memo_ct,
+                memo_nonce,
+            } in pending_rows
+            {
+                if memo_text.is_some() && (memo_ct.is_some() || memo_nonce.is_some()) {
+                    return Err(StoreError::CorruptMemoStorage {
+                        network,
+                        txid,
+                        pool: pool_str,
+                        output_index,
+                        detail: "row has both memo_text and encrypted memo columns set".to_string(),
+                    });
+                }
+                if memo_ct.is_some() != memo_nonce.is_some() {
+                    return Err(StoreError::CorruptMemoStorage {
+                        network,
+                        txid,
+                        pool: pool_str,
+                        output_index,
+                        detail: "row has memo_ciphertext without memo_nonce or memo_nonce without memo_ciphertext"
+                            .to_string(),
+                    });
+                }
+                match (memo_status, memo_text, memo_ct, memo_nonce) {
+                    (MemoStatus::Text, Some(plaintext), None, None) => {
+                        if plaintext.is_empty() {
+                            return Err(StoreError::CorruptMemoStorage {
+                                network,
+                                txid,
+                                pool: pool_str,
+                                output_index,
+                                detail: "row with memo_status 'text' has empty memo_text"
+                                    .to_string(),
+                            });
+                        }
+                        let (ct, nonce) = encrypt_memo_with_rng(
+                            memo_key,
+                            &network,
+                            &txid,
+                            &pool_str,
+                            output_index,
+                            &plaintext,
+                            &mut fill_random,
+                        )
+                        .map_err(|err| match err {
+                            MemoCryptoError::RandomSourceFailed => StoreError::RandomSourceFailed,
+                            other => StoreError::MemoEncryptionFailed {
+                                network: network.clone(),
+                                txid: txid.clone(),
+                                pool: pool_str.clone(),
+                                output_index,
+                                detail: other.to_string(),
+                            },
+                        })?;
+                        let updated = update_stmt.execute(params![ct, nonce.as_slice(), id])?;
+                        if updated != 1 {
+                            return Err(StoreError::CorruptMemoStorage {
+                                network,
+                                txid,
+                                pool: pool_str,
+                                output_index,
+                                detail: "failed to update row during memo encryption migration"
+                                    .to_string(),
+                            });
+                        }
+                        encrypted_memos = encrypted_memos
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::IntegerOverflow("encrypted_memos".into()))?;
+                    }
+                    (MemoStatus::Text, None, Some(ct), Some(nonce)) => {
+                        if nonce.len() != MEMO_NONCE_LEN {
+                            return Err(StoreError::CorruptMemoStorage {
+                                network,
+                                txid,
+                                pool: pool_str,
+                                output_index,
+                                detail: format!(
+                                    "row has invalid memo_nonce length {} (expected {MEMO_NONCE_LEN} bytes)",
+                                    nonce.len()
+                                ),
+                            });
+                        }
+                        if ct.len() < MEMO_TAG_LEN {
+                            return Err(StoreError::CorruptMemoStorage {
+                                network,
+                                txid,
+                                pool: pool_str,
+                                output_index,
+                                detail: format!(
+                                    "row has truncated memo_ciphertext length {} (minimum {MEMO_TAG_LEN} bytes)",
+                                    ct.len()
+                                ),
+                            });
+                        }
+                        // Authenticate existing encrypted rows against the provided key so
+                        // a database can never end up encrypted under mixed keys.
+                        let _ = decrypt_memo(
+                            memo_key,
+                            &network,
+                            &txid,
+                            &pool_str,
+                            output_index,
+                            &nonce,
+                            &ct,
+                        )
+                        .map_err(|err| {
+                            StoreError::MemoDecryptionFailed {
+                                network: network.clone(),
+                                txid: txid.clone(),
+                                pool: pool_str.clone(),
+                                output_index,
+                                detail: err.to_string(),
+                            }
+                        })?;
+                        already_encrypted_memos =
+                            already_encrypted_memos.checked_add(1).ok_or_else(|| {
+                                StoreError::IntegerOverflow("already_encrypted_memos".into())
+                            })?;
+                    }
+                    (MemoStatus::Text, None, None, None) => {
+                        return Err(StoreError::CorruptMemoStorage {
+                            network,
+                            txid,
+                            pool: pool_str,
+                            output_index,
+                            detail: "row with memo_status 'text' has no stored memo payload"
+                                .to_string(),
+                        });
+                    }
+                    (_, None, None, None) => {
+                        skipped_without_memo =
+                            skipped_without_memo.checked_add(1).ok_or_else(|| {
+                                StoreError::IntegerOverflow("skipped_without_memo".into())
+                            })?;
+                    }
+                    (_, _, _, _) => {
+                        return Err(StoreError::CorruptMemoStorage {
+                            network,
+                            txid,
+                            pool: pool_str,
+                            output_index,
+                            detail: "row with non-text memo_status has unexpected memo payload"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            drop(update_stmt);
+            validate_donations_memo_invariants(&tx)?;
+            tx.commit()?;
+        }
+
+        let mut warnings = Vec::new();
+        let _ = conn.busy_timeout(Duration::from_millis(0));
+        let ckpt_res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        let _ = conn.busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS));
+        let wal_checkpoint_truncated = match ckpt_res {
+            Ok((0, _, _)) => true,
+            Ok((busy, log_frames, checkpointed_frames)) => {
+                warnings.push(format!(
+                    "warning: WAL checkpoint(TRUNCATE) after memo encryption could not complete because another reader is active (busy={busy}, checkpointed={checkpointed_frames}/{log_frames}); old plaintext frames may remain in the -wal file until active readers close and a subsequent checkpoint runs"
+                ));
+                false
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "warning: WAL checkpoint(TRUNCATE) after memo encryption failed ({err}); old plaintext frames may remain in the -wal file until a subsequent checkpoint succeeds"
+                ));
+                false
+            }
+        };
+
+        tighten_db_file_permissions(path)?;
+
+        Ok(EncryptMemosResult {
+            db_path: path.display().to_string(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            encrypted_memos,
+            already_encrypted_memos,
+            skipped_without_memo,
+            wal_checkpoint_truncated,
+            warnings,
+        })
     }
 
     #[cfg(test)]
@@ -3263,6 +3829,231 @@ fn pool_from_str(pool: &str) -> Result<DetectedPool, StoreError> {
         "ironwood" => Ok(DetectedPool::Ironwood),
         other => Err(StoreError::InvalidStoredPool(other.to_string())),
     }
+}
+
+type PreparedMemoColumns<'a> = (
+    Option<&'a str>,
+    Option<Vec<u8>>,
+    Option<[u8; MEMO_NONCE_LEN]>,
+);
+
+fn prepare_memo_storage<'a>(
+    memo_key: Option<&MemoKey>,
+    network: &str,
+    txid: &str,
+    pool_str: &str,
+    output_index: u32,
+    memo_status: MemoStatus,
+    memo_text: Option<&'a str>,
+) -> Result<PreparedMemoColumns<'a>, StoreError> {
+    if memo_status != MemoStatus::Text {
+        return Ok((None, None, None));
+    }
+    let Some(text) = memo_text else {
+        return Err(StoreError::PaymentValidationFailed(format!(
+            "payment with memo_status 'text' must carry non-empty memo_text for txid '{txid}'"
+        )));
+    };
+    if let Some(key) = memo_key {
+        let (ct, nonce) = encrypt_memo(key, network, txid, pool_str, output_index, text).map_err(
+            |err| match err {
+                MemoCryptoError::RandomSourceFailed => StoreError::RandomSourceFailed,
+                other => StoreError::MemoEncryptionFailed {
+                    network: network.to_string(),
+                    txid: txid.to_string(),
+                    pool: pool_str.to_string(),
+                    output_index,
+                    detail: other.to_string(),
+                },
+            },
+        )?;
+        Ok((None, Some(ct), Some(nonce)))
+    } else {
+        Ok((Some(text), None, None))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_stored_memo(
+    network: &str,
+    txid: &str,
+    pool_str: &str,
+    output_index: u32,
+    memo_status: MemoStatus,
+    memo_text: Option<String>,
+    memo_ct: Option<Vec<u8>>,
+    memo_nonce: Option<Vec<u8>>,
+    memo_key: Option<&MemoKey>,
+    require_plaintext: bool,
+) -> Result<Option<String>, StoreError> {
+    if memo_text.is_some() && (memo_ct.is_some() || memo_nonce.is_some()) {
+        return Err(StoreError::CorruptMemoStorage {
+            network: network.to_string(),
+            txid: txid.to_string(),
+            pool: pool_str.to_string(),
+            output_index,
+            detail: "row has both memo_text and encrypted memo columns set".to_string(),
+        });
+    }
+    if memo_ct.is_some() != memo_nonce.is_some() {
+        return Err(StoreError::CorruptMemoStorage {
+            network: network.to_string(),
+            txid: txid.to_string(),
+            pool: pool_str.to_string(),
+            output_index,
+            detail:
+                "row has memo_ciphertext without memo_nonce or memo_nonce without memo_ciphertext"
+                    .to_string(),
+        });
+    }
+    if memo_status == MemoStatus::Text {
+        match (memo_text, memo_ct, memo_nonce) {
+            (Some(text), None, None) => {
+                if text.is_empty() {
+                    return Err(StoreError::CorruptMemoStorage {
+                        network: network.to_string(),
+                        txid: txid.to_string(),
+                        pool: pool_str.to_string(),
+                        output_index,
+                        detail: "row with memo_status 'text' has empty memo_text".to_string(),
+                    });
+                }
+                if require_plaintext {
+                    Ok(Some(text))
+                } else {
+                    Ok(None)
+                }
+            }
+            (None, Some(ct), Some(nonce)) => {
+                if nonce.len() != MEMO_NONCE_LEN {
+                    return Err(StoreError::CorruptMemoStorage {
+                        network: network.to_string(),
+                        txid: txid.to_string(),
+                        pool: pool_str.to_string(),
+                        output_index,
+                        detail: format!(
+                            "row has invalid memo_nonce length {} (expected {MEMO_NONCE_LEN} bytes)",
+                            nonce.len()
+                        ),
+                    });
+                }
+                if ct.len() < MEMO_TAG_LEN {
+                    return Err(StoreError::CorruptMemoStorage {
+                        network: network.to_string(),
+                        txid: txid.to_string(),
+                        pool: pool_str.to_string(),
+                        output_index,
+                        detail: format!(
+                            "row has truncated memo_ciphertext length {} (minimum {MEMO_TAG_LEN} bytes)",
+                            ct.len()
+                        ),
+                    });
+                }
+                if require_plaintext {
+                    let key = memo_key.ok_or_else(|| StoreError::MemoKeyRequired {
+                        network: network.to_string(),
+                        txid: txid.to_string(),
+                        pool: pool_str.to_string(),
+                        output_index,
+                    })?;
+                    let plaintext =
+                        decrypt_memo(key, network, txid, pool_str, output_index, &nonce, &ct)
+                            .map_err(|err| StoreError::MemoDecryptionFailed {
+                                network: network.to_string(),
+                                txid: txid.to_string(),
+                                pool: pool_str.to_string(),
+                                output_index,
+                                detail: err.to_string(),
+                            })?;
+                    Ok(Some(plaintext))
+                } else {
+                    if let Some(key) = memo_key {
+                        let _ =
+                            decrypt_memo(key, network, txid, pool_str, output_index, &nonce, &ct)
+                                .map_err(|err| StoreError::MemoDecryptionFailed {
+                                network: network.to_string(),
+                                txid: txid.to_string(),
+                                pool: pool_str.to_string(),
+                                output_index,
+                                detail: err.to_string(),
+                            })?;
+                    }
+                    Ok(None)
+                }
+            }
+            (None, None, None) => Err(StoreError::CorruptMemoStorage {
+                network: network.to_string(),
+                txid: txid.to_string(),
+                pool: pool_str.to_string(),
+                output_index,
+                detail: "row with memo_status 'text' has no stored memo payload".to_string(),
+            }),
+            _ => unreachable!("checked XOR invariants above"),
+        }
+    } else if memo_text.is_some() || memo_ct.is_some() || memo_nonce.is_some() {
+        Err(StoreError::CorruptMemoStorage {
+            network: network.to_string(),
+            txid: txid.to_string(),
+            pool: pool_str.to_string(),
+            output_index,
+            detail: "row with non-text memo_status has unexpected memo payload".to_string(),
+        })
+    } else {
+        Ok(None)
+    }
+}
+
+fn validate_donations_memo_invariants(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT network, txid, pool, output_index,
+                memo_text IS NOT NULL,
+                memo_ciphertext IS NOT NULL,
+                memo_nonce IS NOT NULL,
+                length(memo_nonce),
+                length(memo_ciphertext)
+         FROM donations
+         WHERE (memo_text IS NOT NULL AND (memo_ciphertext IS NOT NULL OR memo_nonce IS NOT NULL))
+            OR ((memo_ciphertext IS NULL) != (memo_nonce IS NULL))
+            OR (memo_nonce IS NOT NULL AND length(memo_nonce) != ?1)
+            OR (memo_ciphertext IS NOT NULL AND length(memo_ciphertext) < ?2)
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![MEMO_NONCE_LEN as i64, MEMO_TAG_LEN as i64])?;
+    if let Some(row) = rows.next()? {
+        let network: String = row.get(0)?;
+        let txid: String = row.get(1)?;
+        let pool: String = row.get(2)?;
+        let output_index = i64_to_u32(row.get::<_, i64>(3)?, "output_index")?;
+        let has_text: bool = row.get(4)?;
+        let has_ct: bool = row.get(5)?;
+        let has_nonce: bool = row.get(6)?;
+        let nonce_len: Option<i64> = row.get(7)?;
+        let ct_len: Option<i64> = row.get(8)?;
+        let detail = if has_text && (has_ct || has_nonce) {
+            "row has both memo_text and encrypted memo columns set".to_string()
+        } else if has_ct != has_nonce {
+            "row has memo_ciphertext without memo_nonce or memo_nonce without memo_ciphertext"
+                .to_string()
+        } else if let Some(nl) = nonce_len
+            && nl != MEMO_NONCE_LEN as i64
+        {
+            format!("row has invalid memo_nonce length {nl} (expected {MEMO_NONCE_LEN} bytes)")
+        } else if let Some(cl) = ct_len
+            && cl < MEMO_TAG_LEN as i64
+        {
+            format!("row has truncated memo_ciphertext length {cl} (minimum {MEMO_TAG_LEN} bytes)")
+        } else {
+            "row violates memo storage invariant".to_string()
+        };
+        return Err(StoreError::CorruptMemoStorage {
+            network,
+            txid,
+            pool,
+            output_index,
+            detail,
+        });
+    }
+    Ok(())
 }
 
 const KNOWN_TABLES: &[&str] = &[
@@ -3374,6 +4165,8 @@ fn create_current_schema(conn: &Connection) -> Result<(), StoreError> {
             limitations TEXT NOT NULL,
             memo_status TEXT NOT NULL DEFAULT 'not_fetched',
             memo_text TEXT,
+            memo_ciphertext BLOB,
+            memo_nonce BLOB,
             first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
             UNIQUE(network, txid, pool, output_index)
         );
@@ -3434,6 +4227,8 @@ const DONATIONS_SPECS: &[(&str, &str, bool)] = &[
     ("limitations", "TEXT", true),
     ("memo_status", "TEXT", true),
     ("memo_text", "TEXT", false),
+    ("memo_ciphertext", "BLOB", false),
+    ("memo_nonce", "BLOB", false),
     ("first_seen_run_id", "INTEGER", true),
 ];
 
@@ -3737,6 +4532,15 @@ fn validate_common_constraints(
         ));
     }
 
+    let has_memo_ciphertext = don_info.columns.contains_key("memo_ciphertext");
+    let has_memo_nonce = don_info.columns.contains_key("memo_nonce");
+    if has_memo_ciphertext != has_memo_nonce {
+        return Err(StoreError::InvalidSchema(
+            "table 'donations' has only one of memo_ciphertext or memo_nonce (partially migrated schema)"
+                .to_string(),
+        ));
+    }
+
     if !donations_has_required_unique_constraint(conn)? {
         return Err(StoreError::InvalidSchema(
             "table 'donations' is missing required non-partial BINARY UNIQUE(network, txid, pool, output_index) constraint; refusing to open unguarded legacy database"
@@ -3837,6 +4641,14 @@ fn validate_claimed_user_version(
                 "sapling_expected_activation_height",
                 "sapling_reported_activation_height",
             ],
+        )?;
+    }
+    if user_version >= 8 {
+        let don_info = table_info(conn, "donations")?;
+        ensure_required_columns(
+            "donations",
+            &don_info.columns,
+            &["memo_ciphertext", "memo_nonce"],
         )?;
     }
     Ok(())
@@ -3961,6 +4773,21 @@ fn run_numbered_migrations(
             let sql = format!("ALTER TABLE scan_runs ADD COLUMN {col} INTEGER");
             conn.execute(&sql, [])?;
         }
+        set_user_version(conn, 7)?;
+    }
+
+    // Migration 8: add nullable donations.memo_ciphertext and donations.memo_nonce BLOB columns
+    // for optional XChaCha20-Poly1305 memo encryption at rest. Existing plaintext rows remain
+    // untouched until explicitly encrypted via 'encrypt-memos'.
+    let has_memo_ct = don_info.columns.contains_key("memo_ciphertext");
+    let has_memo_nonce = don_info.columns.contains_key("memo_nonce");
+    if !has_memo_ct || !has_memo_nonce || user_version < 8 {
+        if !has_memo_ct {
+            conn.execute("ALTER TABLE donations ADD COLUMN memo_ciphertext BLOB", [])?;
+        }
+        if !has_memo_nonce {
+            conn.execute("ALTER TABLE donations ADD COLUMN memo_nonce BLOB", [])?;
+        }
         set_user_version(conn, CURRENT_SCHEMA_VERSION)?;
     }
 
@@ -3978,6 +4805,7 @@ fn validate_post_migration_schema(conn: &Connection) -> Result<(), StoreError> {
         )));
     }
     check_foreign_key_integrity(conn)?;
+    validate_donations_memo_invariants(conn)?;
     Ok(())
 }
 
@@ -4002,6 +4830,7 @@ fn validate_read_only_schema(conn: &Connection) -> Result<(), StoreError> {
         )));
     }
     check_foreign_key_integrity(conn)?;
+    validate_donations_memo_invariants(conn)?;
     Ok(())
 }
 
@@ -6992,7 +7821,6 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(uv, CURRENT_SCHEMA_VERSION);
-        assert_eq!(uv, 7);
 
         let (q, u, e, r): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = store
             .conn
@@ -7065,26 +7893,28 @@ mod tests {
         assert_eq!(si.sapling_activation_override.reported_heights, vec![123]);
         assert_eq!(si.unrecorded_scan_runs, 1);
 
-        // 5. Downgrade safety: refuse newer user_version=8 on both RW and RO without mutating DB.
+        // 5. Downgrade safety: refuse newer user_version on both RW and RO without mutating DB.
         drop(store);
-        let future_path = dir.join("future_v8.db");
+        let future_version = CURRENT_SCHEMA_VERSION + 1;
+        let future_path = dir.join("future_next.db");
         {
             let conn = Connection::open(&future_path).expect("create future db");
-            conn.execute_batch("PRAGMA user_version = 8;").unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {future_version};"))
+                .unwrap();
         }
         assert!(matches!(
             AuditStore::open(&future_path),
             Err(StoreError::UnsupportedSchemaVersion {
-                found: 8,
-                max_supported: 7
-            })
+                found,
+                max_supported,
+            }) if found == future_version && max_supported == CURRENT_SCHEMA_VERSION
         ));
         assert!(matches!(
             AuditStore::open_read_only(&future_path),
             Err(StoreError::UnsupportedSchemaVersion {
-                found: 8,
-                max_supported: 7
-            })
+                found,
+                max_supported,
+            }) if found == future_version && max_supported == CURRENT_SCHEMA_VERSION
         ));
 
         // 6. Corrupt partial v7 schema (only one integrity column) fails closed.
@@ -7314,5 +8144,611 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(si_after.unrecorded_scan_runs, 0);
+    }
+
+    fn issue13_sample_memo_payments(memo_a: &str, memo_b: &str) -> Vec<DetectedPayment> {
+        vec![
+            DetectedPayment {
+                network: "regtest",
+                txid: "11".repeat(32),
+                pool: DetectedPool::Sapling,
+                output_index: 0,
+                amount_zat: 50_000_000,
+                block_height: 10,
+                detected: true,
+                sender_identified: false,
+                classification: PaymentClassification::Unverifiable,
+                limitations: crate::scanner::shielded_limitations(DetectedPool::Sapling, true),
+                memo_status: MemoStatus::Text,
+                memo_text: Some(memo_a.to_string()),
+            },
+            DetectedPayment {
+                network: "regtest",
+                txid: "22".repeat(32),
+                pool: DetectedPool::Ironwood,
+                output_index: 2,
+                amount_zat: 100_000_000,
+                block_height: 11,
+                detected: true,
+                sender_identified: false,
+                classification: PaymentClassification::Unverifiable,
+                limitations: crate::scanner::shielded_limitations(DetectedPool::Ironwood, true),
+                memo_status: MemoStatus::Text,
+                memo_text: Some(memo_b.to_string()),
+            },
+            DetectedPayment {
+                network: "regtest",
+                txid: "33".repeat(32),
+                pool: DetectedPool::Transparent,
+                output_index: 0,
+                amount_zat: 25_000_000,
+                block_height: 12,
+                detected: true,
+                sender_identified: false,
+                classification: PaymentClassification::Unverifiable,
+                limitations: "Transparent output funded from a shielded pool.",
+                memo_status: MemoStatus::NotApplicable,
+                memo_text: None,
+            },
+        ]
+    }
+
+    fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn issue13_fail_closed_matrix_encrypted_memos_never_leak() {
+        let dir = temp_store_test_dir("issue13_matrix");
+        let db_path = dir.join("enc.db");
+        let key = MemoKey::from_bytes([0x41u8; 32]);
+        let wrong_key = MemoKey::from_bytes([0x42u8; 32]);
+        let memo_a = "SECRET_MEMO_ALPHA_9981";
+        let memo_b = "SECRET_MEMO_BETA_7742";
+        let payments = issue13_sample_memo_payments(memo_a, memo_b);
+
+        {
+            let mut store = AuditStore::open(&db_path).expect("open db");
+            store.set_memo_key(MemoKey::from_bytes(*key.as_bytes()));
+            store
+                .record_scan_run(
+                    "regtest",
+                    "http://127.0.0.1:28137",
+                    1,
+                    20,
+                    &"aa".repeat(32),
+                    20,
+                    &payments,
+                )
+                .expect("record encrypted payments");
+            let _: (i64, i64, i64) = store
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .expect("checkpoint");
+        }
+
+        // Raw DB bytes must not contain either plaintext memo, and memo_text column must be NULL.
+        let raw_db = fs::read(&db_path).expect("read raw db");
+        assert!(!bytes_contain(&raw_db, memo_a.as_bytes()));
+        assert!(!bytes_contain(&raw_db, memo_b.as_bytes()));
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let non_null_text: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM donations WHERE memo_text IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(non_null_text, 0);
+            let enc_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM donations WHERE memo_ciphertext IS NOT NULL AND memo_nonce IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(enc_rows, 2);
+        }
+
+        // 1. Encrypted rows + no key -> MemoKeyRequired (no leakage).
+        {
+            let store = AuditStore::open_read_only(&db_path).expect("ro open");
+            let err = store
+                .load_report_snapshot(Some("regtest"))
+                .expect_err("no key must fail closed");
+            assert!(matches!(err, StoreError::MemoKeyRequired { .. }), "{err}");
+            assert!(!err.to_string().contains(memo_a));
+            assert!(!err.to_string().contains(memo_b));
+        }
+
+        // 2. Encrypted rows + wrong key -> MemoDecryptionFailed (no leakage).
+        {
+            let mut store = AuditStore::open_read_only(&db_path).expect("ro open");
+            store.set_memo_key(MemoKey::from_bytes(*wrong_key.as_bytes()));
+            let err = store
+                .load_report_snapshot(Some("regtest"))
+                .expect_err("wrong key must fail closed");
+            assert!(
+                matches!(err, StoreError::MemoDecryptionFailed { .. }),
+                "{err}"
+            );
+            assert!(!err.to_string().contains(memo_a));
+            // Also fails closed when redacted export is given an explicit wrong key.
+            let red_err = store
+                .load_report_snapshot_for_export(Some("regtest"), false)
+                .expect_err("wrong key on redacted export must fail closed");
+            assert!(
+                matches!(red_err, StoreError::MemoDecryptionFailed { .. }),
+                "{red_err}"
+            );
+        }
+
+        // Helper to clone DB for destructive mutation cases.
+        let clone_db = |name: &str| -> PathBuf {
+            let p = dir.join(name);
+            fs::copy(&db_path, &p).expect("clone db");
+            p
+        };
+
+        // 3. Tampered ciphertext byte -> MemoDecryptionFailed.
+        let tampered_db = clone_db("tampered.db");
+        {
+            let conn = Connection::open(&tampered_db).unwrap();
+            let mut ct: Vec<u8> = conn
+                .query_row(
+                    "SELECT memo_ciphertext FROM donations WHERE txid = ?1",
+                    params!["11".repeat(32)],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            ct[0] ^= 0x5a;
+            conn.execute(
+                "UPDATE donations SET memo_ciphertext = ?1 WHERE txid = ?2",
+                params![ct, "11".repeat(32)],
+            )
+            .unwrap();
+        }
+        {
+            let mut store = AuditStore::open_read_only(&tampered_db).unwrap();
+            store.set_memo_key(MemoKey::from_bytes(*key.as_bytes()));
+            let err = store
+                .load_report_snapshot(Some("regtest"))
+                .expect_err("tampered ciphertext must fail closed");
+            assert!(
+                matches!(err, StoreError::MemoDecryptionFailed { .. }),
+                "{err}"
+            );
+            assert!(!err.to_string().contains(memo_a));
+        }
+
+        // 4. Transplanted ciphertext + nonce to another row -> MemoDecryptionFailed (AAD mismatch).
+        let transplant_db = clone_db("transplant.db");
+        {
+            let conn = Connection::open(&transplant_db).unwrap();
+            let (ct_b, nonce_b): (Vec<u8>, Vec<u8>) = conn
+                .query_row(
+                    "SELECT memo_ciphertext, memo_nonce FROM donations WHERE txid = ?1",
+                    params!["22".repeat(32)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            conn.execute(
+                "UPDATE donations SET memo_ciphertext = ?1, memo_nonce = ?2 WHERE txid = ?3",
+                params![ct_b, nonce_b, "11".repeat(32)],
+            )
+            .unwrap();
+        }
+        {
+            let mut store = AuditStore::open_read_only(&transplant_db).unwrap();
+            store.set_memo_key(MemoKey::from_bytes(*key.as_bytes()));
+            let err = store
+                .load_report_snapshot(Some("regtest"))
+                .expect_err("transplanted ciphertext must fail closed");
+            assert!(
+                matches!(err, StoreError::MemoDecryptionFailed { .. }),
+                "{err}"
+            );
+            assert!(!err.to_string().contains(memo_b));
+        }
+
+        // 5. Missing nonce -> CorruptMemoStorage (rejected on open and snapshot load).
+        let missing_nonce_db = clone_db("missing_nonce.db");
+        {
+            let conn = Connection::open(&missing_nonce_db).unwrap();
+            conn.execute(
+                "UPDATE donations SET memo_nonce = NULL WHERE txid = ?1",
+                params!["11".repeat(32)],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            AuditStore::open_read_only(&missing_nonce_db),
+            Err(StoreError::CorruptMemoStorage { .. })
+        ));
+        assert!(matches!(
+            AuditStore::open(&missing_nonce_db),
+            Err(StoreError::CorruptMemoStorage { .. })
+        ));
+
+        // 6. Both memo_text AND encrypted columns set -> CorruptMemoStorage.
+        let both_db = clone_db("both_cols.db");
+        {
+            let conn = Connection::open(&both_db).unwrap();
+            conn.execute(
+                "UPDATE donations SET memo_text = 'LEAK_GUARD' WHERE txid = ?1",
+                params!["11".repeat(32)],
+            )
+            .unwrap();
+        }
+        let both_err = AuditStore::open_read_only(&both_db)
+            .err()
+            .expect("both-columns row must fail closed");
+        assert!(matches!(both_err, StoreError::CorruptMemoStorage { .. }));
+        assert!(!both_err.to_string().contains("LEAK_GUARD"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue13_rescan_idempotency_not_fetched_upgrade_and_conflict_detection_encrypted() {
+        let mut store = AuditStore::open_in_memory().expect("open mem db");
+        let key = MemoKey::from_bytes([0x55u8; 32]);
+        let wrong_key = MemoKey::from_bytes([0x66u8; 32]);
+        let memo_a = "ENCRYPTED_CONFLICT_ALPHA";
+        let memo_b = "ENCRYPTED_CONFLICT_BETA";
+        let payments = issue13_sample_memo_payments(memo_a, memo_b);
+
+        store.set_memo_key(MemoKey::from_bytes(*key.as_bytes()));
+        let first = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"aa".repeat(32),
+                20,
+                &payments,
+            )
+            .expect("first encrypted scan");
+        assert_eq!(
+            first,
+            PersistCounts {
+                newly_inserted: 3,
+                already_recorded: 0,
+            }
+        );
+
+        // Rescan with same key is idempotent.
+        let second = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"aa".repeat(32),
+                20,
+                &payments,
+            )
+            .expect("idempotent encrypted rescan");
+        assert_eq!(
+            second,
+            PersistCounts {
+                newly_inserted: 0,
+                already_recorded: 3,
+            }
+        );
+
+        // Rescan with conflicting memo fails closed without leaking plaintext.
+        let mut conflicting = payments.clone();
+        conflicting[0].memo_text = Some("DIFFERENT_INCOMING_MEMO".to_string());
+        let conflict_err = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"aa".repeat(32),
+                20,
+                &conflicting,
+            )
+            .expect_err("memo conflict must fail closed");
+        assert!(matches!(
+            conflict_err,
+            StoreError::ConflictingDonation { .. }
+        ));
+        assert!(!conflict_err.to_string().contains(memo_a));
+        assert!(!conflict_err.to_string().contains("DIFFERENT_INCOMING_MEMO"));
+
+        // Rescan without key fails closed with MemoKeyRequired.
+        store.clear_memo_key();
+        let no_key_err = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"aa".repeat(32),
+                20,
+                &payments,
+            )
+            .expect_err("rescan without key must fail closed");
+        assert!(matches!(no_key_err, StoreError::MemoKeyRequired { .. }));
+
+        // Rescan with wrong key fails closed with MemoDecryptionFailed.
+        store.set_memo_key(wrong_key);
+        let wrong_err = store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"aa".repeat(32),
+                20,
+                &payments,
+            )
+            .expect_err("rescan with wrong key must fail closed");
+        assert!(matches!(wrong_err, StoreError::MemoDecryptionFailed { .. }));
+
+        // Upgrade from not_fetched -> Text stores encrypted when memo_key is configured.
+        store.set_memo_key(key);
+        let tx_upg = "44".repeat(32);
+        let nf = DetectedPayment {
+            network: "regtest",
+            txid: tx_upg.clone(),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 10_000_000,
+            block_height: 15,
+            detected: true,
+            sender_identified: false,
+            classification: PaymentClassification::Unverifiable,
+            limitations: crate::scanner::shielded_limitations(DetectedPool::Sapling, false),
+            memo_status: MemoStatus::NotFetched,
+            memo_text: None,
+        };
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"aa".repeat(32),
+                20,
+                &[nf],
+            )
+            .expect("insert not_fetched");
+        let upg = DetectedPayment {
+            network: "regtest",
+            txid: tx_upg.clone(),
+            pool: DetectedPool::Sapling,
+            output_index: 0,
+            amount_zat: 10_000_000,
+            block_height: 15,
+            detected: true,
+            sender_identified: false,
+            classification: PaymentClassification::Unverifiable,
+            limitations: crate::scanner::shielded_limitations(DetectedPool::Sapling, true),
+            memo_status: MemoStatus::Text,
+            memo_text: Some("UPGRADED_SECRET_MEMO".to_string()),
+        };
+        store
+            .record_scan_run(
+                "regtest",
+                "http://127.0.0.1:28137",
+                1,
+                20,
+                &"aa".repeat(32),
+                20,
+                &[upg],
+            )
+            .expect("upgrade to encrypted memo");
+        let (pt_col, ct_len, nonce_len): (Option<String>, i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT memo_text, length(memo_ciphertext), length(memo_nonce) FROM donations WHERE txid = ?1",
+                params![tx_upg],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(pt_col, None);
+        assert!(ct_len >= MEMO_TAG_LEN as i64);
+        assert_eq!(nonce_len, MEMO_NONCE_LEN as i64);
+    }
+
+    #[test]
+    fn issue13_migration_v7_to_v8_encrypt_in_place_checkpoint_and_rollback() {
+        let dir = temp_store_test_dir("issue13_v7_v8");
+        let db_path = dir.join("legacy_v7.db");
+        let memo_1 = "V7_PLAINTEXT_MEMO_ONE_5531";
+        let memo_2 = "V7_PLAINTEXT_MEMO_TWO_8849";
+        let key = MemoKey::from_bytes([0x77u8; 32]);
+        let wrong_key = MemoKey::from_bytes([0x88u8; 32]);
+
+        {
+            let conn = Connection::open(&db_path).expect("create v7 fixture");
+            conn.execute_batch(
+                "PRAGMA secure_delete = ON;
+                CREATE TABLE scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    start_height INTEGER NOT NULL,
+                    end_height INTEGER NOT NULL,
+                    end_block_hash TEXT NOT NULL DEFAULT '',
+                    transparent_gap_limit INTEGER NOT NULL,
+                    detected_count INTEGER NOT NULL,
+                    newly_inserted INTEGER NOT NULL,
+                    already_recorded INTEGER NOT NULL,
+                    scanned_at_unix INTEGER NOT NULL,
+                    allow_missing_prev_hash INTEGER,
+                    missing_prev_hash_blocks INTEGER,
+                    scanned_transparent INTEGER,
+                    scanned_sapling INTEGER,
+                    scanned_orchard INTEGER,
+                    scanned_ironwood INTEGER,
+                    quarantined_transparent_txs INTEGER,
+                    sapling_activation_override_used INTEGER,
+                    sapling_expected_activation_height INTEGER,
+                    sapling_reported_activation_height INTEGER
+                );
+                CREATE TABLE donations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    txid TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    output_index INTEGER NOT NULL,
+                    amount_zat INTEGER NOT NULL,
+                    block_height INTEGER NOT NULL,
+                    detected INTEGER NOT NULL,
+                    sender_identified INTEGER NOT NULL,
+                    classification TEXT NOT NULL,
+                    limitations TEXT NOT NULL,
+                    memo_status TEXT NOT NULL DEFAULT 'not_fetched',
+                    memo_text TEXT,
+                    first_seen_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+                    UNIQUE(network, txid, pool, output_index)
+                );
+                CREATE TABLE network_state (
+                    network TEXT PRIMARY KEY,
+                    pending_rollback_height INTEGER,
+                    max_used_transparent_index INTEGER
+                );
+                CREATE TABLE block_checkpoints (
+                    network TEXT NOT NULL,
+                    height INTEGER NOT NULL,
+                    block_hash TEXT NOT NULL,
+                    PRIMARY KEY (network, height)
+                );
+                PRAGMA user_version = 7;",
+            )
+            .expect("create v7 schema");
+            conn.execute(
+                "INSERT INTO scan_runs (network, endpoint, start_height, end_height, end_block_hash, transparent_gap_limit, detected_count, newly_inserted, already_recorded, scanned_at_unix, allow_missing_prev_hash, missing_prev_hash_blocks, scanned_transparent, scanned_sapling, scanned_orchard, scanned_ironwood, quarantined_transparent_txs, sapling_activation_override_used)
+                 VALUES ('regtest', 'http://127.0.0.1:28137', 1, 20, ?1, 20, 3, 3, 0, 1700000000, 0, 0, 1, 1, 1, 1, 0, 0)",
+                params!["aa".repeat(32)],
+            )
+            .unwrap();
+            for p in issue13_sample_memo_payments(memo_1, memo_2) {
+                conn.execute(
+                    "INSERT INTO donations (network, txid, pool, output_index, amount_zat, block_height, detected, sender_identified, classification, limitations, memo_status, memo_text, first_seen_run_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
+                    params![
+                        p.network,
+                        p.txid,
+                        pool_as_str(p.pool),
+                        i64::from(p.output_index),
+                        p.amount_zat as i64,
+                        p.block_height as i64,
+                        i64::from(p.detected),
+                        i64::from(p.sender_identified),
+                        p.classification.as_str(),
+                        p.limitations,
+                        p.memo_status.as_str(),
+                        p.memo_text.as_deref(),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. open_read_only on v7 refuses without modifying user_version.
+        let ro_err = AuditStore::open_read_only(&db_path)
+            .err()
+            .expect("open_read_only on v7 must fail");
+        assert!(
+            matches!(&ro_err, StoreError::InvalidSchema(msg) if msg.contains("open the database read-write first to migrate")),
+            "unexpected error: {ro_err}"
+        );
+        {
+            let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("raw ro open");
+            let uv: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(uv, 7);
+        }
+
+        // 2. Interrupted/failed migration mid-way (RNG fails on row 2) rolls back completely.
+        let mut rng_calls = 0usize;
+        let fail_err = AuditStore::encrypt_memos_file_with_rng(&db_path, &key, |buf| {
+            rng_calls += 1;
+            if rng_calls == 1 {
+                buf.fill(0x9a);
+                Ok(())
+            } else {
+                Err(MemoCryptoError::RandomSourceFailed)
+            }
+        })
+        .expect_err("mid-way RNG failure must roll back migration");
+        assert!(matches!(fail_err, StoreError::RandomSourceFailed));
+        {
+            let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("raw ro open after rollback");
+            let uv: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(uv, 7, "failed migration must leave user_version=7");
+            let plain_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM donations WHERE memo_text IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                plain_count, 2,
+                "failed migration must leave plaintext intact"
+            );
+        }
+
+        // 3. Successful in-place migration upgrades v7 -> v8, NULLs plaintext, checkpoints WAL.
+        let res = AuditStore::encrypt_memos_file(&db_path, &key).expect("encrypt memos in place");
+        assert_eq!(res.schema_version, 8);
+        assert_eq!(res.encrypted_memos, 2);
+        assert_eq!(res.already_encrypted_memos, 0);
+        assert_eq!(res.skipped_without_memo, 1);
+        assert!(res.wal_checkpoint_truncated);
+
+        let raw_db = fs::read(&db_path).expect("read migrated db bytes");
+        assert!(
+            !bytes_contain(&raw_db, memo_1.as_bytes()),
+            "plaintext memo_1 must not remain in DB file bytes"
+        );
+        assert!(
+            !bytes_contain(&raw_db, memo_2.as_bytes()),
+            "plaintext memo_2 must not remain in DB file bytes"
+        );
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        if wal_path.exists() {
+            let raw_wal = fs::read(&wal_path).expect("read wal bytes");
+            assert!(!bytes_contain(&raw_wal, memo_1.as_bytes()));
+            assert!(!bytes_contain(&raw_wal, memo_2.as_bytes()));
+        }
+
+        // 4. Reopening with key decrypts exact memos.
+        {
+            let mut store = AuditStore::open_read_only(&db_path).expect("ro open v8");
+            store.set_memo_key(MemoKey::from_bytes(*key.as_bytes()));
+            let list = store.list_donations("regtest").expect("list decrypted");
+            assert_eq!(list[0].memo_text.as_deref(), Some(memo_1));
+            assert_eq!(list[1].memo_text.as_deref(), Some(memo_2));
+            assert_eq!(list[2].memo_text, None);
+        }
+
+        // 5. Re-running encrypt-memos with same key is idempotent (0 newly encrypted).
+        let res2 = AuditStore::encrypt_memos_file(&db_path, &key).expect("idempotent re-encrypt");
+        assert_eq!(res2.encrypted_memos, 0);
+        assert_eq!(res2.already_encrypted_memos, 2);
+        assert_eq!(res2.skipped_without_memo, 1);
+
+        // 6. Re-running encrypt-memos with wrong key fails closed.
+        let wrong_res = AuditStore::encrypt_memos_file(&db_path, &wrong_key)
+            .expect_err("wrong key re-encrypt must fail closed");
+        assert!(matches!(wrong_res, StoreError::MemoDecryptionFailed { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

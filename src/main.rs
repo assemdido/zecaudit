@@ -1,4 +1,5 @@
 mod keys;
+mod memo_crypto;
 mod network;
 #[cfg(test)]
 mod nu7_nu8_vectors;
@@ -17,7 +18,8 @@ use crate::report::{
     DEFAULT_MIN_CONFIRMATIONS, EXIT_CODE_VALID, EXIT_CODE_VALID_UNPINNED,
     EXIT_CODE_VALID_UNPINNED_WITH_SCAN_WARNINGS, EXIT_CODE_VALID_WITH_SCAN_WARNINGS,
     VerificationResult, VerifyOptions, VerifyVerdict, export_public_key,
-    export_reports_with_options, init_signing_key, validate_min_confirmations, verify_report_file,
+    export_reports_with_options, init_memo_key, init_signing_key, load_memo_key_with_warnings,
+    validate_min_confirmations, verify_report_file,
 };
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
@@ -107,6 +109,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         fetch_memos: bool,
 
+        /// Optional path to a 32-byte hex memo key file (created by 'init-memo-key') for encrypting stored memos at rest with XChaCha20-Poly1305.
+        #[arg(long)]
+        memo_key: Option<PathBuf>,
+
         /// Allow scanning with a height gap after the previous scan's end_height (rejected by default).
         #[arg(long, default_value_t = false)]
         allow_gap: bool,
@@ -147,6 +153,24 @@ enum Commands {
         key_file: PathBuf,
     },
 
+    /// Generate a new 32-byte XChaCha20-Poly1305 memo encryption key file explicitly with restrictive permissions on Unix (0600 key, 0700 new parent dirs; Windows inherits ACLs). Requires filesystem hard-link support and fails if key already exists.
+    InitMemoKey {
+        /// Path where the new memo encryption key file will be created.
+        #[arg(long, default_value = ".secrets/memo.key")]
+        memo_key: PathBuf,
+    },
+
+    /// Encrypt all existing plaintext memos in local SQLite storage in place inside one transaction and checkpoint the WAL.
+    EncryptMemos {
+        /// Path to the local SQLite database produced by 'zecaudit scan'.
+        #[arg(long, default_value = "zecaudit.db")]
+        db: PathBuf,
+
+        /// Path to the existing 32-byte hex memo encryption key file created by 'init-memo-key'.
+        #[arg(long)]
+        memo_key: PathBuf,
+    },
+
     /// Export Ed25519-signed English JSON, CSV, and PDF audit reports from local SQLite storage.
     ExportReport {
         /// Path to the local SQLite database produced by 'zecaudit scan'.
@@ -168,6 +192,10 @@ enum Commands {
         /// Explicitly disclose decrypted memo text in exported JSON, CSV, and PDF reports (redacted by default).
         #[arg(long, default_value_t = false)]
         include_memos: bool,
+
+        /// Optional path to a 32-byte hex memo encryption key file (required when disclosing encrypted memos via --include-memos; validated if supplied on redacted exports).
+        #[arg(long)]
+        memo_key: Option<PathBuf>,
 
         /// Optional issuing organization or campaign name embedded in signed report metadata and PDF header.
         #[arg(long, value_name = "NAME")]
@@ -301,6 +329,7 @@ async fn main() -> ExitCode {
             reorg_window,
             chunk_size,
             fetch_memos,
+            memo_key,
             allow_gap,
             allow_insecure_remote,
             allow_missing_prev_hash,
@@ -363,6 +392,22 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
+            let loaded_memo_key = match memo_key.as_deref() {
+                Some(mk_path) => match load_memo_key_with_warnings(mk_path) {
+                    Ok((mk, warnings)) => {
+                        for warning in warnings {
+                            eprintln!("{warning}");
+                        }
+                        Some(mk)
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+
             let uivk = match decode_uivk_file(&uivk_file, network) {
                 Ok(key) => key,
                 Err(err) => {
@@ -396,6 +441,9 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            if let Some(mk) = loaded_memo_key {
+                audit_store.set_memo_key(mk);
+            }
 
             let mut output = match scan_zaino_with_options(
                 &mut audit_store,
@@ -465,12 +513,64 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::InitMemoKey { memo_key } => match init_memo_key(&memo_key) {
+            Ok(result) => match serde_json::to_string_pretty(&result) {
+                Ok(json) => {
+                    println!("{json}");
+                    for warning in &result.warnings {
+                        eprintln!("{warning}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(_) => {
+                    eprintln!("error: failed to serialize memo key initialization result");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::EncryptMemos { db, memo_key } => {
+            let (loaded_key, mut warnings) = match load_memo_key_with_warnings(&memo_key) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match AuditStore::encrypt_memos_file(&db, &loaded_key) {
+                Ok(mut result) => {
+                    warnings.append(&mut result.warnings);
+                    result.warnings = warnings;
+                    match serde_json::to_string_pretty(&result) {
+                        Ok(json) => {
+                            println!("{json}");
+                            for warning in &result.warnings {
+                                eprintln!("{warning}");
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(_) => {
+                            eprintln!("error: failed to serialize memo encryption result");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::ExportReport {
             db,
             key_file,
             generate_signing_key,
             out_dir,
             include_memos,
+            memo_key,
             issuer,
             min_confirmations,
             network,
@@ -490,6 +590,7 @@ async fn main() -> ExitCode {
                 network.map(CliNetwork::as_str),
                 generate_signing_key,
                 allow_immutable_db,
+                memo_key.as_deref(),
             ) {
                 Ok(result) => match serde_json::to_string_pretty(&result) {
                     Ok(json) => {
