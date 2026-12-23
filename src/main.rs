@@ -24,9 +24,11 @@ use crate::report::{
 use crate::scanner::{
     DEFAULT_REORG_WINDOW, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_TRANSPARENT_GAP_LIMIT,
     GRPC_BLOCK_CHUNK_STREAM_TIMEOUT_SECS, GRPC_TADDR_SCAN_TOTAL_TIMEOUT_SECS,
-    GRPC_TADDR_STREAM_TIMEOUT_SECS, ScanDeadlines, ScanRuntimeOptions,
-    connect_and_validate_zaino_with_params, resolve_start_height, scan_output_to_json,
-    scan_zaino_with_options, validate_chunk_size, validate_gap_limit, validate_reorg_window,
+    GRPC_TADDR_STREAM_TIMEOUT_SECS, ScanDeadlines, ScanError, ScanRuntimeOptions,
+    compute_independent_verification_heights, connect_and_validate_verify_endpoint,
+    connect_and_validate_zaino_with_params, cross_check_anchored_block_hashes,
+    preflight_verify_endpoint, resolve_start_height, scan_output_to_json, scan_zaino_with_options,
+    validate_chunk_size, validate_gap_limit, validate_reorg_window,
 };
 use crate::store::AuditStore;
 
@@ -64,6 +66,10 @@ enum Commands {
         /// Zaino / Lightwalletd gRPC endpoint (use https:// with TLS for remote testnet/mainnet, or http:// for local nodes).
         #[arg(long)]
         endpoint: String,
+
+        /// Optional independent second Zaino / Lightwalletd gRPC endpoint used only to cross-check block hashes at anchored heights; only block heights are sent to it (never the UIVK, addresses, or txids), and any disagreement or verification failure aborts the scan fail-closed.
+        #[arg(long, value_name = "URL")]
+        verify_endpoint: Option<String>,
 
         /// First block height to scan (inclusive). Required on testnet/mainnet unless --full-history is passed; defaults to 1 on regtest. Must be >= 1.
         #[arg(long, conflicts_with = "full_history")]
@@ -319,6 +325,7 @@ async fn main() -> ExitCode {
             uivk_file,
             network,
             endpoint,
+            verify_endpoint,
             start_height,
             full_history,
             regtest_sapling_activation_height,
@@ -391,6 +398,18 @@ async fn main() -> ExitCode {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
+            if let Some(verify_url) = verify_endpoint.as_deref()
+                && let Err(err) = preflight_verify_endpoint(
+                    &endpoint,
+                    verify_url,
+                    network,
+                    allow_insecure_remote,
+                    allow_missing_prev_hash,
+                )
+            {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
 
             let loaded_memo_key = match memo_key.as_deref() {
                 Some(mk_path) => match load_memo_key_with_warnings(mk_path) {
@@ -417,7 +436,7 @@ async fn main() -> ExitCode {
             };
 
             let params = NetworkParams::new(network, regtest_activations);
-            let (mut client, tip_height, initial_grpc_requests, sapling_override) =
+            let (mut client, tip_height, mut initial_grpc_requests, sapling_override) =
                 match connect_and_validate_zaino_with_params(
                     &endpoint,
                     params,
@@ -434,6 +453,34 @@ async fn main() -> ExitCode {
                     }
                 };
 
+            let mut verify_peer = match verify_endpoint.as_deref() {
+                Some(verify_url) => {
+                    let peer = match connect_and_validate_verify_endpoint(
+                        verify_url,
+                        params,
+                        allow_insecure_remote,
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if tip_height > peer.verify_tip_height() {
+                        let err = ScanError::VerifyEndpointTipBehind {
+                            height: tip_height,
+                            verify_tip: peer.verify_tip_height(),
+                        };
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    Some(peer)
+                }
+                None => None,
+            };
+
             let mut audit_store = match AuditStore::open(&db) {
                 Ok(s) => s,
                 Err(err) => {
@@ -443,6 +490,48 @@ async fn main() -> ExitCode {
             };
             if let Some(mk) = loaded_memo_key {
                 audit_store.set_memo_key(mk);
+            }
+
+            if let Some(ref mut peer) = verify_peer {
+                let latest_cp_height = match audit_store
+                    .latest_block_checkpoint_at_or_below(network.as_str(), tip_height)
+                {
+                    Ok(cp) => cp.map(|(h, _)| h),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let checked_heights = match compute_independent_verification_heights(
+                    resolved_start_height,
+                    tip_height,
+                    latest_cp_height,
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let summary =
+                    match cross_check_anchored_block_hashes(&mut client, peer, &checked_heights)
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                initial_grpc_requests =
+                    match initial_grpc_requests.checked_add(summary.primary_rpcs) {
+                        Some(v) => v,
+                        None => {
+                            eprintln!("error: {}", ScanError::AmountOverflow);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                eprintln!("{}", summary.format_stderr_line());
             }
 
             let mut output = match scan_zaino_with_options(
@@ -4077,5 +4166,94 @@ mod tests {
         assert_eq!(t2, 600);
         assert_eq!(a2, 3600);
         assert!(ov2);
+    }
+
+    #[test]
+    fn issue3_cli_verify_endpoint_opt_in_no_default_and_help_text() {
+        use clap::CommandFactory;
+
+        let default_cli = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "dummy.uivk",
+            "--network",
+            "regtest",
+            "--endpoint",
+            "http://127.0.0.1:28137",
+        ])
+        .expect("parse default scan args");
+        let crate::Commands::Scan {
+            verify_endpoint, ..
+        } = default_cli.command
+        else {
+            panic!("expected Scan subcommand");
+        };
+        assert!(
+            verify_endpoint.is_none(),
+            "--verify-endpoint must have no default"
+        );
+
+        let opt_in_cli = Cli::try_parse_from([
+            "zecaudit",
+            "scan",
+            "--uivk-file",
+            "dummy.uivk",
+            "--network",
+            "mainnet",
+            "--endpoint",
+            "https://primary.example:443",
+            "--verify-endpoint",
+            "https://verify.example:443",
+        ])
+        .expect("parse scan args with --verify-endpoint");
+        let crate::Commands::Scan {
+            verify_endpoint, ..
+        } = opt_in_cli.command
+        else {
+            panic!("expected Scan subcommand");
+        };
+        assert_eq!(
+            verify_endpoint.as_deref(),
+            Some("https://verify.example:443")
+        );
+
+        // --verify-endpoint must exist on `scan` only, not on other subcommands.
+        for subcmd in ["inspect-key", "export-report", "verify-report"] {
+            let err = Cli::try_parse_from([
+                "zecaudit",
+                subcmd,
+                "--verify-endpoint",
+                "https://verify.example:443",
+            ]);
+            assert!(err.is_err(), "--verify-endpoint must not exist on {subcmd}");
+        }
+
+        // Verify help text discloses independent endpoint, heights only, no UIVK/addresses/txids, and fail-closed.
+        let mut cmd = Cli::command();
+        let scan_cmd = cmd
+            .find_subcommand_mut("scan")
+            .expect("scan subcommand must exist");
+        let mut help_buf = Vec::new();
+        scan_cmd
+            .write_long_help(&mut help_buf)
+            .expect("write scan long help");
+        let help = String::from_utf8(help_buf).expect("help is UTF-8");
+        assert!(help.contains("--verify-endpoint"), "help missing flag name");
+        assert!(
+            help.contains("independent"),
+            "help missing independent wording"
+        );
+        assert!(
+            help.contains("block heights"),
+            "help missing block heights wording"
+        );
+        assert!(help.contains("UIVK"), "help missing UIVK wording");
+        assert!(help.contains("addresses"), "help missing addresses wording");
+        assert!(help.contains("txids"), "help missing txids wording");
+        assert!(
+            help.contains("fail-closed"),
+            "help missing fail-closed wording"
+        );
     }
 }
