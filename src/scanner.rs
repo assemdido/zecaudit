@@ -1638,12 +1638,86 @@ pub struct NormalizedEndpoint {
     pub path: String,
 }
 
+/// Parses POSIX `inet_aton`-style IPv4 literals (1 to 4 dot-separated decimal, octal `0...`,
+/// or hexadecimal `0x...` parts) into a canonical `Ipv4Addr`.
+fn parse_inet_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if !(1..=4).contains(&parts.len()) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_empty() {
+            return None;
+        }
+        let val =
+            if let Some(hex_digits) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                if hex_digits.is_empty() || !hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                u64::from_str_radix(hex_digits, 16).ok()?
+            } else if part.len() > 1 && part.starts_with('0') {
+                if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                    return None;
+                }
+                u64::from_str_radix(part, 8).ok()?
+            } else {
+                if !part.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                part.parse::<u64>().ok()?
+            };
+        values.push(val);
+    }
+
+    let addr_u32 = match values.as_slice() {
+        [a] if *a <= u64::from(u32::MAX) => *a as u32,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => ((*a as u32) << 24) | (*b as u32),
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
+            ((*a as u32) << 24) | ((*b as u32) << 16) | (*c as u32)
+        }
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            ((*a as u32) << 24) | ((*b as u32) << 16) | ((*c as u32) << 8) | (*d as u32)
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr_u32))
+}
+
+fn normalize_ip_for_identity(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_unspecified() {
+                "<loopback>".to_string()
+            } else {
+                v4.to_string()
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                "<loopback>".to_string()
+            } else if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                if mapped_v4.is_loopback() || mapped_v4.is_unspecified() {
+                    "<loopback>".to_string()
+                } else {
+                    mapped_v4.to_string()
+                }
+            } else {
+                v6.to_string()
+            }
+        }
+    }
+}
+
 /// Validates and normalizes an endpoint URL for same-server comparison.
 /// Normalization covers:
 /// - scheme and host ASCII case-insensitivity,
+/// - a single trailing dot on hostnames (FQDN form),
 /// - explicit default port vs omitted port (`443` for `https`, `80` for `http`),
 /// - a single trailing slash on the path (`""` == `"/"`, `"/rpc/"` == `"/rpc"`),
-/// - loopback aliases (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`) as the same host,
+/// - loopback aliases (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`), unspecified
+///   addresses (`0.0.0.0`, `::`), IPv4-mapped IPv6 loopback (`::ffff:127.0.0.0/8`),
+///   and `inet_aton`-style IPv4 shorthands/octal/hex forms as the same host,
 /// - canonical IPv6 text formatting.
 ///
 /// Honest limit: two different hostnames or IP addresses that secretly reach the same
@@ -1667,12 +1741,20 @@ pub fn normalize_endpoint_identity(endpoint: &str) -> Result<NormalizedEndpoint,
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let host = if is_loopback_host(bare) {
+    let host_no_dot = bare.strip_suffix('.').unwrap_or(bare);
+    if host_no_dot.is_empty() {
+        return Err(ScanError::InvalidEndpoint(
+            "missing host in endpoint URL".to_string(),
+        ));
+    }
+    let host = if is_loopback_host(host_no_dot) {
         "<loopback>".to_string()
-    } else if let Ok(ip) = bare.parse::<IpAddr>() {
-        ip.to_string()
+    } else if let Ok(ip) = host_no_dot.parse::<IpAddr>() {
+        normalize_ip_for_identity(ip)
+    } else if let Some(v4) = parse_inet_aton_ipv4(host_no_dot) {
+        normalize_ip_for_identity(IpAddr::V4(v4))
     } else {
-        bare.to_ascii_lowercase()
+        host_no_dot.to_ascii_lowercase()
     };
     let raw_path = parsed_uri.path();
     let path = raw_path.strip_suffix('/').unwrap_or(raw_path).to_string();
@@ -2275,6 +2357,12 @@ async fn fetch_block_hash_hex(
     })?
     .map_err(|e| ScanError::GrpcFailed(format!("GetBlock({height}): {}", e.message())))?
     .into_inner();
+    if block.height != height {
+        return Err(ScanError::GrpcFailed(format!(
+            "GetBlock({height}): server returned unexpected block height {}",
+            block.height
+        )));
+    }
     extract_compact_block_hash_hex(&block)
 }
 
@@ -5269,6 +5357,7 @@ mod tests {
         corrupt_prev_hash_at_height: Arc<AtomicU64>,
         corrupt_stream_hash_at_height: Arc<AtomicU64>,
         omit_prev_hash_at_height: Arc<AtomicU64>,
+        wrong_get_block_height_at: Arc<AtomicU64>,
     }
 
     impl Default for MockStreamerState {
@@ -5292,6 +5381,7 @@ mod tests {
                 corrupt_prev_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
                 corrupt_stream_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
                 omit_prev_hash_at_height: Arc::new(AtomicU64::new(u64::MAX)),
+                wrong_get_block_height_at: Arc::new(AtomicU64::new(u64::MAX)),
             }
         }
     }
@@ -5402,8 +5492,14 @@ mod tests {
             let state = self.0.clone();
             let height = req.into_inner().height;
             Box::pin(async move {
+                let resp_height =
+                    if height == state.wrong_get_block_height_at.load(Ordering::Relaxed) {
+                        height.saturating_add(1)
+                    } else {
+                        height
+                    };
                 Ok(Response::new(CompactBlock {
-                    height,
+                    height: resp_height,
                     hash: state.block_hash_for_height(height),
                     prev_hash: if height > 0 {
                         state.block_hash_for_height(height - 1)
@@ -12340,6 +12436,41 @@ mod tests {
                 "http://127.0.0.1:28137",
                 CliNetwork::Regtest,
             ),
+            (
+                "http://127.0.0.1:9067",
+                "http://127.1:9067",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://127.0.0.1:9067",
+                "http://0x7f000001:9067",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://127.0.0.1:9067",
+                "http://0177.0.0.1:9067",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://localhost:9067",
+                "http://[::ffff:127.0.0.1]:9067",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://localhost:9067",
+                "http://0.0.0.0:9067",
+                CliNetwork::Regtest,
+            ),
+            (
+                "http://localhost:9067",
+                "http://[::]:9067",
+                CliNetwork::Regtest,
+            ),
+            (
+                "https://zec.rocks",
+                "https://zec.rocks.:443",
+                CliNetwork::Mainnet,
+            ),
         ];
 
         for (primary, verify, net) in identical_pairs {
@@ -13092,5 +13223,45 @@ mod tests {
 
         assert_eq!(snapshot_store_state(&store, "regtest"), before);
         h_primary.abort();
+    }
+
+    #[tokio::test]
+    async fn issue3_primary_get_block_wrong_height_fails_closed_without_db_writes() {
+        let store = AuditStore::open_in_memory().expect("open store");
+        let before = snapshot_store_state(&store, "regtest");
+
+        let primary_state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(100)),
+            wrong_get_block_height_at: Arc::new(AtomicU64::new(100)),
+            ..Default::default()
+        };
+        let (primary_ep, h_primary) = spawn_primary_mock_state(primary_state).await;
+        let verify_state = MockVerifyStreamer::new("regtest", 1, 100);
+        let (verify_ep, h_verify) = spawn_verify_mock(verify_state).await;
+
+        let (mut primary_client, _tip, _rpcs) =
+            connect_and_validate_zaino(&primary_ep, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect primary");
+        let mut peer = super::connect_and_validate_verify_endpoint(
+            &verify_ep,
+            crate::network::NetworkParams::default_for(CliNetwork::Regtest),
+            false,
+        )
+        .await
+        .expect("connect verify");
+
+        let err =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer, &[1, 100])
+                .await
+                .expect_err("primary returning wrong block height must fail closed");
+        assert!(
+            matches!(err, ScanError::GrpcFailed(ref detail) if detail.contains("unexpected block height")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(snapshot_store_state(&store, "regtest"), before);
+
+        h_primary.abort();
+        h_verify.abort();
     }
 }
