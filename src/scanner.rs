@@ -13891,4 +13891,528 @@ mod tests {
             );
         }
     }
+
+    struct E2eTempDir(std::path::PathBuf);
+
+    impl E2eTempDir {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "zecaudit_issue18_e2e_{label}_{}_{seq}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create isolated e2e temp dir");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                    .expect("set isolated e2e temp dir mode 0700");
+            }
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for E2eTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn copy_bundle_to(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(dst_dir).expect("create tamper bundle copy dir");
+        for name in ["audit_report.json", "audit_report.csv", "audit_report.pdf"] {
+            std::fs::copy(src_dir.join(name), dst_dir.join(name))
+                .expect("copy bundle artifact for tamper test");
+        }
+        dst_dir.join("audit_report.json")
+    }
+
+    #[tokio::test]
+    async fn issue18_e2e_file_backed_scan_export_verify() {
+        use crate::report::{
+            EXIT_CODE_INVALID, EXIT_CODE_VALID_WITH_SCAN_WARNINGS, ReportError, SignedAuditReport,
+            VerifyOptions, VerifyVerdict, export_public_key, export_reports_with_options,
+            init_signing_key, verify_report_file,
+        };
+
+        // Setup: isolated 0700 tempdir, fixture UIVK, primary + agreeing verify mocks.
+        let tmp = E2eTempDir::new("flow");
+        let db_path = tmp.path().join("e2e_audit.db");
+        let key_path = tmp.path().join("keys").join("signing.key");
+        let pubkey_path = tmp.path().join("keys").join("issuer.pub");
+        let out_dir = tmp.path().join("bundle_out");
+
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode public fixture UIVK");
+        let derived = derive_transparent_address_batch(&uivk, CliNetwork::Regtest, 0, 50)
+            .expect("derive regtest transparent addresses");
+        let addr0 = derived[0].encoded.clone();
+        let addr1 = derived[1].encoded.clone();
+        // Outside the dynamic gap window (0..40) when addr0 is active with gap_limit=20.
+        let unwatched_addr = derived[45].encoded.clone();
+
+        let payment_tx = build_taddr_payment_tx_bytes(&addr0, 100_000, 50);
+        let mut malformed_non_paying = build_taddr_payment_tx_bytes(&unwatched_addr, 50_000, 10);
+        malformed_non_paying.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            addr0,
+            vec![vec![Ok(RawTransaction {
+                data: payment_tx,
+                height: 50,
+            })]],
+        );
+        scripts.insert(
+            addr1,
+            vec![vec![Ok(RawTransaction {
+                data: malformed_non_paying,
+                height: 10,
+            })]],
+        );
+        let mut primary_mock = ScriptedTaddrMock::new(100);
+        primary_mock.scripts = Arc::new(scripts);
+        let (primary_ep, h_primary) = spawn_scripted_mock(primary_mock).await;
+
+        let verify_state = MockVerifyStreamer::new("regtest", 1, 100);
+        let (verify_ep, h_verify) = spawn_verify_mock(verify_state.clone()).await;
+
+        // Step A: Scan primary endpoint (with agreeing --verify-endpoint) into file-backed DB.
+        super::preflight_verify_endpoint(
+            &primary_ep,
+            &verify_ep,
+            CliNetwork::Regtest,
+            false,
+            false,
+        )
+        .expect("step A: verify endpoint preflight passes");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&primary_ep, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("step A: connect primary mock");
+        assert_eq!(tip, 100, "step A: mock tip height");
+
+        let regtest_params = crate::network::NetworkParams::default_for(CliNetwork::Regtest);
+        let mut verify_peer =
+            super::connect_and_validate_verify_endpoint(&verify_ep, regtest_params, false)
+                .await
+                .expect("step A: connect verify mock");
+
+        let mut store = AuditStore::open(&db_path).expect("step A: open file-backed AuditStore");
+        let heights1 = super::compute_independent_verification_heights(1, tip, None)
+            .expect("step A: compute initial verification heights");
+        assert_eq!(heights1, vec![1, 100]);
+        let v_summary1 =
+            super::cross_check_anchored_block_hashes(&mut client, &mut verify_peer, &heights1)
+                .await
+                .expect("step A: independent verify endpoint agrees");
+        assert_eq!(verify_state.recorded_get_block_heights(), vec![1, 100]);
+        assert_eq!(verify_state.taddr_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            verify_state.get_block_range_calls.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(verify_state.get_tx_calls.load(Ordering::Relaxed), 0);
+
+        let out1 = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &primary_ep,
+            1,
+            tip,
+            tip,
+            DEFAULT_TRANSPARENT_GAP_LIMIT,
+            10,
+            DEFAULT_SCAN_CHUNK_SIZE,
+            false,
+            false,
+            init_rpcs + v_summary1.primary_rpcs,
+        )
+        .await
+        .expect("step A: initial file-backed scan succeeds");
+
+        assert_eq!(out1.summary.total.count, 1, "step A: total payment count");
+        assert_eq!(out1.summary.total.total_zat, 100_000, "step A: total zat");
+        assert_eq!(
+            out1.summary.transparent.count, 1,
+            "step A: transparent payment count"
+        );
+        assert_eq!(
+            out1.summary.transparent.total_zat, 100_000,
+            "step A: transparent total zat"
+        );
+        assert_eq!(out1.summary.newly_inserted, 1, "step A: newly inserted");
+        assert_eq!(out1.summary.already_recorded, 0, "step A: already recorded");
+        assert_eq!(
+            out1.summary.quarantined_transparent_txs, 1,
+            "step A: quarantined malformed non-paying tx"
+        );
+        assert!(
+            out1.summary.transparent_stream_incomplete,
+            "step A: transparent stream marked incomplete"
+        );
+
+        assert_eq!(
+            store.scan_run_count().expect("step A: scan_run_count"),
+            1,
+            "step A: one scan_runs row persisted"
+        );
+        let run1 = store
+            .latest_scan_run_for_network("regtest")
+            .expect("step A: query latest scan_run")
+            .expect("step A: scan_runs row exists");
+        assert_eq!(run1.network, "regtest");
+        assert_eq!(run1.start_height, 1);
+        assert_eq!(run1.end_height, 100);
+        assert_eq!(run1.end_block_hash, hash_hex_for_height(100, false));
+        assert_eq!(run1.transparent_gap_limit, DEFAULT_TRANSPARENT_GAP_LIMIT);
+
+        // Step B: Close and reopen from the same file, verify persistence, then rescan idempotently.
+        drop(store);
+        let mut store = AuditStore::open(&db_path).expect("step B: reopen file-backed AuditStore");
+
+        assert_eq!(
+            store.donation_count().expect("step B: donation_count"),
+            1,
+            "step B: donation count survived reopen"
+        );
+        let donations_before = store
+            .list_donations("regtest")
+            .expect("step B: list_donations before rescan");
+        assert_eq!(donations_before.len(), 1);
+        assert_eq!(donations_before[0].pool, DetectedPool::Transparent);
+        assert_eq!(donations_before[0].amount_zat, 100_000);
+        assert_eq!(donations_before[0].block_height, 50);
+        let expected_txid = donations_before[0].txid.clone();
+
+        let cov_before = store
+            .scan_coverage_for_network("regtest")
+            .expect("step B: scan_coverage_for_network")
+            .expect("step B: coverage exists after reopen");
+        assert_eq!(cov_before.min_start_height, 1);
+        assert_eq!(cov_before.max_end_height, 100);
+        assert_eq!(cov_before.scanned_ranges, vec![(1, 100)]);
+        assert!(cov_before.coverage_complete);
+
+        let cp_before = store
+            .latest_block_checkpoint_at_or_below("regtest", 100)
+            .expect("step B: latest checkpoint after reopen");
+        assert_eq!(cp_before, Some((100, hash_hex_for_height(100, false))));
+
+        let net_state = store
+            .get_network_state("regtest")
+            .expect("step B: network state after reopen");
+        assert_eq!(net_state.max_used_transparent_index, Some(0));
+        assert_eq!(net_state.pending_rollback_height, None);
+
+        let heights2 = super::compute_independent_verification_heights(
+            1,
+            tip,
+            cp_before.as_ref().map(|(h, _)| *h),
+        )
+        .expect("step B: compute rescan verification heights");
+        assert_eq!(heights2, vec![1, 100]);
+        let v_summary2 =
+            super::cross_check_anchored_block_hashes(&mut client, &mut verify_peer, &heights2)
+                .await
+                .expect("step B: verify endpoint agrees on rescan");
+
+        let out2 = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &primary_ep,
+            1,
+            tip,
+            tip,
+            DEFAULT_TRANSPARENT_GAP_LIMIT,
+            10,
+            DEFAULT_SCAN_CHUNK_SIZE,
+            false,
+            false,
+            init_rpcs + v_summary2.primary_rpcs,
+        )
+        .await
+        .expect("step B: idempotent rescan succeeds");
+
+        assert!(!out2.reorg_detected, "step B: no reorg on identical chain");
+        assert_eq!(
+            out2.summary.newly_inserted, 0,
+            "step B: no duplicate insert"
+        );
+        assert_eq!(
+            out2.summary.already_recorded, 1,
+            "step B: payment deduplicated"
+        );
+        assert_eq!(out2.summary.total.count, 1, "step B: total count unchanged");
+        assert_eq!(
+            out2.summary.total.total_zat, 100_000,
+            "step B: total zat unchanged"
+        );
+        assert_eq!(
+            out2.summary.quarantined_transparent_txs, 1,
+            "step B: quarantined tx counted on rescan"
+        );
+        assert!(out2.summary.transparent_stream_incomplete);
+
+        assert_eq!(
+            store
+                .donation_count()
+                .expect("step B: donation_count after rescan"),
+            1
+        );
+        let donations_after = store
+            .list_donations("regtest")
+            .expect("step B: list_donations after rescan");
+        assert_eq!(donations_after.len(), 1);
+        assert_eq!(donations_after[0].txid, expected_txid);
+        assert_eq!(donations_after[0].amount_zat, 100_000);
+        assert_eq!(donations_after[0].block_height, 50);
+        assert_eq!(
+            store
+                .scan_run_count()
+                .expect("step B: scan_run_count after rescan"),
+            2
+        );
+        let cov_after = store
+            .scan_coverage_for_network("regtest")
+            .expect("step B: coverage after rescan")
+            .expect("step B: coverage exists after rescan");
+        assert_eq!(cov_after.min_start_height, 1);
+        assert_eq!(cov_after.max_end_height, 100);
+        assert_eq!(cov_after.scanned_ranges, vec![(1, 100)]);
+        assert!(cov_after.coverage_complete);
+        let cp_after = store
+            .latest_block_checkpoint_at_or_below("regtest", 100)
+            .expect("step B: checkpoint after rescan");
+        assert_eq!(cp_after, cp_before);
+
+        drop(store);
+        h_primary.abort();
+        h_verify.abort();
+
+        // Step C: Export signed bundle (JSON schema 1.2.0, CSV, PDF, bundle_manifest) from DB.
+        let sk_init = init_signing_key(&key_path).expect("step C: init fixture signing key");
+        let pk_export =
+            export_public_key(&key_path, &pubkey_path).expect("step C: export fixture public key");
+        assert_eq!(pk_export.public_key_hex, sk_init.public_key_hex);
+
+        let export = export_reports_with_options(
+            &db_path,
+            &key_path,
+            &out_dir,
+            false,
+            Some("ZecAudit E2E Fixture"),
+            1,
+            Some("regtest"),
+            false,
+            false,
+            None,
+        )
+        .expect("step C: export signed bundle from reopened file DB");
+        assert_eq!(export.payments_count, 1);
+        assert_eq!(export.public_key_hex, sk_init.public_key_hex);
+
+        let json_path = out_dir.join("audit_report.json");
+        let csv_path = out_dir.join("audit_report.csv");
+        let pdf_path = out_dir.join("audit_report.pdf");
+        for artifact in [&json_path, &csv_path, &pdf_path] {
+            let meta = std::fs::metadata(artifact).expect("step C: bundle file exists");
+            assert!(meta.is_file(), "step C: bundle artifact is regular file");
+            assert!(meta.len() > 0, "step C: bundle artifact is non-empty");
+        }
+
+        let orig_json_bytes = std::fs::read(&json_path).expect("step C: read exported JSON");
+        let orig_csv_bytes = std::fs::read(&csv_path).expect("step C: read exported CSV");
+        let orig_pdf_bytes = std::fs::read(&pdf_path).expect("step C: read exported PDF");
+
+        let report: SignedAuditReport =
+            serde_json::from_slice(&orig_json_bytes).expect("step C: parse exported JSON");
+        assert_eq!(report.metadata.report_schema_version, "1.2.0");
+        assert_eq!(report.metadata.total_scan_runs, 2);
+        assert_eq!(report.payments.len(), 1);
+        assert_eq!(report.payments[0].txid, expected_txid);
+        assert_eq!(report.payments[0].amount_zat, 100_000);
+        assert_eq!(report.summary.total.count, 1);
+        assert_eq!(report.summary.total.total_zat, 100_000);
+
+        let si = report
+            .metadata
+            .scan_integrity
+            .as_ref()
+            .expect("step C: metadata.scan_integrity present in schema 1.2.0");
+        assert!(si.quarantine.transparent_stream_incomplete);
+        assert_eq!(si.quarantine.quarantined_txs, 2);
+        assert_eq!(si.quarantine.affected_scan_runs, 2);
+        assert_eq!(
+            si.quarantine.affected_height_ranges,
+            vec!["1..=100".to_string()]
+        );
+        assert!(!si.sapling_activation_override.used);
+        assert_eq!(si.unrecorded_scan_runs, None);
+
+        let manifest = report
+            .bundle_manifest
+            .as_ref()
+            .expect("step C: signed bundle_manifest present");
+        assert_eq!(manifest.payload.bundle_schema_version, "1.2.0");
+        assert_eq!(manifest.payload.csv_sha256, export.csv_sha256);
+        assert_eq!(manifest.payload.pdf_sha256, export.pdf_sha256);
+        assert_eq!(manifest.payload.csv_bytes, orig_csv_bytes.len() as u64);
+        assert_eq!(manifest.payload.pdf_bytes, orig_pdf_bytes.len() as u64);
+
+        // Step D: Verify exported bundle pinned to fixture public key.
+        let pubkey_str = pubkey_path.to_str().expect("step D: utf8 pubkey path");
+        let opts = VerifyOptions {
+            expected_pubkey: Some(pubkey_str),
+            ..Default::default()
+        };
+        let verified =
+            verify_report_file(&json_path, opts).expect("step D: exported bundle verifies clean");
+        assert_eq!(
+            verified.verdict,
+            VerifyVerdict::ValidPinnedWithScanWarnings,
+            "step D: expected ValidPinnedWithScanWarnings due to quarantined tx"
+        );
+        assert!(
+            verified.pdf_verified,
+            "step D: PDF verified against manifest"
+        );
+        assert!(
+            verified.pdf_warnings.is_empty(),
+            "step D: no PDF warnings expected"
+        );
+        assert_eq!(verified.scan_integrity_warnings.len(), 1);
+        assert!(
+            verified.scan_integrity_warnings[0].contains("transparent stream incomplete"),
+            "step D: unexpected scan warning: {}",
+            verified.scan_integrity_warnings[0]
+        );
+        assert!(
+            verified.scan_integrity_warnings[0].contains("quarantined"),
+            "step D: unexpected scan warning: {}",
+            verified.scan_integrity_warnings[0]
+        );
+
+        let (exit_code, stdout_line, stderr_lines) = crate::execute_verify_report(&json_path, opts);
+        assert_eq!(exit_code, EXIT_CODE_VALID_WITH_SCAN_WARNINGS);
+        assert_eq!(stdout_line, Some("VALID_WITH_SCAN_WARNINGS".to_string()));
+        assert!(
+            stderr_lines
+                .iter()
+                .any(|line| line.contains("transparent stream incomplete")
+                    && line.contains("quarantined")),
+            "step D: CLI stderr lines must carry quarantine warning: {stderr_lines:?}"
+        );
+
+        // Step E: Tamper detection on COPIES; originals remain untouched and re-verify clean.
+        // (i) Change a payment amount in the copied JSON.
+        let tamper_amount_json = copy_bundle_to(&out_dir, &tmp.path().join("tamper_amount"));
+        let mut val_amount: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&tamper_amount_json).expect("step E(i): read copied JSON"),
+        )
+        .expect("step E(i): parse copied JSON");
+        assert_eq!(val_amount["payments"][0]["amount_zat"], 100_000);
+        val_amount["payments"][0]["amount_zat"] = serde_json::json!(200_000);
+        std::fs::write(
+            &tamper_amount_json,
+            serde_json::to_vec_pretty(&val_amount).expect("step E(i): serialize tampered JSON"),
+        )
+        .expect("step E(i): write tampered JSON");
+        let err_amount = verify_report_file(&tamper_amount_json, opts)
+            .expect_err("step E(i): tampered payment amount must fail verification");
+        assert!(
+            matches!(err_amount, ReportError::HashMismatch),
+            "step E(i): expected HashMismatch, got: {err_amount}"
+        );
+        assert_eq!(err_amount.verify_exit_code(), EXIT_CODE_INVALID);
+
+        // (ii-a) Alter/clear the scan_integrity quarantine warning in the copied JSON.
+        let tamper_si_alter_json = copy_bundle_to(&out_dir, &tmp.path().join("tamper_si_alter"));
+        let mut val_si_alter: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&tamper_si_alter_json).expect("step E(ii-a): read copied JSON"),
+        )
+        .expect("step E(ii-a): parse copied JSON");
+        val_si_alter["metadata"]["scan_integrity"]["quarantine"] = serde_json::json!({
+            "transparent_stream_incomplete": false,
+            "quarantined_txs": 0,
+            "affected_scan_runs": 0,
+            "affected_height_ranges": []
+        });
+        std::fs::write(
+            &tamper_si_alter_json,
+            serde_json::to_vec_pretty(&val_si_alter)
+                .expect("step E(ii-a): serialize tampered JSON"),
+        )
+        .expect("step E(ii-a): write tampered JSON");
+        let err_si_alter = verify_report_file(&tamper_si_alter_json, opts)
+            .expect_err("step E(ii-a): altered scan_integrity must fail verification");
+        assert!(
+            matches!(err_si_alter, ReportError::HashMismatch),
+            "step E(ii-a): expected HashMismatch, got: {err_si_alter}"
+        );
+        assert_eq!(err_si_alter.verify_exit_code(), EXIT_CODE_INVALID);
+
+        // (ii-b) Remove metadata.scan_integrity completely in the copied JSON.
+        let tamper_si_drop_json = copy_bundle_to(&out_dir, &tmp.path().join("tamper_si_drop"));
+        let mut val_si_drop: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&tamper_si_drop_json).expect("step E(ii-b): read copied JSON"),
+        )
+        .expect("step E(ii-b): parse copied JSON");
+        let meta_obj = val_si_drop["metadata"]
+            .as_object_mut()
+            .expect("step E(ii-b): metadata is object");
+        assert!(
+            meta_obj.remove("scan_integrity").is_some(),
+            "step E(ii-b): scan_integrity existed before removal"
+        );
+        std::fs::write(
+            &tamper_si_drop_json,
+            serde_json::to_vec_pretty(&val_si_drop).expect("step E(ii-b): serialize tampered JSON"),
+        )
+        .expect("step E(ii-b): write tampered JSON");
+        let err_si_drop = verify_report_file(&tamper_si_drop_json, opts)
+            .expect_err("step E(ii-b): removed scan_integrity must fail verification");
+        assert!(
+            matches!(err_si_drop, ReportError::HashMismatch),
+            "step E(ii-b): expected HashMismatch, got: {err_si_drop}"
+        );
+        assert_eq!(err_si_drop.verify_exit_code(), EXIT_CODE_INVALID);
+
+        // Verify originals are byte-identical and still pass verification cleanly.
+        assert_eq!(
+            std::fs::read(&json_path).expect("step E: re-read original JSON"),
+            orig_json_bytes,
+            "step E: original JSON must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(&csv_path).expect("step E: re-read original CSV"),
+            orig_csv_bytes,
+            "step E: original CSV must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(&pdf_path).expect("step E: re-read original PDF"),
+            orig_pdf_bytes,
+            "step E: original PDF must remain untouched"
+        );
+        let reverified = verify_report_file(&json_path, opts)
+            .expect("step E: original bundle re-verifies clean");
+        assert_eq!(
+            reverified.verdict,
+            VerifyVerdict::ValidPinnedWithScanWarnings
+        );
+        assert!(reverified.pdf_verified);
+    }
 }
