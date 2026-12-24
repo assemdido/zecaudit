@@ -1542,10 +1542,10 @@ pub fn is_insecure_remote_endpoint(endpoint: &str, network: CliNetwork) -> bool 
     classify_plaintext_http_policy(endpoint, network) == PlaintextHttpPolicy::RejectRemote
 }
 
-/// Validates the gRPC endpoint URL and configures WebPKI TLS (`ClientTlsConfig::with_webpki_roots`)
-/// automatically for `https://` endpoints while preserving plaintext `http://` for local endpoints.
-/// Returns `(endpoint, uses_tls)`.
-pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError> {
+/// Fixed marker replacing any non-root path component in stored or displayed endpoint URLs.
+pub const REDACTED_ENDPOINT_PATH_MARKER: &str = "/[redacted]";
+
+fn validate_endpoint_uri(endpoint: &str) -> Result<(Uri, bool), ScanError> {
     if endpoint.contains('?') {
         return Err(ScanError::InvalidEndpoint(
             "endpoint URL must not contain query parameters or embedded tokens".to_string(),
@@ -1599,15 +1599,79 @@ pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError
         ));
     };
 
+    Ok((parsed_uri, uses_tls))
+}
+
+fn format_endpoint_origin(parsed_uri: &Uri) -> Result<String, ScanError> {
+    let scheme = parsed_uri.scheme_str().ok_or_else(|| {
+        ScanError::InvalidEndpoint("missing URL scheme (expected http:// or https://)".to_string())
+    })?;
+    let host = parsed_uri
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| ScanError::InvalidEndpoint("missing host in endpoint URL".to_string()))?;
+    let mut out = format!("{scheme}://{host}");
+    if let Some(port) = parsed_uri.port_u16() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    Ok(out)
+}
+
+/// Validates an endpoint URL and returns its redacted form for storage and display.
+///
+/// Endpoints with no path or a root path (`/`) are returned byte-for-byte unchanged.
+/// Any non-root path is replaced with `/[redacted]`. Already-redacted strings of the
+/// form `scheme://host[:port]/[redacted]` are naturally idempotent through
+/// `validate_endpoint_uri`, while URLs containing userinfo, query parameters, fragments,
+/// or invalid schemes/hosts fail closed with a static sanitized `ScanError::InvalidEndpoint`.
+pub fn redact_endpoint_for_display(endpoint: &str) -> Result<String, ScanError> {
+    let (parsed_uri, _uses_tls) = validate_endpoint_uri(endpoint)?;
+    let mut out = format_endpoint_origin(&parsed_uri)?;
+    let has_slash_after_authority = endpoint
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest.contains('/'));
+    if has_slash_after_authority {
+        if parsed_uri.path() == "/" {
+            out.push('/');
+        } else {
+            out.push_str(REDACTED_ENDPOINT_PATH_MARKER);
+        }
+    }
+    Ok(out)
+}
+
+fn redact_endpoint_in_error_text(text: &str, endpoint: &str) -> String {
+    if let Ok((parsed_uri, _)) = validate_endpoint_uri(endpoint)
+        && let Ok(redacted) = redact_endpoint_for_display(endpoint)
+        && redacted != endpoint
+    {
+        let mut scrubbed = text.replace(endpoint, &redacted);
+        let raw_path = parsed_uri.path();
+        if !raw_path.is_empty() && raw_path != "/" {
+            scrubbed = scrubbed.replace(raw_path, REDACTED_ENDPOINT_PATH_MARKER);
+        }
+        return scrubbed;
+    }
+    text.to_string()
+}
+
+/// Validates the gRPC endpoint URL and configures WebPKI TLS (`ClientTlsConfig::with_webpki_roots`)
+/// automatically for `https://` endpoints while preserving plaintext `http://` for local endpoints.
+/// The returned `Endpoint` keeps any non-root reverse-proxy path prefix for the connection itself.
+/// Returns `(endpoint, uses_tls)`.
+pub fn build_grpc_endpoint(endpoint: &str) -> Result<(Endpoint, bool), ScanError> {
+    let (_parsed_uri, uses_tls) = validate_endpoint_uri(endpoint)?;
+
     let mut grpc_endpoint = Endpoint::from_shared(endpoint.to_string())
         .map_err(|_| ScanError::InvalidEndpoint("invalid gRPC endpoint URI".to_string()))?
         .connect_timeout(Duration::from_secs(GRPC_CONNECT_TIMEOUT_SECS));
 
     if uses_tls {
         let tls_config = ClientTlsConfig::new().with_webpki_roots();
-        grpc_endpoint = grpc_endpoint
-            .tls_config(tls_config)
-            .map_err(|e| ScanError::TlsConfigFailed(e.to_string()))?;
+        grpc_endpoint = grpc_endpoint.tls_config(tls_config).map_err(|e| {
+            ScanError::TlsConfigFailed(redact_endpoint_in_error_text(&e.to_string(), endpoint))
+        })?;
     }
 
     Ok((grpc_endpoint, uses_tls))
@@ -2203,10 +2267,9 @@ pub async fn connect_and_validate_zaino_with_params(
         }
     }
 
-    let channel = grpc_endpoint
-        .connect()
-        .await
-        .map_err(|e| ScanError::ConnectFailed(e.to_string()))?;
+    let channel = grpc_endpoint.connect().await.map_err(|e| {
+        ScanError::ConnectFailed(redact_endpoint_in_error_text(&e.to_string(), endpoint))
+    })?;
 
     let mut client = CompactTxStreamerClient::new(channel)
         .max_decoding_message_size(GRPC_MAX_RAW_TX_DECODING_SIZE);
@@ -2216,7 +2279,13 @@ pub async fn connect_and_validate_zaino_with_params(
         start_height,
         allow_sapling_activation_mismatch,
     )
-    .await?;
+    .await
+    .map_err(|err| match err {
+        ScanError::GrpcFailed(msg) => {
+            ScanError::GrpcFailed(redact_endpoint_in_error_text(&msg, endpoint))
+        }
+        other => other,
+    })?;
 
     Ok((client, tip_height, init_rpcs, sapling_override_used))
 }
@@ -2512,7 +2581,13 @@ async fn connect_and_validate_verify_endpoint_with_timeouts(
             ),
         })?
         .map_err(|e| ScanError::VerifyEndpointUnreachable {
-            detail: format!("connection failed: {}", sanitize_decode_error_detail(&e)),
+            detail: format!(
+                "connection failed: {}",
+                sanitize_decode_error_detail(&redact_endpoint_in_error_text(
+                    &e.to_string(),
+                    verify_endpoint
+                ))
+            ),
         })?;
 
     let mut client = CompactTxStreamerClient::new(channel)
@@ -2528,7 +2603,21 @@ async fn connect_and_validate_verify_endpoint_with_timeouts(
                 format_timeout_label(rpc_timeout)
             ),
         })?
-        .map_err(|status| classify_verify_grpc_status("GetLightdInfo", None, None, status))?
+        .map_err(
+            |status| match classify_verify_grpc_status("GetLightdInfo", None, None, status) {
+                ScanError::VerifyEndpointUnreachable { detail } => {
+                    ScanError::VerifyEndpointUnreachable {
+                        detail: redact_endpoint_in_error_text(&detail, verify_endpoint),
+                    }
+                }
+                ScanError::VerifyEndpointProtocolError { detail } => {
+                    ScanError::VerifyEndpointProtocolError {
+                        detail: redact_endpoint_in_error_text(&detail, verify_endpoint),
+                    }
+                }
+                other => other,
+            },
+        )?
         .into_inner();
 
     let _ = validate_lightd_info_inner(
@@ -4687,6 +4776,7 @@ pub async fn scan_zaino_with_options(
     options: ScanRuntimeOptions,
 ) -> Result<ScanOutput, ScanError> {
     options.deadlines.validate()?;
+    let redacted_endpoint = redact_endpoint_for_display(endpoint)?;
     options
         .regtest_activations
         .validate()
@@ -5109,7 +5199,7 @@ pub async fn scan_zaino_with_options(
         // Only advances `max_used_transparent_index` for activity inside committed chunks.
         let chunk_counts = store.record_scan_run_full(
             network.as_str(),
-            endpoint,
+            &redacted_endpoint,
             chunk_start,
             chunk_end,
             &chunk_end_hash,
@@ -5217,7 +5307,7 @@ pub async fn scan_zaino_with_options(
 
     Ok(ScanOutput {
         network: network.as_str(),
-        endpoint: endpoint.to_string(),
+        endpoint: redacted_endpoint,
         db_path: String::new(),
         start_height: effective_start_height,
         end_height,
@@ -7598,7 +7688,10 @@ mod tests {
                 ))
             })?
             .map_err(|err| {
-                LiveCheckError::network_unreachable(format!("TLS/transport connect failed: {err}"))
+                LiveCheckError::network_unreachable(format!(
+                    "TLS/transport connect failed: {}",
+                    super::redact_endpoint_in_error_text(&err.to_string(), raw_endpoint)
+                ))
             })?;
 
         let mut meta_client = zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient::new(channel.clone())
@@ -7700,8 +7793,12 @@ mod tests {
             )));
         }
 
+        let redacted_endpoint =
+            super::redact_endpoint_for_display(raw_endpoint).map_err(|err| {
+                LiveCheckError::protocol_incompatible(format!("invalid endpoint: {err}"))
+            })?;
         Ok(LiveCheckReport {
-            endpoint: raw_endpoint.to_string(),
+            endpoint: redacted_endpoint,
             chain_name: super::sanitize_chain_name(&info.chain_name),
             tip_height: info.block_height,
             sapling_activation_height: info.sapling_activation_height,
@@ -13263,5 +13360,535 @@ mod tests {
 
         h_primary.abort();
         h_verify.abort();
+    }
+
+    #[test]
+    fn issue13_endpoint_path_redaction_helper_and_proxy_prefix_preserved() {
+        let unchanged = [
+            "http://127.0.0.1:28137",
+            "https://zec.rocks:443",
+            "https://zec.rocks",
+            "http://[::1]:28137",
+            "http://127.0.0.1:28137/",
+            "https://example.com:9067/",
+            "https://example.com/",
+            "http://[::1]:28137/",
+        ];
+        for url in unchanged {
+            assert_eq!(
+                super::redact_endpoint_for_display(url).expect("valid endpoint"),
+                url,
+                "endpoint without non-root path must remain unchanged: {url}"
+            );
+        }
+
+        let redacted_cases = [
+            (
+                "https://example.com:9067/SECRET_TOKEN_VALUE",
+                "https://example.com:9067/[redacted]",
+                "SECRET_TOKEN_VALUE",
+            ),
+            (
+                "https://example.com/SECRET_TOKEN_VALUE",
+                "https://example.com/[redacted]",
+                "SECRET_TOKEN_VALUE",
+            ),
+            (
+                "https://example.com:9067/proxy/v1/SECRET_TOKEN_VALUE/",
+                "https://example.com:9067/[redacted]",
+                "SECRET_TOKEN_VALUE",
+            ),
+            (
+                "https://example.com:9067//SECRET_TOKEN_VALUE",
+                "https://example.com:9067/[redacted]",
+                "SECRET_TOKEN_VALUE",
+            ),
+            (
+                "http://[::1]:28137/SECRET_TOKEN_VALUE",
+                "http://[::1]:28137/[redacted]",
+                "SECRET_TOKEN_VALUE",
+            ),
+            (
+                "http://[::1]/SECRET_TOKEN_VALUE",
+                "http://[::1]/[redacted]",
+                "SECRET_TOKEN_VALUE",
+            ),
+            (
+                "https://example.com:9067/SPOOF_SECRET/[redacted]",
+                "https://example.com:9067/[redacted]",
+                "SPOOF_SECRET",
+            ),
+        ];
+        for (raw, expected, secret) in redacted_cases {
+            let actual = super::redact_endpoint_for_display(raw).expect("valid endpoint with path");
+            assert_eq!(actual, expected, "unexpected redaction for {raw}");
+            assert!(
+                !actual.contains(secret),
+                "redacted output leaked secret: {actual}"
+            );
+            assert_eq!(
+                super::redact_endpoint_for_display(&actual).expect("redaction must be idempotent"),
+                expected,
+                "redaction was not idempotent for {actual}"
+            );
+        }
+
+        // Invalid endpoints ending in /[redacted] must still fail closed without leaking secrets.
+        let spoofed = [
+            (
+                "https://user:SPOOF_SECRET@example.com:9067/[redacted]",
+                "SPOOF_SECRET",
+            ),
+            (
+                "https://example.com:9067/?token=SPOOF_SECRET/[redacted]",
+                "SPOOF_SECRET",
+            ),
+        ];
+        for (raw, secret) in spoofed {
+            let err = super::redact_endpoint_for_display(raw)
+                .expect_err(&format!("spoofed redacted endpoint must fail: {raw}"));
+            assert!(matches!(err, ScanError::InvalidEndpoint(_)));
+            assert!(
+                !err.to_string().contains(secret),
+                "spoofed endpoint error leaked secret: {err}"
+            );
+        }
+
+        // Reverse-proxy path prefix is preserved on the real gRPC connection URI.
+        let proxy_url = "https://example.com:9067/reverse-proxy-prefix";
+        let (grpc_ep, uses_tls) = build_grpc_endpoint(proxy_url).expect("build proxy endpoint");
+        assert!(uses_tls);
+        assert_eq!(grpc_ep.uri().path(), "/reverse-proxy-prefix");
+        assert_eq!(
+            super::redact_endpoint_for_display(proxy_url).expect("redact proxy url"),
+            "https://example.com:9067/[redacted]"
+        );
+
+        // Error-text scrubber removes both full URL and standalone path while preserving no-path errors.
+        let token_url = "https://example.com:9067/ERR_PATH_TOKEN";
+        let raw_err = format!("transport failed for {token_url} at path /ERR_PATH_TOKEN");
+        let scrubbed = super::redact_endpoint_in_error_text(&raw_err, token_url);
+        assert!(
+            !scrubbed.contains("ERR_PATH_TOKEN"),
+            "scrubbed error leaked token: {scrubbed}"
+        );
+        assert!(scrubbed.contains("https://example.com:9067/[redacted]"));
+
+        let no_path_err = "transport failed for http://127.0.0.1:28137";
+        assert_eq!(
+            super::redact_endpoint_in_error_text(no_path_err, "http://127.0.0.1:28137"),
+            no_path_err
+        );
+    }
+
+    #[tokio::test]
+    async fn issue13_endpoint_path_token_redacted_in_db_and_scan_output() {
+        let token = "SECRET_TOKEN_VALUE";
+        let primary_state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(10)),
+            ..Default::default()
+        };
+        let (base_ep, h_primary) = spawn_primary_mock_state(primary_state).await;
+        let token_ep = format!("{base_ep}/{token}");
+        let expected_redacted = format!(
+            "{base_ep}/{}",
+            super::REDACTED_ENDPOINT_PATH_MARKER.trim_start_matches('/')
+        );
+        assert_eq!(expected_redacted, format!("{base_ep}/[redacted]"));
+
+        let uivk = UnifiedIncomingViewingKey::decode(&CliNetwork::Mainnet, EXAMPLE_MAINNET_UIVK)
+            .expect("decode uivk");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zecaudit_issue13_ep_redact_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupDir(tmp_dir.clone());
+
+        // 1. Non-root token path connects, stores redacted form in file-backed SQLite, and prints redacted JSON.
+        let db_token = tmp_dir.join("token.db");
+        let (mut client, tip, init_rpcs) =
+            connect_and_validate_zaino(&token_ep, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("non-root reverse-proxy path must still connect");
+        assert_eq!(tip, 10);
+        let mut store = AuditStore::open(&db_token).expect("open file-backed db");
+        let out = scan_zaino(
+            &mut store,
+            &mut client,
+            &uivk,
+            CliNetwork::Regtest,
+            &token_ep,
+            1,
+            10,
+            10,
+            DEFAULT_TRANSPARENT_GAP_LIMIT,
+            10,
+            DEFAULT_SCAN_CHUNK_SIZE,
+            false,
+            false,
+            init_rpcs,
+        )
+        .await
+        .expect("scan with non-root path succeeds");
+        assert_eq!(out.endpoint, expected_redacted);
+        let out_json = super::scan_output_to_json(&out).expect("serialize scan output");
+        assert!(
+            out_json.contains(&expected_redacted),
+            "missing redacted marker in JSON: {out_json}"
+        );
+        assert!(
+            !out_json.contains(token),
+            "scan JSON leaked path token: {out_json}"
+        );
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db_token).expect("reopen db directly");
+        let stored_ep: String = conn
+            .query_row("SELECT endpoint FROM scan_runs LIMIT 1", [], |r| r.get(0))
+            .expect("query stored endpoint");
+        assert_eq!(stored_ep, expected_redacted);
+        assert!(
+            !stored_ep.contains(token),
+            "scan_runs.endpoint leaked token: {stored_ep}"
+        );
+        drop(conn);
+
+        // 2. No-path and root-path endpoints store and print byte-for-byte unchanged.
+        for (name, ep) in [
+            ("nopath.db", base_ep.clone()),
+            ("rootpath.db", format!("{base_ep}/")),
+        ] {
+            let db_path = tmp_dir.join(name);
+            let (mut c, _tip, rpcs) =
+                connect_and_validate_zaino(&ep, CliNetwork::Regtest, 1, false)
+                    .await
+                    .expect("connect");
+            let mut st = AuditStore::open(&db_path).expect("open db");
+            let res = scan_zaino(
+                &mut st,
+                &mut c,
+                &uivk,
+                CliNetwork::Regtest,
+                &ep,
+                1,
+                10,
+                10,
+                DEFAULT_TRANSPARENT_GAP_LIMIT,
+                10,
+                DEFAULT_SCAN_CHUNK_SIZE,
+                false,
+                false,
+                rpcs,
+            )
+            .await
+            .expect("scan succeeds");
+            assert_eq!(res.endpoint, ep);
+            let json = super::scan_output_to_json(&res).expect("json");
+            assert!(
+                json.contains(&format!("\"endpoint\": \"{ep}\"")),
+                "json: {json}"
+            );
+            drop(st);
+            let c2 = rusqlite::Connection::open(&db_path).expect("reopen");
+            let row_ep: String = c2
+                .query_row("SELECT endpoint FROM scan_runs LIMIT 1", [], |r| r.get(0))
+                .expect("query");
+            assert_eq!(row_ep, ep);
+        }
+
+        // 3. Direct AuditStore::record_scan_run_full defense-in-depth redacts path token.
+        let db_direct = tmp_dir.join("direct.db");
+        let mut direct_store = AuditStore::open(&db_direct).expect("open direct db");
+        let direct_token = "SECRET_DIRECT_DB_TOKEN";
+        direct_store
+            .record_scan_run_full(
+                "regtest",
+                &format!("https://example.com:9067/{direct_token}"),
+                1,
+                1,
+                &hash_hex_for_height(1, false),
+                20,
+                &[],
+                &[],
+                None,
+                None,
+                Some((false, 0)),
+                None,
+                None,
+            )
+            .expect("direct record_scan_run_full");
+        drop(direct_store);
+        let direct_conn = rusqlite::Connection::open(&db_direct).expect("reopen direct db");
+        let direct_ep: String = direct_conn
+            .query_row("SELECT endpoint FROM scan_runs LIMIT 1", [], |r| r.get(0))
+            .expect("query direct endpoint");
+        assert_eq!(direct_ep, "https://example.com:9067/[redacted]");
+        assert!(!direct_ep.contains(direct_token));
+
+        // 4. Primary connect failure on closed port with token-bearing path leaks no token.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead_addr = dead_listener.local_addr().expect("addr");
+        drop(dead_listener);
+        let conn_token = "SECRET_PRIMARY_CONNECT_TOKEN";
+        let conn_err = connect_and_validate_zaino(
+            &format!("http://{dead_addr}/{conn_token}"),
+            CliNetwork::Regtest,
+            1,
+            false,
+        )
+        .await
+        .expect_err("closed port must fail");
+        assert!(matches!(conn_err, ScanError::ConnectFailed(_)));
+        assert!(
+            !conn_err.to_string().contains(conn_token),
+            "ConnectFailed leaked path token: {conn_err}"
+        );
+
+        h_primary.abort();
+    }
+
+    #[tokio::test]
+    async fn issue13_verify_endpoint_path_token_never_leaks() {
+        let token = "SECRET_VERIFY_PATH_TOKEN";
+        let regtest_params = crate::network::NetworkParams::default_for(CliNetwork::Regtest);
+
+        // 1. Preflight rejections leak no token.
+        let preflight_cases = [
+            (
+                format!("http://127.0.0.1:28137/{token}"),
+                format!("http://127.0.0.1:28137/{token}"),
+                CliNetwork::Regtest,
+                false,
+                false,
+            ),
+            (
+                "http://127.0.0.1:28137".to_string(),
+                format!("http://127.0.0.1:28138/{token}"),
+                CliNetwork::Regtest,
+                false,
+                true,
+            ),
+            (
+                "https://primary.example:443".to_string(),
+                format!("http://198.51.100.2:9067/{token}"),
+                CliNetwork::Mainnet,
+                false,
+                false,
+            ),
+        ];
+        for (primary, verify, net, allow_insecure, allow_missing) in preflight_cases {
+            let err = super::preflight_verify_endpoint(
+                &primary,
+                &verify,
+                net,
+                allow_insecure,
+                allow_missing,
+            )
+            .expect_err("expected preflight rejection");
+            assert!(
+                !err.to_string().contains(token),
+                "preflight error leaked verify token: {err}"
+            );
+        }
+
+        // 2. Plaintext HTTP warnings contain no URL or token.
+        for role in [super::EndpointRole::Primary, super::EndpointRole::Verify] {
+            for outcome in [
+                PlaintextHttpOutcome::WarnPrivateLan,
+                PlaintextHttpOutcome::WarnRemoteAllowed,
+            ] {
+                let warn = super::format_plaintext_http_warning(role, outcome, CliNetwork::Mainnet)
+                    .expect("expected warning");
+                assert!(!warn.contains("http://198.51.100.2"));
+                assert!(!warn.contains(token));
+            }
+        }
+
+        // 3. Valid verify endpoint with non-root path connects and succeeds; stderr line has no token.
+        let primary_state = MockStreamerState {
+            tip_height: Arc::new(AtomicU64::new(10)),
+            ..Default::default()
+        };
+        let (primary_ep, h_primary) = spawn_primary_mock_state(primary_state).await;
+        let verify_state = MockVerifyStreamer::new("regtest", 1, 10);
+        let (verify_base, h_verify) = spawn_verify_mock(verify_state).await;
+        let verify_token_ep = format!("{verify_base}/{token}");
+
+        let (mut primary_client, _tip, _rpcs) =
+            connect_and_validate_zaino(&primary_ep, CliNetwork::Regtest, 1, false)
+                .await
+                .expect("connect primary");
+        let mut peer =
+            super::connect_and_validate_verify_endpoint(&verify_token_ep, regtest_params, false)
+                .await
+                .expect("verify endpoint with non-root path must connect");
+        let summary =
+            super::cross_check_anchored_block_hashes(&mut primary_client, &mut peer, &[1, 10])
+                .await
+                .expect("cross-check passes");
+        let stderr_line = summary.format_stderr_line();
+        assert!(
+            !stderr_line.contains(token),
+            "stderr summary leaked token: {stderr_line}"
+        );
+        assert!(!stderr_line.contains(&verify_base));
+
+        // 4. Closed port failure leaks no token.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead_addr = dead_listener.local_addr().expect("addr");
+        drop(dead_listener);
+        let err_unreach = super::connect_and_validate_verify_endpoint_with_timeouts(
+            &format!("http://{dead_addr}/{token}"),
+            regtest_params,
+            false,
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .err()
+        .expect("closed verify port must fail");
+        assert!(matches!(
+            err_unreach,
+            ScanError::VerifyEndpointUnreachable { .. }
+        ));
+        assert!(
+            !err_unreach.to_string().contains(token),
+            "VerifyEndpointUnreachable leaked token: {err_unreach}"
+        );
+
+        // 5. Wrong chain_name leaks no token.
+        let wrong_chain = MockVerifyStreamer::new("main", 419_200, 500_000);
+        let (wrong_base, h_wrong) = spawn_verify_mock(wrong_chain).await;
+        let err_chain = super::connect_and_validate_verify_endpoint(
+            &format!("{wrong_base}/{token}"),
+            regtest_params,
+            false,
+        )
+        .await
+        .err()
+        .expect("wrong chain must fail");
+        assert!(matches!(
+            err_chain,
+            ScanError::VerifyEndpointChainMismatch { .. }
+        ));
+        assert!(
+            !err_chain.to_string().contains(token),
+            "VerifyEndpointChainMismatch leaked token: {err_chain}"
+        );
+
+        // 6. Server status message echoing the endpoint path is redacted.
+        let echo_state = MockVerifyStreamer::new("regtest", 1, 10);
+        *echo_state.lightd_info_status.lock().expect("lock") =
+            Some(Status::not_found(format!("route /{token} missing")));
+        let (echo_base, h_echo) = spawn_verify_mock(echo_state).await;
+        let err_proto = super::connect_and_validate_verify_endpoint(
+            &format!("{echo_base}/{token}"),
+            regtest_params,
+            false,
+        )
+        .await
+        .err()
+        .expect("NOT_FOUND must fail");
+        assert!(matches!(
+            err_proto,
+            ScanError::VerifyEndpointProtocolError { .. }
+        ));
+        let proto_msg = err_proto.to_string();
+        assert!(
+            !proto_msg.contains(token),
+            "VerifyEndpointProtocolError leaked path token: {proto_msg}"
+        );
+        assert!(
+            proto_msg.contains("/[redacted]"),
+            "expected redaction marker: {proto_msg}"
+        );
+
+        h_primary.abort();
+        h_verify.abort();
+        h_wrong.abort();
+        h_echo.abort();
+    }
+
+    #[tokio::test]
+    async fn issue13_endpoint_validation_failures_with_path_and_token_never_leak() {
+        let secret = "SECRET_VALIDATION_TOKEN_XYZ";
+        let regtest_params = crate::network::NetworkParams::default_for(CliNetwork::Regtest);
+        let cases = [
+            format!("https://user:{secret}@example.com:9067/path"),
+            format!("https://example.com:9067/path?token={secret}"),
+            format!("https://example.com:9067/path#{secret}"),
+            format!("ftp://example.com:9067/{secret}"),
+        ];
+        for url in cases {
+            let e1 = build_grpc_endpoint(&url).expect_err("build_grpc_endpoint must fail");
+            assert!(matches!(e1, ScanError::InvalidEndpoint(_)));
+            assert!(
+                !e1.to_string().contains(secret),
+                "build_grpc_endpoint leaked: {e1}"
+            );
+
+            let e2 = super::redact_endpoint_for_display(&url).expect_err("redact must fail closed");
+            assert!(matches!(e2, ScanError::InvalidEndpoint(_)));
+            assert!(!e2.to_string().contains(secret), "redact leaked: {e2}");
+
+            let e3 = super::preflight_verify_endpoint(
+                &url,
+                "https://verify.example:443",
+                CliNetwork::Mainnet,
+                false,
+                false,
+            )
+            .expect_err("preflight primary must fail");
+            assert!(matches!(e3, ScanError::InvalidEndpoint(_)));
+            assert!(
+                !e3.to_string().contains(secret),
+                "preflight primary leaked: {e3}"
+            );
+
+            let e4 = super::preflight_verify_endpoint(
+                "https://primary.example:443",
+                &url,
+                CliNetwork::Mainnet,
+                false,
+                false,
+            )
+            .expect_err("preflight verify must fail");
+            assert!(matches!(e4, ScanError::InvalidEndpoint(_)));
+            assert!(
+                !e4.to_string().contains(secret),
+                "preflight verify leaked: {e4}"
+            );
+
+            let e5 = connect_and_validate_zaino(&url, CliNetwork::Mainnet, 1, false)
+                .await
+                .expect_err("connect primary must fail");
+            assert!(matches!(e5, ScanError::InvalidEndpoint(_)));
+            assert!(
+                !e5.to_string().contains(secret),
+                "connect primary leaked: {e5}"
+            );
+
+            let e6 = super::connect_and_validate_verify_endpoint(&url, regtest_params, false)
+                .await
+                .err()
+                .expect("connect verify must fail");
+            assert!(matches!(e6, ScanError::InvalidEndpoint(_)));
+            assert!(
+                !e6.to_string().contains(secret),
+                "connect verify leaked: {e6}"
+            );
+        }
     }
 }

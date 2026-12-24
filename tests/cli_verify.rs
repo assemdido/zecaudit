@@ -2052,3 +2052,133 @@ fn issue13_cli_binary_init_memo_key_encrypt_memos_and_export_matrix() {
     assert_eq!(verify.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&verify.stdout).trim(), "VALID");
 }
+
+#[test]
+fn issue13_cli_scan_endpoint_path_token_never_leaks_to_stdout_or_stderr() {
+    let dir = TempDirGuard::new("issue13_cli_ep_redact");
+    let dummy_uivk = dir.path().join("dummy.uivk");
+    fs::write(&dummy_uivk, "placeholder").unwrap();
+    let mainnet_uivk = dir.path().join("mainnet.uivk");
+    fs::write(
+        &mainnet_uivk,
+        "uivk1djetqg3fws7y7qu5tekynvcdhz69gsyq07ewvppmzxdqhpfzdgmx8urnkqzv7ylz78ez43ux266pqjhecd59fzhn7wpe6zarnzh804hjtkyad25ryqla5pnc8p5wdl3phj9fczhz64zprun3ux7y9jc08567xryumuz59rjmg4uuflpjqwnq0j0tzce0x74t4tv3gfjq7nczkawxy6y7hse733ae3vw7qfjd0ss0pytvezxp42p6rrpzeh6t2zrz7zpjk0xhngcm6gwdppxs58jkx56gsfflugehf5vjlmu7vj3393gj6u37wenavtqyhdvcdeaj86s6jczl4zq",
+    )
+    .unwrap();
+    let db_path = dir.path().join("scan.db");
+    let primary_token = "SECRET_CLI_PRIMARY_PATH_TOKEN";
+    let verify_token = "SECRET_CLI_VERIFY_PATH_TOKEN";
+
+    // 1. Remote plaintext http rejection on verify endpoint leaks no token.
+    let out1 = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            dummy_uivk.to_str().unwrap(),
+            "--network",
+            "mainnet",
+            "--start-height",
+            "2720000",
+            "--endpoint",
+            &format!("https://primary.example:9067/{primary_token}"),
+            "--verify-endpoint",
+            &format!("http://198.51.100.2:9067/{verify_token}"),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run remote plaintext verify rejection");
+    assert_eq!(out1.status.code(), Some(1));
+    for stream in [&out1.stdout, &out1.stderr] {
+        let s = String::from_utf8_lossy(stream);
+        assert!(
+            !s.contains(primary_token),
+            "output leaked primary token: {s}"
+        );
+        assert!(!s.contains(verify_token), "output leaked verify token: {s}");
+    }
+
+    // 2. Same-as-primary verify rejection leaks no token.
+    let out2 = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            dummy_uivk.to_str().unwrap(),
+            "--network",
+            "regtest",
+            "--endpoint",
+            &format!("http://127.0.0.1:28137/{primary_token}"),
+            "--verify-endpoint",
+            &format!("http://127.0.0.1:28137/{primary_token}"),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run same-as-primary rejection");
+    assert_eq!(out2.status.code(), Some(1));
+    for stream in [&out2.stdout, &out2.stderr] {
+        let s = String::from_utf8_lossy(stream);
+        assert!(
+            !s.contains(primary_token),
+            "output leaked primary token: {s}"
+        );
+    }
+
+    // 3. Query-token validation failure leaks no token.
+    let out3 = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            dummy_uivk.to_str().unwrap(),
+            "--network",
+            "mainnet",
+            "--start-height",
+            "2720000",
+            "--endpoint",
+            &format!("https://primary.example:9067/path?token={primary_token}"),
+            "--verify-endpoint",
+            &format!("https://verify.example:9067/path?token={verify_token}"),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run query-token rejection");
+    assert_eq!(out3.status.code(), Some(1));
+    for stream in [&out3.stdout, &out3.stderr] {
+        let s = String::from_utf8_lossy(stream);
+        assert!(
+            !s.contains(primary_token),
+            "output leaked primary token: {s}"
+        );
+        assert!(!s.contains(verify_token), "output leaked verify token: {s}");
+    }
+
+    // 4. Closed local port connect failure with valid UIVK leaks no path token.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dead port");
+    let dead_addr = dead_listener.local_addr().expect("local addr");
+    drop(dead_listener);
+    let out4 = Command::new(BIN)
+        .args([
+            "scan",
+            "--uivk-file",
+            mainnet_uivk.to_str().unwrap(),
+            "--network",
+            "mainnet",
+            "--start-height",
+            "1",
+            "--endpoint",
+            &format!("http://{dead_addr}/{primary_token}"),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run closed-port connect failure");
+    assert_eq!(out4.status.code(), Some(1));
+    for stream in [&out4.stdout, &out4.stderr] {
+        let s = String::from_utf8_lossy(stream);
+        assert!(
+            !s.contains(primary_token),
+            "output leaked primary token: {s}"
+        );
+    }
+    assert!(!db_path.exists());
+}

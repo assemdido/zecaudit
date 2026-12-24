@@ -12,7 +12,9 @@ use crate::memo_crypto::{
     MEMO_NONCE_LEN, MEMO_TAG_LEN, MemoCryptoError, MemoKey, decrypt_memo, encrypt_memo,
     encrypt_memo_with_rng, fill_os_random_bytes,
 };
-use crate::scanner::{DetectedPayment, DetectedPool, MemoStatus, PaymentClassification};
+use crate::scanner::{
+    DetectedPayment, DetectedPool, MemoStatus, PaymentClassification, redact_endpoint_for_display,
+};
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 8;
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -346,6 +348,7 @@ pub enum StoreError {
         end_height: u64,
     },
     InvalidBlockHeight(u64),
+    InvalidEndpoint(String),
     CheckpointHashConflict {
         network: String,
         height: u64,
@@ -598,6 +601,9 @@ impl fmt::Display for StoreError {
                     f,
                     "corrupt scan run metadata on {network} in scan_runs row {run_id}: {detail}"
                 )
+            }
+            StoreError::InvalidEndpoint(msg) => {
+                write!(f, "invalid endpoint: {msg}")
             }
             StoreError::IntegerOverflow(field) => {
                 write!(f, "integer conversion overflow for SQLite field '{field}'")
@@ -1761,6 +1767,9 @@ impl AuditStore {
             }
         }
 
+        let stored_endpoint = redact_endpoint_for_display(endpoint)
+            .map_err(|err| StoreError::InvalidEndpoint(err.to_string()))?;
+
         let now_unix = u64_to_i64(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1856,7 +1865,7 @@ impl AuditStore {
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 network,
-                endpoint,
+                stored_endpoint,
                 start_height_i64,
                 end_height_i64,
                 end_block_hash,
